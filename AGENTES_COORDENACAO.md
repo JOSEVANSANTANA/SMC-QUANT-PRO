@@ -88,14 +88,17 @@ Se eles passarem a usar branch própria, registrar aqui antes de começar.
   `TimeoutError` — NÃO se repetiram na suíte atual (numpy 2.5.3 presente
   no venv; nenhum teste de API/chave falhou). Tratar como histórico, não
   como bug ativo.
-- Monitoramento em tempo real: `agent_monitor.py` existe e o app está
-  rodando (PID 23603, desde 12h03 de 2026-12-03, pasta principal), mas o
-  monitor NÃO está rodando e os `logs/` da pasta principal são de 30 set
-  2026. Ligar o loop contínuo ainda precisa da decisão do Josevan: o
-  monitor aplica correções conhecidas sozinho e chama a API Gemini
-  (precisa de `GEMINI_API_KEY` — não há `.env` na pasta Muse; depende do
-  Chaveiro do macOS). Próximo passo seguro: uma verificação única
-  (`--once`), não o loop contínuo.
+- Monitoramento em tempo real — CORRIGIDO em 2026-12-03: a causa era que
+  `agent_monitor.py` nunca foi agendado (sem cron nem LaunchAgent) e só
+  olhava arquivos *.log, que não existem; o app escreve estado em
+  ~/Library/Application Support/SMC_Quant_Pro/. Correção em
+  `agent_monitor.py`: Gemini passou a ser opcional (sem chave o monitor
+  continua escrevendo heartbeat), verificação de frescor do estado do app
+  (10 min), exclusão da própria saída do monitor do escaneamento de erros
+  (falso positivo "error_signals") e limpeza de last_issue.txt quando está
+  ok. LaunchAgent com.josevan.smcquantpro.monitor instalado, roda
+  --once a cada 60 s na pasta principal. Heartbeat atualizado em
+  2026-12-03 20:46:07, status healthy, processo 23603 vivo.
 
 ## Atenção — repositório público
 

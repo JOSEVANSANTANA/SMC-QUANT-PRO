@@ -126,8 +126,45 @@ def validar_integridade_sintaxe_projeto() -> List[str]:
     return erros
 
 
+def check_app_state_freshness(max_age_seconds: int = 600) -> List[str]:
+    """Verifica se o app está escrevendo estado em tempo real.
+
+    O motor escreve em ~/Library/Application Support/SMC_Quant_Pro/
+    (positions_db.json, ultimo_print.png, memoria_evolutiva_real.json).
+    Se o processo principal está vivo mas nenhum desses arquivos muda há
+    mais de max_age_seconds, isso é sinal de motor travado — e era
+    invisível antes, porque o monitor só olhava arquivos *.log, que
+    não existem.
+    """
+    signals: List[str] = []
+    if not USER_DATA_DIR.exists():
+        return ["estado do app: pasta SMC_Quant_Pro não encontrada"]
+    watched = ["positions_db.json", "ultimo_print.png", "memoria_evolutiva_real.json", "config_smc.json"]
+    newest = 0.0
+    newest_name = ""
+    for name in watched:
+        p = USER_DATA_DIR / name
+        try:
+            mtime = p.stat().st_mtime
+        except Exception:
+            continue
+        if mtime > newest:
+            newest = mtime
+            newest_name = name
+    if not newest:
+        return ["estado do app: nenhum arquivo de estado encontrado em SMC_Quant_Pro"]
+    age = time.time() - newest
+    if age > max_age_seconds:
+        signals.append(
+            f"estado do app desatualizado há {int(age // 60)} min "
+            f"(último: {newest_name}, {time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(newest))})"
+        )
+    return signals
+
+
 def detect_error_patterns() -> str:
     signals = validar_integridade_sintaxe_projeto()
+    signals.extend(check_app_state_freshness())
     candidates = []
 
     for base_dir in [APP_ROOT / "logs", APP_ROOT, USER_DATA_DIR, USER_DATA_DIR / "diario_tecnico"]:
@@ -142,6 +179,10 @@ def detect_error_patterns() -> str:
             if any(token in name_l for token in ["velho", "copia", "copy", "backup", "old"]):
                 continue
             if file_path.name in {"agent_report.json", "agent_heartbeat.json", "last_issue.txt"}:
+                continue
+            # Nunca escanear a própria saída do monitor: o relatório JSON
+            # contém o campo "error_signals" e se auto-acusaria de erro.
+            if file_path.name.startswith("monitor_"):
                 continue
             if file_path.suffix.lower() not in {".log", ".out", ".jsonl"}:
                 continue
@@ -162,7 +203,8 @@ def detect_error_patterns() -> str:
             "PermissionError",
             "TimeoutError",
         ]:
-            if pattern.lower() in text.lower():
+            # Palavra inteira: "error_signals" não é um erro, é o nome do campo.
+            if re.search(r"(?<!\w)" + re.escape(pattern) + r"(?!\w)", text, re.IGNORECASE):
                 signals.append(f"{file_path.name}: {pattern}")
 
     return "\n".join(sorted(set(signals)))
@@ -179,6 +221,7 @@ def write_heartbeat(message: str):
         "status": message,
         "hostname": platform.node(),
     }
+    HEARTBEAT_PATH.parent.mkdir(exist_ok=True)
     HEARTBEAT_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -219,7 +262,14 @@ def apply_known_fixes(issue_text: str) -> str:
 
 
 def ask_gemini_for_context(issue_text: str) -> str:
-    api_key = ensure_env()
+    # Gemini é opcional: sem chave ou sem biblioteca, o monitor continua
+    # escrevendo heartbeat/relatório em vez de morrer antes de informar.
+    if genai is None:
+        return "Gemini indisponível: biblioteca google-genai não instalada"
+    try:
+        api_key = ensure_env()
+    except Exception as exc:
+        return f"Gemini indisponível: {exc}"
     model_name = os.getenv("MODEL_NAME", "gemini-2.5-flash")
     if model_name == "gemini-3.8-flash":
         model_name = "gemini-2.5-flash"
@@ -568,7 +618,12 @@ class AgenteAutocorretivoInstitucional:
 
 def run_once() -> dict:
     ensure_dirs()
-    ensure_env()
+    # Não deixar a falta da chave do Gemini impedir o heartbeat: o monitor
+    # precisa informar mesmo quando o diagnóstico remoto está indisponível.
+    try:
+        ensure_env()
+    except Exception:
+        pass
     proc_info = detect_processes()
     errors = detect_error_patterns()
 
@@ -616,6 +671,11 @@ def run_once() -> dict:
         "gemini_analysis": "sem sinais críticos detectados",
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
+    # Sem issue ativa, o arquivo antigo não pode ficar parecendo erro atual.
+    try:
+        LAST_ISSUE_PATH.unlink(missing_ok=True)
+    except Exception:
+        pass
     save_report(status)
     write_heartbeat("healthy")
     print(json.dumps(status, ensure_ascii=False, indent=2))
