@@ -3953,6 +3953,66 @@ class TradovateAuto:
 
         return self.configurar_atm(t_stop, t_alvo, trailing, pausa)
 
+    def ler_alerta_rejeicao(self, fechar_ok=True):
+        """Verifica se a Tradovate abriu um diálogo/alerta de rejeição após clicar em Enviar
+        (ex.: 'Account Id should be specified', 'Order Rejected', 'Insufficient margin').
+        Devolve a mensagem de erro ou None."""
+        js = r"""
+        (function(fecharOk){
+          function vis(el){
+            try{ var r=el.getBoundingClientRect(); return r.width>0&&r.height>0; }
+            catch(e){ return false; }
+          }
+          function txt(el){
+            try{ return (el.innerText||el.textContent||'').replace(/\s+/g,' ').trim(); }
+            catch(e){ return ''; }
+          }
+          var erroRe = /(account id should be specified|account spec should be specified|order rejected|ordem rejeitada|insufficient|margem insuficiente|buying power|market closed|mercado fechado|invalid price|risk limit|select an? account|selecione uma conta)/i;
+          var dialogs = document.querySelectorAll('[role=dialog],[role=alertdialog],.modal,.modal-dialog,.dialog');
+          var achado = null;
+          var container = null;
+          for(var i=0;i<dialogs.length;i++){
+            if(!vis(dialogs[i])) continue;
+            var t = txt(dialogs[i]);
+            if(t && erroRe.test(t)){ achado = t.slice(0, 220); container = dialogs[i]; break; }
+          }
+          if(!achado){
+            var folhas = document.querySelectorAll('div,p,span,h1,h2,h3,label');
+            for(var j=0;j<folhas.length;j++){
+              if(folhas[j].children.length>0 || !vis(folhas[j])) continue;
+              var tj = txt(folhas[j]);
+              if(tj && tj.length<=240 && erroRe.test(tj)){
+                achado = tj;
+                container = folhas[j].parentElement;
+                break;
+              }
+            }
+          }
+          if(!achado) return JSON.stringify({achou:false});
+          if(fecharOk && container){
+            var scope = container.parentElement || container;
+            var btns = scope.querySelectorAll('button,[role=button],a');
+            for(var b=0;b<btns.length;b++){
+              if(!vis(btns[b])) continue;
+              var tb = txt(btns[b]);
+              if(/^(ok|fechar|close|entendi)$/i.test(tb)){
+                try{ btns[b].click(); break; }catch(err){}
+              }
+            }
+          }
+          return JSON.stringify({achou:true, erro:achado});
+        })(%s)
+        """ % ("true" if fechar_ok else "false")
+        try:
+            d = json.loads(self.avaliar_js(js) or "{}")
+        except ConexaoPerdida:
+            raise
+        except Exception:
+            return None
+        if d.get("achou") and d.get("erro"):
+            return str(d["erro"]).strip()
+        return None
+
     def enviar_ordem_com_atm(self, direcao, entrada, stop, alvo, tick,
                              qtd=None, enviar=False, tipo="LIMITE", pausa=0.5,
                              trailing=None, tentativas=2, ativo=None):
@@ -4057,6 +4117,24 @@ class TradovateAuto:
                      "NÃO tenho como afirmar se a ordem foi ou não. CONFIRA A "
                      "PLATAFORMA antes de qualquer coisa.")
             return resultado
+
+        # Confere se a plataforma subiu um modal de recusa (ex.: conta não selecionada)
+        try:
+            time.sleep(0.7)
+            rejeicao = self.ler_alerta_rejeicao(fechar_ok=True)
+        except ConexaoPerdida:
+            rejeicao = None
+        except Exception:
+            rejeicao = None
+        if rejeicao:
+            resultado["ok"] = False
+            resultado["enviadas"] = []
+            resultado["faltando"] = ["ENTRADA", "STOP", "ALVO"]
+            resultado["erro"] = f"Tradovate recusou: {rejeicao}"
+            resultado["recusa_corretora"] = True
+            self.log(f"   ⛔ TRADOVATE RECUSOU A ORDEM: {rejeicao} — NENHUMA ordem foi aberta.")
+            return resultado
+
         resultado["ok"] = True
         resultado["enviadas"] = ["ENTRADA", "STOP", "ALVO"]
         self.log("   ✅ Enviada. Stop e alvo foram junto, anexados pela "

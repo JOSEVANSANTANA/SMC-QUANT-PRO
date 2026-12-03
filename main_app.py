@@ -1853,9 +1853,17 @@ def imagem_para_o_modelo(imagem_pil, lado_max=LADO_MAX_VISAO_NUVEM):
 
 
 def _b64_da_imagem(imagem_pil, lado_max=LADO_MAX_VISAO_LOCAL):
-    """A imagem no formato que o Ollama espera (base64, sem prefixo),
-    reduzida ao que o modelo local consegue mastigar."""
-    img = imagem_pil.convert("RGB")
+    """A imagem no formato base64 JPEG (sem prefixo), reduzida ao tamanho ideal.
+
+    Aceita uma imagem PIL ou um caminho de arquivo em disco; falha explicitamente
+    se vier `None` para nunca propagar `AttributeError` opaco."""
+    if imagem_pil is None:
+        raise ValueError("imagem ausente (None)")
+    if isinstance(imagem_pil, (str, os.PathLike)):
+        with Image.open(imagem_pil) as im:
+            img = im.convert("RGB")
+    else:
+        img = imagem_pil.convert("RGB")
     try:
         maior = max(img.size)
         if lado_max and maior > lado_max:
@@ -2251,6 +2259,130 @@ def modelos_visao_gratuitos_openrouter(timeout=12, agora=None, forcar=False):
     return lista
 
 
+def _executar_openrouter_visao(
+    imagem_pil,
+    mensagens,
+    chave=None,
+    modelos=None,
+    timeout=60,
+    url="https://openrouter.ai/api/v1/chat/completions",
+    extrair_json=True,
+    backoff_429_seg=3.0,
+):
+    """Núcleo compartilhado para leitura de imagens via OpenRouter Visão (modelos gratuitos).
+
+    Usado tanto pelo motor (com contrato JSON estruturado) quanto pela TIGER no
+    chat (texto livre). NUNCA levanta: devolve `(resposta, modelo_usado, motivo)`.
+    """
+    try:
+        chave_uso = chave if chave is not None else carregar_chave_provedor("openrouter")
+        if not chave_uso:
+            return None, None, "sem chave OpenRouter configurada"
+        try:
+            b64 = _b64_da_imagem(imagem_pil, lado_max=LADO_MAX_VISAO_NUVEM)
+        except Exception as e:
+            return None, None, f"falha ao preparar imagem: {type(e).__name__}: {e}"
+
+        candidatos = list(modelos if modelos is not None else modelos_visao_gratuitos_openrouter())
+        if not candidatos:
+            candidatos = list(_FALLBACK_VISAO_OPENROUTER)
+
+        # Injeta a imagem na última mensagem de usuário (mantendo texto limpo)
+        payload_msgs = []
+        for idx, m in enumerate(mensagens):
+            if idx == len(mensagens) - 1 and m.get("role") == "user":
+                payload_msgs.append({
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": str(m.get("content") or "")},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    ],
+                })
+            else:
+                payload_msgs.append(m)
+
+        headers = {
+            "Authorization": f"Bearer {chave_uso}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://smcquantpro.local",
+            "X-Title": "SMC Quant Pro",
+        }
+
+        def _tentar_modelo(modelo):
+            r = requests.post(
+                url,
+                headers=headers,
+                json={
+                    "model": modelo,
+                    "messages": payload_msgs,
+                    # Modelos com raciocínio (Nemotron VL / openrouter/free) consomem
+                    # ~2000-3500 tokens em CoT antes do JSON final com prompt completo;
+                    # 8192 evita truncar `content` no meio da análise SMC.
+                    "max_tokens": 8192,
+                    "temperature": 0.15,
+                },
+                timeout=max(int(timeout or 75), 75),
+            )
+            if r.status_code in (401, 402):
+                return None, "fatal", diagnostico_de_provedor(
+                    f"HTTP {r.status_code}: {r.text[:220]}", "OpenRouter")
+            if r.status_code != 200:
+                tipo = "transitorio" if r.status_code in (429, 500, 502, 503, 504) else "erro"
+                return None, tipo, f"{modelo}: HTTP {r.status_code}"
+            dados = r.json() or {}
+            escolha = (dados.get("choices") or [{}])[0]
+            msg = escolha.get("message") or {}
+            conteudo = msg.get("content") or ""
+            if isinstance(conteudo, list):
+                conteudo = "".join(
+                    p.get("text", "") if isinstance(p, dict) else str(p)
+                    for p in conteudo
+                )
+            if extrair_json:
+                json_valido = extrair_json_analise(conteudo)
+                if json_valido:
+                    return json_valido, "ok", ""
+                return None, "formato", f"{modelo}: formato JSON incompleto"
+            texto_limpo = limpar_raciocinio_ia(conteudo).strip()
+            if texto_limpo:
+                return texto_limpo, "ok", ""
+            return None, "formato", f"{modelo}: resposta vazia"
+
+        erros = []
+        modelos_429 = []
+        for modelo in candidatos:
+            try:
+                res, status, err = _tentar_modelo(modelo)
+                if status == "ok":
+                    return res, modelo, ""
+                if status == "fatal":
+                    return None, None, err
+                erros.append(err)
+                if status == "transitorio" and ("429" in err or "503" in err):
+                    modelos_429.append(modelo)
+            except Exception as e:
+                erros.append(f"{modelo}: {type(e).__name__}: {str(e)[:80]}")
+                continue
+
+        # Uma única repescagem curta se algum modelo bateu 429/503 transitório:
+        # rate-limits gratuitos de upstream costumam liberar em 2-3 segundos.
+        if modelos_429 and backoff_429_seg and backoff_429_seg > 0:
+            time.sleep(float(backoff_429_seg))
+            for modelo in modelos_429[:2]:
+                try:
+                    res, status, err = _tentar_modelo(modelo)
+                    if status == "ok":
+                        return res, modelo, ""
+                    if status == "fatal":
+                        return None, None, err
+                except Exception:
+                    continue
+
+        return None, None, " · ".join(erros) or "sem resposta dos modelos gratuitos de visão"
+    except Exception as e:
+        return None, None, f"{type(e).__name__}: {str(e)[:120]}"
+
+
 def analisar_grafico_openrouter(
     imagem_pil,
     prompt,
@@ -2263,81 +2395,56 @@ def analisar_grafico_openrouter(
 
     NUNCA levanta: devolve `(texto_json, modelo_usado, motivo)`.
     """
-    try:
-        chave_uso = chave if chave is not None else carregar_chave_provedor("openrouter")
-        if not chave_uso:
-            return None, None, "sem chave OpenRouter configurada"
-        try:
-            b64 = _b64_da_imagem(imagem_pil, lado_max=LADO_MAX_VISAO_NUVEM)
-        except Exception as e:
-            return None, None, f"falha ao preparar imagem: {type(e).__name__}"
+    mensagens = [
+        {
+            "role": "system",
+            "content": (
+                "Retorne estritamente um objeto JSON válido (sem markdown nem comentários) "
+                "em português com as chaves exigidas. Não inclua quantidade de contratos "
+                "nem valores de risco em dólar."
+            ),
+        },
+        {
+            "role": "user",
+            "content": prompt_para_visao_local(prompt),
+        },
+    ]
+    return _executar_openrouter_visao(
+        imagem_pil, mensagens, chave=chave, modelos=modelos,
+        timeout=timeout, url=url, extrair_json=True,
+    )
 
-        candidatos = list(modelos if modelos is not None else modelos_visao_gratuitos_openrouter())[:4]
-        if not candidatos:
-            candidatos = list(_FALLBACK_VISAO_OPENROUTER)
 
-        mensagens = [
-            {
-                "role": "system",
-                "content": (
-                    "Retorne estritamente um objeto JSON válido (sem markdown nem comentários) "
-                    "em português com as chaves exigidas. Não inclua quantidade de contratos "
-                    "nem valores de risco em dólar."
-                ),
-            },
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt_para_visao_local(prompt)},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                ],
-            },
-        ]
-        headers = {
-            "Authorization": f"Bearer {chave_uso}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://smcquantpro.local",
-            "X-Title": "SMC Quant Pro",
-        }
-        erros = []
-        for modelo in candidatos:
-            try:
-                r = requests.post(
-                    url,
-                    headers=headers,
-                    json={
-                        "model": modelo,
-                        "messages": mensagens,
-                        "max_tokens": 1400,
-                        "temperature": 0.15,
-                    },
-                    timeout=timeout,
-                )
-                if r.status_code in (401, 402):
-                    return None, None, diagnostico_de_provedor(
-                        f"HTTP {r.status_code}: {r.text[:220]}", "OpenRouter")
-                if r.status_code != 200:
-                    erros.append(f"{modelo}: HTTP {r.status_code}")
-                    continue
-                dados = r.json() or {}
-                escolha = (dados.get("choices") or [{}])[0]
-                msg = escolha.get("message") or {}
-                conteudo = msg.get("content") or ""
-                if isinstance(conteudo, list):
-                    conteudo = "".join(
-                        p.get("text", "") if isinstance(p, dict) else str(p)
-                        for p in conteudo
-                    )
-                json_valido = extrair_json_analise(conteudo)
-                if json_valido:
-                    return json_valido, modelo, ""
-                erros.append(f"{modelo}: formato JSON incompleto")
-            except Exception as e:
-                erros.append(f"{modelo}: {type(e).__name__}: {str(e)[:80]}")
-                continue
-        return None, None, " · ".join(erros[:3]) or "sem resposta dos modelos gratuitos de visão"
-    except Exception as e:
-        return None, None, f"{type(e).__name__}: {str(e)[:120]}"
+def descrever_imagem_openrouter(
+    imagem_pil,
+    prompt,
+    chave=None,
+    modelos=None,
+    timeout=60,
+    url="https://openrouter.ai/api/v1/chat/completions",
+):
+    """Permite à TIGER ler prints/gráficos no chat via OpenRouter Visão (texto livre).
+
+    Devolve `(texto_resposta, modelo_usado, motivo)` e nunca levanta exceção.
+    """
+    mensagens = [
+        {
+            "role": "system",
+            "content": (
+                "Responda sempre em Português do Brasil de forma objetiva e institucional. "
+                "Descreva apenas o que está visível na imagem; NUNCA invente preços, "
+                "tickers ou execuções."
+            ),
+        },
+        {
+            "role": "user",
+            "content": str(prompt or "Analise a imagem do gráfico com SMC."),
+        },
+    ]
+    return _executar_openrouter_visao(
+        imagem_pil, mensagens, chave=chave, modelos=modelos,
+        timeout=timeout, url=url, extrair_json=False,
+    )
 
 
 def ia_local_ligada(cfg=None):
@@ -3355,7 +3462,76 @@ def avaliar_tamanho_do_stop(entry, stop, asset_symbol, faixa=None):
     return True, ticks, None
 
 
-def _instrucao_de_escala_do_stop(asset_symbol):
+def faixa_de_stop_dinamica(asset_symbol, atr_por_ativo=None, negocios_por_ativo=None, agora=None):
+    """Faixa (mín, máx) em ticks adaptada à volatilidade real do dia quando disponível.
+
+    Em dias normais/calmos preserva a faixa fixa do contrato (`FAIXA_TICKS_STOP`).
+    Em dias de expansão extrema (ex.: amplitude de 1.000 pts no MNQ), amplia o teto
+    com lastro numérico no ATR(14) de 5m da fita (ou mediana de True Range quando >= 4
+    velas fechadas já se formaram) até 2,0x a faixa fixa, e eleva o piso anti-ruído.
+    Sem dado fresco e confiável, devolve exatamente `faixa_de_stop_do_ativo(asset_symbol)`.
+    """
+    fixa = faixa_de_stop_do_ativo(asset_symbol)
+    if not fixa:
+        return None
+    tick = tick_do_ativo(asset_symbol)
+    if not tick or tick <= 0:
+        return fixa
+
+    chave = raiz_do_contrato(asset_symbol) or str(asset_symbol).upper()
+    agora_ts = time.time() if agora is None else float(agora)
+    vol_pts = None
+
+    reg = (atr_por_ativo or {}).get(chave)
+    if isinstance(reg, dict):
+        try:
+            a_val = float(reg.get("atr") or 0.0)
+            ts_val = float(reg.get("ts") or 0.0)
+            if a_val > 0 and ts_val > 0 and (agora_ts - ts_val) <= VALIDADE_DO_ATR_S:
+                vol_pts = a_val
+        except (TypeError, ValueError):
+            vol_pts = None
+
+    # Fallback durante aquecimento (entre 4 e 15 velas fechadas de 5m na fita):
+    # usa mediana das amplitudes fechadas para não travar em 80 ticks em dias extremos.
+    if vol_pts is None and negocios_por_ativo:
+        balde = (negocios_por_ativo or {}).get(chave)
+        if balde:
+            try:
+                candles = agregar_candles(list(balde), minutos=5)
+                fechados = candles[:-1] if len(candles) > 1 else []
+                if len(fechados) >= 4:
+                    amps = sorted(
+                        max(0.0, float(c["maxima"]) - float(c["minima"]))
+                        for c in fechados[-14:]
+                    )
+                    if amps:
+                        med = amps[len(amps) // 2]
+                        if med > 0:
+                            vol_pts = med
+            except Exception:
+                vol_pts = None
+
+    if vol_pts is None or vol_pts <= 0:
+        return fixa
+
+    # Sanidade anti-fita misturada: ignora se 1x vol passar de 3x o teto fixo
+    if (vol_pts / tick) > (fixa[1] * 3.0):
+        return fixa
+
+    faixa_atr = faixa_de_stop_por_atr(vol_pts, tick)
+    if not faixa_atr:
+        return fixa
+
+    lo_fix, hi_fix = int(fixa[0]), int(fixa[1])
+    lo_dyn = max(lo_fix, min(int(faixa_atr[0]), int(round(hi_fix * 0.75))))
+    hi_dyn = min(int(round(hi_fix * 2.0)), max(hi_fix, int(faixa_atr[1])))
+    if lo_dyn >= hi_dyn:
+        return fixa
+    return (lo_dyn, hi_dyn)
+
+
+def _instrucao_de_escala_do_stop(asset_symbol, faixa=None):
     """A faixa do ativo, dita ao modelo ANTES de ele escolher o stop.
 
     Recusar depois protege o dinheiro, mas desperdiça o ciclo: o cenário
@@ -3363,7 +3539,7 @@ def _instrucao_de_escala_do_stop(asset_symbol):
     modelo mirar dentro dela — e as recusas passam a ser a exceção, não a
     rotina. Sem ativo conhecido, devolve texto vazio: eu não invento faixa
     para um contrato que não conheço."""
-    faixa = faixa_de_stop_do_ativo(asset_symbol)
+    faixa = faixa if faixa is not None else faixa_de_stop_do_ativo(asset_symbol)
     if not faixa:
         return ""
     minimo, maximo = faixa
@@ -3698,8 +3874,21 @@ def avaliar_piso_de_qualidade(acao, entry, stop, tp1, tp2, rr_minimo,
     tp1 = tp1 or 0
     tp2 = tp2 or 0
     risco = abs(entry - stop)
-    rr_tp1 = (abs(tp1 - entry) / risco) if (risco and tp1) else 0.0
+    lado_tp1_ok = True
+    if tp1 and acao in ("BUY", "SELL"):
+        lado_tp1_ok = (tp1 > entry) if acao == "BUY" else (tp1 < entry)
+    rr_tp1 = (abs(tp1 - entry) / risco) if (risco and tp1 and lado_tp1_ok) else 0.0
     rr_tp2 = (abs(tp2 - entry) / risco) if (risco and tp2) else 0.0
+
+    # TP1 explicitamente atrás da entrada é cenário incoerente: não deve passar no piso.
+    if tp1 and acao in ("BUY", "SELL") and not lado_tp1_ok:
+        return {
+            "ok": False,
+            "rr": 0.0,
+            "alvo_do_piso": 1,
+            "rr_tp1": 0.0,
+            "rr_tp2": rr_tp2,
+        }
 
     alvo_do_piso = 1 if tp1 else (2 if tp2 else 0)
     rr = rr_tp1 if tp1 else rr_tp2
@@ -6572,14 +6761,21 @@ def validar_coerencia_sinal_ia(sinal):
 # modelo e os descontinuados. Quem descobre que um modelo está sem cota avisa o
 # outro — o motor poupa a TIGER e a TIGER poupa o motor.
 _MODELOS_PREFERENCIA = [
-    "gemini-2.0-flash",          # estável, rápido, amplamente disponível
+    "gemini-flash-latest",
+    "gemini-flash-lite-latest",
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.7-flash",
+    "gemini-3.8-flash",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
     "gemini-2.0-flash-001",
     "gemini-2.0-flash-lite",
     "gemini-2.0-flash-lite-001",
-    "gemini-1.5-flash",
-    "gemini-1.5-flash-latest",
-    "gemini-1.5-pro",
-    "gemini-1.5-pro-latest",
 ]
 COOLDOWN_COTA_SEG = 900        # 429 (cota esgotada): estaciona por 15 min
 COOLDOWN_SOBRECARGA_SEG = 120  # 503/timeout: estaciona por 2 min
@@ -6650,10 +6846,11 @@ def descobrir_modelos(client, forcar=False, log=None):
             return list(_MODELOS["lista"])
     try:
         disponiveis = [m.name.replace("models/", "") for m in client.models.list()
-                       if "generateContent" in m.supported_actions]
+                       if "generateContent" in (getattr(m, "supported_actions", None) or [])]
         ordenados = [m for m in _MODELOS_PREFERENCIA if m in disponiveis]
-        # Variantes de tts/imagem/áudio não servem para analisar gráfico.
-        inadequados = ("tts", "image", "audio", "omni", "embedding")
+        # Variantes de tts/imagem/áudio/transcrição não servem para analisar gráfico.
+        inadequados = ("tts", "image", "audio", "omni", "embedding",
+                       "transcribe", "banana", "customtools")
         extras = [m for m in disponiveis
                   if "flash" in m and m not in ordenados
                   and not any(x in m.lower() for x in inadequados)]
@@ -18646,6 +18843,56 @@ class SmcQuantApp(ctk.CTk):
             pass
         return fatos
 
+    def _resumo_whatsapp_e_provedores(self):
+        """Fotografia curta do WhatsApp e provedores configurados (para TIGER responder fatos)."""
+        linhas = []
+        # 1) Ponte WhatsApp (Baileys local)
+        try:
+            r = requests.get(f"{BAILEYS_URL}/status", timeout=1.5)
+            if r.status_code == 200:
+                d = r.json() or {}
+                st = d.get("status") or "?"
+                insc = d.get("inscritos")
+                if insc is None:
+                    try:
+                        ri = requests.get(f"{BAILEYS_URL}/inscritos", timeout=1.5)
+                        if ri.status_code == 200:
+                            insc = len((ri.json() or {}).get("subscribers") or [])
+                    except Exception:
+                        insc = None
+                linhas.append(
+                    f"• WhatsApp (ponte Baileys): {st}"
+                    + (f" · {insc} destinatário(s) inscrito(s)" if insc is not None else "")
+                    + f" · tentativas reconexão={int(d.get('tentativas_reconexao') or 0)}"
+                )
+            else:
+                linhas.append(f"• WhatsApp (ponte Baileys): HTTP {r.status_code}")
+        except Exception:
+            linhas.append("• WhatsApp (ponte Baileys): fora do ar / não respondeu na porta 3939")
+
+        # 2) Provedores de IA configurados (sem expor segredos)
+        provs = []
+        try:
+            if carregar_api_key():
+                provs.append("Gemini")
+        except Exception:
+            pass
+        for pid in ORDEM_PROVEDORES:
+            try:
+                if PROVEDORES_IA.get(pid, {}).get("sem_chave"):
+                    if ia_local_ligada():
+                        provs.append("IA Local")
+                elif carregar_chave_provedor(pid):
+                    provs.append(pid.capitalize() if pid != "openrouter" else "OpenRouter (texto + Visão gratuita)")
+            except Exception:
+                pass
+        linhas.append(
+            "• Provedores de IA ativos: "
+            + (", ".join(provs) if provs else "nenhum configurado")
+            + " (configurados na aba Motor & WhatsApp)"
+        )
+        return "\n".join(linhas)
+
     def _chat_status_texto(self):
         try:
             stats = self._computar_stats_plano()
@@ -18751,6 +18998,7 @@ class SmcQuantApp(ctk.CTk):
                 f"operações/dia · pausa após {_p.get('max_stops_seguidos', '?')} "
                 "stops seguidos. Estes números são os do disco — não recite de "
                 "memória, use estes.")
+            partes.append(self._resumo_whatsapp_e_provedores())
         except Exception:
             pass
         # AS ORDENS QUE EU MESMA MANDEI HOJE.
@@ -19611,6 +19859,7 @@ class SmcQuantApp(ctk.CTk):
                         f"{p.get('ativo')} {p.get('contratos')} ctr @ "
                         f"{p.get('entry')} · stop {p.get('stop')} · "
                         f"alvo {p.get('tp1')}")
+            partes.append(self._resumo_whatsapp_e_provedores())
             cenario = "\n".join(partes)
         except Exception:
             cenario = ""
@@ -19944,6 +20193,28 @@ class SmcQuantApp(ctk.CTk):
             except Exception as e:
                 self.log(f"(provedor alternativo falhou: {str(e)[:120]})")
 
+        if not resposta and anexo and anexo_e_imagem(anexo):
+            _mot_vis = []
+            if carregar_chave_provedor("openrouter"):
+                try:
+                    _txt_or, _mod_or, _mot_or = descrever_imagem_openrouter(
+                        anexo, prompt)
+                    if _txt_or:
+                        resposta = _txt_or
+                        self._provedor_da_resposta = f"OpenRouter Visão ({_mod_or})"
+                        self.log(f"🌐 TIGER leu a imagem pela OpenRouter Visão ({_mod_or}).")
+                    elif _mot_or:
+                        _mot_vis.append(f"OpenRouter Visão: {_mot_or}")
+                        self.log(f"🌐 TIGER OpenRouter Visão não respondeu: {_mot_or}")
+                except Exception as e:
+                    _mot_vis.append(f"OpenRouter Visão: {type(e).__name__}: {str(e)[:80]}")
+            if not resposta and _mot_vis:
+                _det = " | ".join(_mot_vis)
+                if ultimo_erro is None:
+                    ultimo_erro = RuntimeError(_det)
+                else:
+                    ultimo_erro = RuntimeError(f"{ultimo_erro} | {_det}")
+
         if not resposta:
             # A API caiu (cota, chave ou rede). Antes disso virar uma resposta
             # vazia, tenta o CONHECIMENTO LOCAL: se a pergunta for de
@@ -19973,29 +20244,29 @@ class SmcQuantApp(ctk.CTk):
                             "aqui e o que busquei na internet — a API está "
                             f"indisponível: {self._diagnostico_erro(ultimo_erro)})")
             elif anexo:
-                # LER IMAGEM É A ÚNICA COISA QUE EU NÃO FAÇO SEM A API. Antes
-                # isso caía no texto genérico "não está na minha base" — o que
-                # é falso e confunde: o print FOI capturado, o que faltou foi
-                # a visão. Aqui a resposta diz exatamente o que aconteceu.
+                # LER IMAGEM SÓ FALHA SE GEMINI E OPENROUTER VISÃO FALHAREM.
                 e_imagem = str(anexo).lower().endswith(
                     (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"))
                 onde = "o print" if e_imagem else "o arquivo"
+                _tem_or_vis = bool(carregar_chave_provedor("openrouter"))
+                _provedores_txt = (
+                    "Gemini e OpenRouter Visão" if (e_imagem and _tem_or_vis)
+                    else "a API de visão configurada"
+                )
                 resposta = (
                     f"{onde.capitalize()} está aqui comigo — capturei/recebi "
-                    "certinho. O que eu NÃO consigo agora é LER a imagem: essa "
-                    "é a única parte que depende da API da Gemini, e ela está "
-                    f"fora ({self._diagnostico_erro(ultimo_erro)}).\n\n"
-                    + (f"Tentei {len(modelos)} modelos, um por um, antes de te "
-                       f"dizer isso — {diagnostico_modelos()}. Não é desculpa: "
-                       "se sobrasse um só de pé, eu teria lido.\n\n"
+                    "certinho. O que eu NÃO consigo agora é LER a imagem: tentei "
+                    f"{_provedores_txt}, e ambos falharam neste momento "
+                    f"({self._diagnostico_erro(ultimo_erro)}).\n\n"
+                    + (f"Tentei {len(modelos)} modelos Gemini, um por um, antes de te "
+                       f"dizer isso — {diagnostico_modelos()}.\n\n"
                        if modelos and classificar_erro_modelo(ultimo_erro) != "fatal"
                        else "")
                     +
                     "Nada do que eu dissesse sobre esse gráfico agora seria "
                     "leitura de verdade — seria chute, e chute na mesa vira "
-                    "prejuízo. Assim que a cota voltar (ou com uma chave paga "
-                    "colada na aba Motor), me peça de novo 'analisa o gráfico' "
-                    "que eu leio na hora.\n\n"
+                    "prejuízo. Assim que a cota/limite voltar (aba Motor & WhatsApp), "
+                    "me peça de novo 'analisa o gráfico' que eu leio na hora.\n\n"
                     "Enquanto isso, sem depender de nada: peça 'status' para o "
                     "placar da conta, a cotação real de qualquer ativo, notícia "
                     "das casas de mercado, metodologia SMC, ou a configuração "
@@ -27453,11 +27724,17 @@ class SmcQuantApp(ctk.CTk):
                               f"({pos['contratos']} ctr) — aguardando o preço tocar a entrada.")
 
                     # AUTOMAÇÃO TRADOVATE (opcional): se ligada, envia a estrutura
-                    # entrada/stop/alvo com o preço EXATO do SMC. O alvo é o
-                    # primeiro objetivo (tp1) — mais provável de ser atingido;
-                    # cai para tp2 se não houver tp1.
+                    # entrada/stop/alvo com o preço EXATO do SMC. Quando `tp1` é curto
+                    # (não paga o `rr_minimo` do plano) e quem aprovou o cenário foi `tp2`,
+                    # envia `tp2` como alvo da ATM para não mandar bracket negativo de R:R.
                     if getattr(self, "tv_auto_var", None) and self.tv_auto_var.get():
-                        alvo = sinal.get("tp1") or sinal.get("tp2")
+                        _tp1_ev = sinal.get("tp1")
+                        _tp2_ev = sinal.get("tp2")
+                        _piso_ev = avaliar_piso_de_qualidade(
+                            direcao, sinal["entry"], sinal["stop"],
+                            _tp1_ev, _tp2_ev, RR_MINIMO, 100.0, 0.0)
+                        alvo = (_tp2_ev if (_piso_ev.get("alvo_do_piso") == 2 and _tp2_ev)
+                                else (_tp1_ev or _tp2_ev))
                         # Sem `or 1` tambem aqui: acima ja se garantiu que
                         # `contratos` e maior que zero, e este e o ponto que
                         # manda ordem DE VERDADE para a Tradovate. Um numero
@@ -28929,6 +29206,9 @@ class SmcQuantApp(ctk.CTk):
                             self.log(f"📸 [{hora_atual}] Nenhuma janela específica configurada — capturando tela inteira...")
                             screenshot = plataforma.capturar_tela_inteira()
                             metodo = "Tela inteira"
+                            if screenshot is None or imagem_esta_em_branco(screenshot):
+                                self.log("⚠️ ERRO DE VISUALIZAÇÃO: falha ao capturar a tela inteira (imagem vazia/nula). Ciclo pulado.")
+                                continue
 
                         # ------------------------------------------------------------
                         # REDE DE SEGURANÇA FINAL: se, apesar de todas as camadas, a
@@ -29265,7 +29545,11 @@ class SmcQuantApp(ctk.CTk):
                             "resposta for não, o stop está apertado demais. O stop só é válido se, "
                             "colocado assim (largo o suficiente), o R:R do 1º alvo AINDA fechar 1:2.\n"
                             + _instrucao_de_escala_do_stop(
-                                est.get("ultimo_ativo") or getattr(self, "_ultimo_ativo_lido", None))
+                                est.get("ultimo_ativo") or getattr(self, "_ultimo_ativo_lido", None),
+                                faixa=faixa_de_stop_dinamica(
+                                    est.get("ultimo_ativo") or getattr(self, "_ultimo_ativo_lido", None),
+                                    getattr(self, "_atr_por_ativo", None),
+                                    getattr(self, "_negocios_por_ativo", None)))
                             + (self.memoria_evolutiva.gerar_prompt_autocorrecao_ciclo(
                                 est.get("ultimo_ativo") or getattr(self, "_ultimo_ativo_lido", None))
                                if getattr(self, "memoria_evolutiva", None) is not None else "")
@@ -29368,9 +29652,20 @@ class SmcQuantApp(ctk.CTk):
                         # MESMA função do lado do chat. Antes eram duas cópias
                         # da regra, e a daqui era a errada.
                         agora_ts = time.time()
+                        if not modelos_fallback:
+                            try:
+                                modelos_fallback = [
+                                    m for m in descobrir_modelos(client, forcar=True, log=self.log)
+                                    if m not in modelos_invalidos
+                                ]
+                            except Exception:
+                                pass
                         candidatos = list(modelos_fallback)
-                        _pular_gemini = False
-                        _motivo_skip_gemini = ""
+                        _pular_gemini = not candidatos
+                        _motivo_skip_gemini = (
+                            "Nenhum modelo Gemini válido para esta chave de API"
+                            if not candidatos else ""
+                        )
                         # COTA DIÁRIA ESGOTADA EM TODOS OS MODELOS = NÃO INSISTE.
                         # Se houver OpenRouter ou IA local de visão, desvia direto
                         # para a reserva sem gastar requisições; sem reserva, suspende.
@@ -29412,7 +29707,7 @@ class SmcQuantApp(ctk.CTk):
                                     self._chat_feed(_msg_q)
                                 else:
                                     self.log(f"⏭️ Gemini em cota diária (~{_hh}) — usando reserva de visão automaticamente.")
-                            elif getattr(self, "_avisou_cota_diaria", False):
+                            elif _voltas and getattr(self, "_avisou_cota_diaria", False):
                                 self._avisou_cota_diaria = False
                                 self.log("✅ Cota da Gemini voltou — análises retomadas na fila principal.")
                         except Exception:
@@ -29538,8 +29833,11 @@ class SmcQuantApp(ctk.CTk):
                             # dois lados tentarem de novo o que já morreu.
                             modelos_fallback = [m for m in modelos_fallback if m not in modelos_invalidos]
                             if not modelos_fallback:
-                                raise RuntimeError("Nenhum modelo Gemini válido para esta chave de API.")
-                            self.log(f"📋 Lista de modelos atualizada: {modelos_fallback[:4]}...")
+                                self.log("⚠️ Lista Gemini ficou vazia após remover modelos descontinuados — seguindo para reservas (OpenRouter Visão / IA local).")
+                                if ultimo_erro is None:
+                                    ultimo_erro = RuntimeError("Nenhum modelo Gemini válido para esta chave de API.")
+                            else:
+                                self.log(f"📋 Lista de modelos atualizada: {modelos_fallback[:4]}...")
 
                         # APRENDIZADO DE VELOCIDADE: o modelo que respondeu AGORA passa a
                         # ser o primeiro tentado no próximo ciclo. Assim paramos de perder
@@ -29567,6 +29865,8 @@ class SmcQuantApp(ctk.CTk):
                                 self.log(f"🌐 OpenRouter Visão não respondeu: {_mot_or}.")
                                 if ultimo_erro is None:
                                     ultimo_erro = RuntimeError(f"OpenRouter Visão: {_mot_or}")
+                                else:
+                                    ultimo_erro = RuntimeError(f"{ultimo_erro} | OpenRouter Visão: {_mot_or}")
                         if ultimo_erro is None and _motivo_skip_gemini:
                             ultimo_erro = RuntimeError(_motivo_skip_gemini)
 
@@ -29625,6 +29925,10 @@ class SmcQuantApp(ctk.CTk):
                                     # fazer nada a respeito.
                                     self.log(f"🖥️ A IA local não leu: {porque}.")
                         if resposta is None:
+                            if not candidatos:
+                                raise RuntimeError(
+                                    f"Sem modelo Gemini ativo na fila; reserva também falhou: {ultimo_erro}"
+                                )
                             # QUANTOS, POR NOME. "Todos os modelos falharam"
                             # sobre 2 tentativas de 11 foi exatamente o que
                             # escondeu o defeito do cooldown por um dia inteiro:
@@ -30162,7 +30466,11 @@ class SmcQuantApp(ctk.CTk):
                                 _tp2_bruto = sinal.get("take_profit_2") or 0
                                 _tk_at = tick_do_ativo(ativo) or 0.25
                                 _vpp_at = valor_por_ponto_do_ativo(ativo) or 20.0
-                                _fx_at = faixa_de_stop_do_ativo(ativo)
+                                _fx_at = faixa_de_stop_dinamica(
+                                    ativo,
+                                    getattr(self, "_atr_por_ativo", None),
+                                    getattr(self, "_negocios_por_ativo", None),
+                                )
                                 _orc_max = None
                                 try:
                                     _dd_r = drawdown_restante_hoje()
@@ -30182,6 +30490,9 @@ class SmcQuantApp(ctk.CTk):
                                     elif _res_cal.get("ajustado"):
                                         sinal["entry_price"] = _res_cal["entry"]
                                         sinal["stop_loss"] = _res_cal["stop"]
+                                        if _res_cal.get("tp1"):
+                                            sinal["take_profit_1"] = _res_cal["tp1"]
+                                            _tp1_bruto = _res_cal["tp1"]
                                         _ep_bruto = _res_cal["entry"]
                                         _sl_bruto = _res_cal["stop"]
                                         self.log(_res_cal["motivo"])
@@ -30417,8 +30728,13 @@ class SmcQuantApp(ctk.CTk):
                         # curto é varrido por ruído (e vira "só tomo stop"); o
                         # largo pede um alvo que raramente vem.
                         if not repetido and acao in ("BUY", "SELL"):
+                            _fx_stop = faixa_de_stop_dinamica(
+                                ativo,
+                                getattr(self, "_atr_por_ativo", None),
+                                getattr(self, "_negocios_por_ativo", None),
+                            )
                             _ok_stop, _tk_stop, _motivo_stop = avaliar_tamanho_do_stop(
-                                _ep, _sl, ativo)
+                                _ep, _sl, ativo, faixa=_fx_stop)
                             if not _ok_stop:
                                 repetido = True
                                 self._contar_motivo_do_descarte(
@@ -30429,7 +30745,7 @@ class SmcQuantApp(ctk.CTk):
                                         self.memoria_evolutiva.registrar_cenario_sombra(
                                             ativo, acao, _ep, _sl, _tp1,
                                             "stop fora da faixa do contrato", confluencias)
-                                        _fx = faixa_de_stop_do_ativo(ativo)
+                                        _fx = _fx_stop or faixa_de_stop_do_ativo(ativo)
                                         self.memoria_evolutiva.registrar_feedback_ciclo(
                                             ativo, _motivo_stop,
                                             f"Posicione a entrada (entry_price) mais fundo no miolo/50% do Order Block ou OTE "

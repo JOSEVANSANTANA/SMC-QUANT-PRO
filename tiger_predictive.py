@@ -1227,41 +1227,60 @@ def calibrar_setup_para_orcamento_e_execucao_real(
                 }
 
     # 3. ANCORAGEM DE EMBARQUE EM IMPULSO (Quando o preço já se afastou a favor do alvo)
+    # REGRA DE OURO: NUNCA criar stop sintético à frente do stop estrutural (`sl`).
+    # Se embarcar a 8 ticks do preço atual ainda mantiver o `sl` estrutural intacto
+    # dentro da régua (`max_tk_efetivo`), ajusta entrada e garante `tp1` coerente/R:R ok.
+    # Caso contrário, NÃO persegue o preço (evita FOMO e stops instantâneos).
     if p_at > 0:
         a_favor = (d == "BUY" and p_at > ep) or (d == "SELL" and p_at < ep)
         gap_pts = abs(p_at - ep)
         gap_ticks = round(gap_pts / tk, 1)
-        # Se a ordem ficou mais de 24 ticks (6 pontos no NQ) para trás do preço atual
-        # (só ancora setups intradiários válidos; macro stops > 1.65x max_tk são rejeitados depois)
         if a_favor and gap_ticks > 24 and ticks_plan <= max_tk * 1.65:
-            recuo_embarque_ticks = 8  # Espera apenas um micro-respiro de 8 ticks (2 pts no NQ)
-            tk_stop_ancorado = min(max_tk_efetivo, max(min_tk, int(round(ticks_plan))))
-            dist_stop_pts = tk_stop_ancorado * tk
+            recuo_embarque_ticks = 8  # Espera micro-respiro de 8 ticks mantendo stop real intacto
             if d == "BUY":
                 ep_anc = round((p_at - recuo_embarque_ticks * tk) / tk) * tk
-                sl_anc = round((ep_anc - dist_stop_pts) / tk) * tk
-                alvo_ref = t1 if (t1 > ep_anc and (t1 - ep_anc) / dist_stop_pts >= rr_minimo) else t2
-                valido_anc = alvo_ref > ep_anc and (alvo_ref - ep_anc) / dist_stop_pts >= float(rr_minimo or 1.5)
+                risco_real_pts = ep_anc - sl
+                ticks_reais = round(risco_real_pts / tk, 1)
+                if min_tk <= ticks_reais <= max_tk_efetivo and risco_real_pts > 0:
+                    rr_min = float(rr_minimo or 1.5)
+                    t1_ok = t1 > ep_anc and ((t1 - ep_anc) / risco_real_pts) >= rr_min
+                    alvo_ref = t1 if t1_ok else (t2 if (t2 > ep_anc and ((t2 - ep_anc) / risco_real_pts) >= rr_min) else 0.0)
+                    if alvo_ref > ep_anc:
+                        rr_anc = (alvo_ref - ep_anc) / risco_real_pts
+                        return {
+                            "bloqueado": False,
+                            "ajustado": True,
+                            "entry": round(ep_anc, 6),
+                            "stop": round(sl, 6),
+                            "tp1": round(alvo_ref, 6),
+                            "motivo": (
+                                f"🚀 [EMBARQUE NO FLUXO] A entrada original ({ep:g}) estava {gap_ticks:g} ticks "
+                                f"atrás do preço ({p_at:g}). Entrada ancorada em {ep_anc:g} mantendo o stop "
+                                f"estrutural intacto em {sl:g} ({ticks_reais:g} ticks · alvo {alvo_ref:g} · R:R 1:{rr_anc:.2f})."
+                            ),
+                        }
             else:
                 ep_anc = round((p_at + recuo_embarque_ticks * tk) / tk) * tk
-                sl_anc = round((ep_anc + dist_stop_pts) / tk) * tk
-                alvo_ref = t1 if (t1 < ep_anc and (ep_anc - t1) / dist_stop_pts >= rr_minimo) else t2
-                valido_anc = 0 < alvo_ref < ep_anc and (ep_anc - alvo_ref) / dist_stop_pts >= float(rr_minimo or 1.5)
-
-            if valido_anc:
-                rr_anc = abs(alvo_ref - ep_anc) / dist_stop_pts
-                return {
-                    "bloqueado": False,
-                    "ajustado": True,
-                    "entry": round(ep_anc, 6),
-                    "stop": round(sl_anc, 6),
-                    "motivo": (
-                        f"🚀 [EMBARQUE NO FLUXO] A entrada original ({ep:g}) estava {gap_ticks:g} ticks "
-                        f"atrás do preço ({p_at:g}) e correria risco de ir ao alvo sem executar. "
-                        f"Entrada ancorada em {ep_anc:g} com stop técnico protegido em {sl_anc:g} "
-                        f"({tk_stop_ancorado} ticks · R:R 1:{rr_anc:.2f})."
-                    ),
-                }
+                risco_real_pts = sl - ep_anc
+                ticks_reais = round(risco_real_pts / tk, 1)
+                if min_tk <= ticks_reais <= max_tk_efetivo and risco_real_pts > 0:
+                    rr_min = float(rr_minimo or 1.5)
+                    t1_ok = 0 < t1 < ep_anc and ((ep_anc - t1) / risco_real_pts) >= rr_min
+                    alvo_ref = t1 if t1_ok else (t2 if (0 < t2 < ep_anc and ((ep_anc - t2) / risco_real_pts) >= rr_min) else 0.0)
+                    if 0 < alvo_ref < ep_anc:
+                        rr_anc = (ep_anc - alvo_ref) / risco_real_pts
+                        return {
+                            "bloqueado": False,
+                            "ajustado": True,
+                            "entry": round(ep_anc, 6),
+                            "stop": round(sl, 6),
+                            "tp1": round(alvo_ref, 6),
+                            "motivo": (
+                                f"🚀 [EMBARQUE NO FLUXO] A entrada original ({ep:g}) estava {gap_ticks:g} ticks "
+                                f"atrás do preço ({p_at:g}). Entrada ancorada em {ep_anc:g} mantendo o stop "
+                                f"estrutural intacto em {sl:g} ({ticks_reais:g} ticks · alvo {alvo_ref:g} · R:R 1:{rr_anc:.2f})."
+                            ),
+                        }
 
     return {"bloqueado": False, "ajustado": False, "entry": ep, "stop": sl, "motivo": ""}
 

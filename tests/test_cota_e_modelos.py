@@ -196,12 +196,15 @@ class TestExtrairJsonEOpenRouterVisao(unittest.TestCase):
                 ["LADO_MAX_VISAO_NUVEM", "_b64_da_imagem", "CHAVES_DA_ANALISE",
                  "_CONTRATO_JSON_LOCAL", "prompt_para_visao_local",
                  "analise_local_valida", "extrair_json_analise",
-                 "diagnostico_de_provedor", "analisar_grafico_openrouter"],
+                 "diagnostico_de_provedor", "limpar_raciocinio_ia",
+                 "_executar_openrouter_visao", "analisar_grafico_openrouter",
+                 "descrever_imagem_openrouter"],
                 stubs={
                     "requests": requests,
                     "base64": base64,
                     "BytesIO": BytesIO,
                     "Image": Image,
+                    "time": time,
                     "carregar_chave_provedor": lambda _p: "sk-or-v1-test",
                     "modelos_visao_gratuitos_openrouter": lambda: ["m1:free", "m2:free"],
                 },
@@ -271,6 +274,246 @@ class TestCensuraAcaoEPrintAtomico(unittest.TestCase):
             self.assertEqual(chamadas, [(destino + ".tmp", destino)])
             self.assertTrue(os.path.exists(destino))
             self.assertFalse(os.path.exists(destino + ".tmp"))
+
+
+class TestCorrecoes25NovExecucaoStopRejeicao(unittest.TestCase):
+    def test_embarque_no_fluxo_nunca_inventa_stop_sintetico_e_promove_tp2(self):
+        # Caso 1: preço andou a favor (10 pts = 40 ticks > 24), manter stop real (25500)
+        # deixaria o stop com 72 ticks <= 80 -> pode embarcar mantendo sl=25500 intacto e promovendo tp2=25400.
+        res_ok = tiger_predictive.calibrar_setup_para_orcamento_e_execucao_real(
+            direcao="SELL",
+            entry=25490.0,
+            stop=25500.0,
+            tp1=25478.0,  # já ficou atrás/curto (< 1.5R da nova entrada 25482.0!)
+            tp2=25440.0,
+            preco_atual=25480.0,
+            tick=0.25,
+            valor_por_ponto=2.0,
+            faixa_ticks=(16, 80),
+            orcamento_max_usd=600.0,
+            rr_minimo=1.5,
+        )
+        self.assertTrue(res_ok["ajustado"])
+        self.assertEqual(res_ok["stop"], 25500.0)   # NUNCA inventa stop sintético
+        self.assertEqual(res_ok["entry"], 25482.0)  # +8 ticks de pullback
+        self.assertEqual(res_ok.get("tp1"), 25440.0)  # promoveu tp2 pois 25478 pagava < 1.5R
+
+        # Caso 2: preço já correu 25 pts (100 ticks) além do stop real -> manter stop real
+        # passaria de 80 ticks; NÃO deve inventar stop sintético a 20 pts atrás do preço!
+        res_fomo = tiger_predictive.calibrar_setup_para_orcamento_e_execucao_real(
+            direcao="SELL",
+            entry=25490.0,
+            stop=25500.0,
+            tp1=25450.0,
+            tp2=25350.0,
+            preco_atual=25465.0,
+            tick=0.25,
+            valor_por_ponto=2.0,
+            faixa_ticks=(16, 80),
+            orcamento_max_usd=600.0,
+            rr_minimo=1.5,
+        )
+        self.assertFalse(res_fomo["ajustado"])
+        self.assertEqual(res_fomo["stop"], 25500.0)
+
+    def test_piso_qualidade_rejeita_tp1_invertido_atras_da_entrada(self):
+        ns = carregar(["avaliar_piso_de_qualidade"])
+        f = ns["avaliar_piso_de_qualidade"]
+        # Caso real de 25/11 12:25: SELL @ 25125.5, SL 25145.5, TP1 25250.0 (ACIMA da entrada!)
+        r = f("SELL", entry=25125.5, stop=25145.5, tp1=25250.0, tp2=25080.0,
+              rr_minimo=1.5, probabilidade=90.0, probabilidade_minima=75.0)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["rr"], 0.0)
+
+    def test_faixa_de_stop_dinamica_adapta_alta_volatilidade_e_preserva_dia_calmo(self):
+        from order_flow import agregar_candles, faixa_de_stop_por_atr
+        ns = carregar(
+            ["FAIXA_TICKS_STOP", "TICK_MINIMO", "_MESES_FUTUROS", "VALIDADE_DO_ATR_S",
+             "VALOR_POR_PONTO", "tick_do_ativo", "raiz_do_contrato",
+             "faixa_de_stop_do_ativo", "faixa_de_stop_dinamica"],
+            stubs={"agregar_candles": agregar_candles, "faixa_de_stop_por_atr": faixa_de_stop_por_atr},
+        )
+        dyn = ns["faixa_de_stop_dinamica"]
+        agora = 1_700_000_000.0
+
+        # Dia calmo (ATR 4 pts -> 2.5*4/0.25 = 40 <= 80): preserva faixa fixa (16, 80)
+        self.assertEqual(dyn("MNQZ6", {"MNQ": {"atr": 4.0, "ts": agora}}, agora=agora), (16, 80))
+        # ATR moderado (6 pts -> 0.8*ATR = 19 ticks de piso anti-ruído, teto 80)
+        self.assertEqual(dyn("MNQZ6", {"MNQ": {"atr": 6.0, "ts": agora}}, agora=agora), (19, 80))
+
+        # Dia extremo de 1.000 pts (ATR 25 pts -> 2.5*25/0.25 = 250 -> limitado a 2x = 160 ticks = 40 pts)
+        lo, hi = dyn("MNQZ6", {"MNQ": {"atr": 25.0, "ts": agora}}, agora=agora)
+        self.assertEqual(hi, 160)
+        self.assertEqual(lo, 60)  # max(16, min(80, 60))
+
+        # Aquecimento inicial sem ATR ainda (5 velas fechadas de 5m com amplitude ~35 pts)
+        t0 = 1_700_000_000
+        neg = []
+        for c in range(6):
+            base_t = t0 + c * 300
+            neg.append({"preco": 25500.0, "tamanho": 2, "ts": base_t + 10})
+            neg.append({"preco": 25535.0, "tamanho": 2, "ts": base_t + 100})
+            neg.append({"preco": 25500.0, "tamanho": 2, "ts": base_t + 200})
+        lo2, hi2 = dyn("MNQZ6", None, {"MNQ": neg}, agora=agora)
+        self.assertEqual(hi2, 160)
+
+    def test_tradovate_detecta_modal_account_id_e_nao_confirma_envio(self):
+        import tradovate_auto as tv
+
+        class _BotModal(tv.TradovateAuto):
+            def __init__(self):
+                super().__init__(log=lambda _m: None)
+                self.campos = {}
+
+            def _garantir_formulario(self, tentativas=3):
+                return True
+
+            def localizar(self, palavra):
+                return {"x": 10, "y": 20}
+
+            def clicar_pagina(self, x, y, dry_run=False):
+                pass
+
+            def _selecionar_tipo(self, tipo, pausa=0.45, dry_run=False):
+                return True
+
+            def campos_por_rotulo(self, pedidos, tolerancia=18):
+                out = []
+                for rotulo, _oc, valor in pedidos:
+                    if rotulo == "EXIBIR EM":
+                        out.append({"estado": "OK", "valor": "Ticks"})
+                    else:
+                        if valor is not None:
+                            self.campos[rotulo] = valor
+                        out.append({"estado": "OK", "valor": str(self.campos.get(rotulo, ""))})
+                return out
+
+            def avaliar_js(self, expr):
+                if "Account Id should be specified" in expr or "account id should be specified" in expr:
+                    return json.dumps({
+                        "achou": True,
+                        "erro": "Account Id should be specified. Account Spec should be specified",
+                    })
+                return "{}"
+
+        bot = _BotModal()
+        res = bot.enviar_ordem_com_atm("BUY", 25632.5, 25612.5, 25655.0, 0.25, qtd=10, enviar=True)
+        self.assertFalse(res["ok"])
+        self.assertTrue(res.get("recusa_corretora"))
+        self.assertEqual(res["enviadas"], [])
+        self.assertIn("Account Id should be specified", res["erro"])
+
+
+class TestCorrecoes02DezModelosEChatVisao(unittest.TestCase):
+    def test_descobrir_modelos_ignora_supported_actions_none(self):
+        ns = carregar(
+            ["_MODELOS_PREFERENCIA", "_MODELOS", "_trava_modelos", "descobrir_modelos"],
+            stubs={"threading": threading, "time": time},
+        )
+        ns["_MODELOS"]["lista"] = []
+        ns["_MODELOS"]["invalidos"] = set()
+        ns["_MODELOS"]["descoberta_ts"] = 0
+
+        class _M:
+            def __init__(self, name, actions):
+                self.name = name
+                self.supported_actions = actions
+
+        class _ModelsApi:
+            def list(self):
+                return [
+                    _M("models/broken-none", None),
+                    _M("models/gemini-3-flash-preview", ["generateContent"]),
+                    _M("models/gemini-flash-lite-latest", ["generateContent"]),
+                    _M("models/gemini-3.5-transcribe", ["generateContent"]),
+                    _M("models/gemini-nano-banana-2.1", ["generateContent"]),
+                ]
+
+        class _Client:
+            models = _ModelsApi()
+
+        res = ns["descobrir_modelos"](_Client(), forcar=True)
+        self.assertIn("gemini-3-flash-preview", res)
+        self.assertIn("gemini-flash-lite-latest", res)
+        self.assertNotIn("gemini-3.5-transcribe", res)
+        self.assertNotIn("gemini-nano-banana-2.1", res)
+
+    def test_b64_da_imagem_aceita_caminho_e_rejeita_none(self):
+        from PIL import Image
+        ns = carregar(["LADO_MAX_VISAO_LOCAL", "_b64_da_imagem"],
+                      stubs={"Image": Image, "BytesIO": BytesIO, "base64": base64, "os": os})
+        with self.assertRaises(ValueError):
+            ns["_b64_da_imagem"](None)
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "print.png")
+            Image.new("RGB", (40, 30), (10, 20, 30)).save(p)
+            b64 = ns["_b64_da_imagem"](p, lado_max=64)
+            self.assertTrue(len(b64) > 20)
+
+    def test_openrouter_visao_repesca_429_e_descreve_imagem_para_tiger(self):
+        requests = requests_ou_pular()
+        from PIL import Image
+
+        tentativas = {"n": 0}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                _ = self.rfile.read(n)
+                tentativas["n"] += 1
+                if tentativas["n"] == 1:
+                    body = json.dumps({"error": "rate limit"}).encode()
+                    self.send_response(429)
+                else:
+                    body = json.dumps({"choices": [{"message": {"content": "MNQZ6 em 27373.50 com suporte testado."}}]}).encode()
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/v1/chat/completions"
+            ns = carregar(
+                ["LADO_MAX_VISAO_NUVEM", "_b64_da_imagem", "CHAVES_DA_ANALISE",
+                 "_CONTRATO_JSON_LOCAL", "prompt_para_visao_local",
+                 "analise_local_valida", "extrair_json_analise",
+                 "diagnostico_de_provedor", "limpar_raciocinio_ia",
+                 "_executar_openrouter_visao", "descrever_imagem_openrouter"],
+                stubs={
+                    "requests": requests, "base64": base64, "BytesIO": BytesIO,
+                    "Image": Image, "time": time, "os": os,
+                    "carregar_chave_provedor": lambda _p: "sk-or-v1-test",
+                },
+            )
+            with tempfile.TemporaryDirectory() as td:
+                p = os.path.join(td, "grafico.png")
+                Image.new("RGB", (64, 48), (15, 20, 30)).save(p)
+                txt, mod, mot = ns["descrever_imagem_openrouter"](
+                    p, "Analise", modelos=["m1:free"], timeout=10, url=url,
+                )
+                # wait: backoff_429_seg defaults to 3.0s inside _executar_openrouter_visao -> should recover on 2nd attempt!
+                self.assertEqual(mod, "m1:free")
+                self.assertEqual(mot, "")
+                self.assertIn("MNQZ6", txt)
+                self.assertEqual(tentativas["n"], 2)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_loop_nao_aborta_com_lista_gemini_vazia_antes_do_openrouter(self):
+        with open(os.path.join(RAIZ, "main_app.py"), encoding="utf-8") as f:
+            fonte = f.read()
+        i_exp = fonte.index("Expurga de vez os modelos descontinuados")
+        i_or = fonte.index("RESERVA EM NUVEM COM VISÃO (OPENROUTER GRATUITO)")
+        trecho = fonte[i_exp:i_or]
+        self.assertNotIn("raise RuntimeError", trecho)
 
 
 if __name__ == "__main__":
