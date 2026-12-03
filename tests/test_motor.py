@@ -200,7 +200,10 @@ class TestCicloPerdidoPorErroTemporario(unittest.TestCase):
     """
 
     def _ns(self):
-        return carregar(["classificar_erro_modelo"])
+        # classificar_erro_modelo chama erro_e_cota e erro_e_modelo_inexistente;
+        # o harness só traz constantes sozinho — funções têm de ser listadas.
+        return carregar(["erro_e_cota", "erro_e_modelo_inexistente",
+                         "classificar_erro_modelo"])
 
     def test_503_e_504_sao_temporarios_e_nao_fatais(self):
         ns = self._ns()
@@ -225,7 +228,7 @@ class TestCicloPerdidoPorErroTemporario(unittest.TestCase):
         """Vinte segundos custam quase nada; cinco minutos de mercado, não."""
         fonte = fonte_do_arquivo()
         i = fonte.index("for tentativa in (1, 2):")
-        bloco = fonte[i:i + 6000]
+        bloco = fonte[i:i + 7000]
         self.assertIn("time.sleep(20)", bloco)
         self.assertIn('classificar_erro_modelo(ultimo_erro) == "transitorio"',
                       bloco)
@@ -233,7 +236,7 @@ class TestCicloPerdidoPorErroTemporario(unittest.TestCase):
     def test_a_segunda_passada_e_SO_para_erro_temporario(self):
         fonte = fonte_do_arquivo()
         i = fonte.index("for tentativa in (1, 2):")
-        bloco = fonte[i:i + 6000]
+        bloco = fonte[i:i + 7000]
         self.assertIn("if tentativa == 1", bloco)
         self.assertIn("não insiste", bloco)
 

@@ -27728,6 +27728,14 @@ class SmcQuantApp(ctk.CTk):
                     # (não paga o `rr_minimo` do plano) e quem aprovou o cenário foi `tp2`,
                     # envia `tp2` como alvo da ATM para não mandar bracket negativo de R:R.
                     if getattr(self, "tv_auto_var", None) and self.tv_auto_var.get():
+                        # RR_MINIMO é lido do Plano da conta ativa (mesma fonte
+                        # e mesmo padrão 2.0 do _loop_robo_quant): aqui ele não
+                        # existe como variável — sem isto, acatar com Tradovate
+                        # ligada morre com NameError antes de enviar o bracket.
+                        try:
+                            RR_MINIMO = float(plano_da_conta_ativa().get("rr_minimo", 2.0))
+                        except (TypeError, ValueError):
+                            RR_MINIMO = 2.0
                         _tp1_ev = sinal.get("tp1")
                         _tp2_ev = sinal.get("tp2")
                         _piso_ev = avaliar_piso_de_qualidade(

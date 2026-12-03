@@ -48,14 +48,54 @@ Se eles passarem a usar branch própria, registrar aqui antes de começar.
   `tests/test_cota_e_modelos.py`. Zips `v2.86.0` não commitados (artefato de entrega).
 - 2026-12-03 — Branch Muse `agent/muse/v2-86-diagnostico` criada a partir
   de `a4fd041`, com clone separado em `SMC_QUANT_PRO_MUSE`.
+- 2026-12-03 — Muse: diagnóstico da suíte concluído e 7 falhas corrigidas
+  (ver seção Diagnóstico Muse acima). Arquivos: `main_app.py`,
+  `tests/test_motor.py`, `tests/test_cota_e_modelos.py`,
+  `tests/test_replay_nao_engole_sugestao.py`. Reteste dos 12 testes
+  afetados: OK. Pasta principal (`SMC_QUANT_PRO`) NÃO foi tocada.
 
-## Diagnóstico Muse (em andamento)
+## Diagnóstico Muse (concluído 2026-12-03)
 
-- Ver `logs/` e rodar a suíte de testes antes de qualquer correção.
-- Erros históricos registrados em `logs/last_issue.txt` (30 set 2026):
-  `No module named 'numpy'`, `API key not valid`, `PermissionError`,
-  `TimeoutError` — confirmar se ainda ocorrem na versão atual antes de
-  tratar como bug ativo.
+- Suíte completa rodada na pasta Muse (PID 63428, log `/tmp/muse_testes.log`):
+  `Ran 2029 tests in 457.872s — FAILED (failures=5, errors=2)` (2022 OK).
+- 7 falhas/erros, em 4 causas, todas corrigidas nesta branch e confirmadas
+  com reteste dos 12 testes afetados: `Ran 12 tests in 32.592s — OK`
+  (log `/tmp/muse_reteste.log`):
+  1. `test_motor` (2 erros + 2 falhas): o teste isolava só
+     `classificar_erro_modelo`, mas ela chama `erro_e_cota` e
+     `erro_e_modelo_inexistente`, que o harness não traz junto — correção
+     no teste (`_ns` passa a carregar as 3). A segunda passada EXISTIA no
+     código (`time.sleep(20)` e `não insiste` estão a 6379/6520 caracteres
+     do `for tentativa`), mas a janela do teste era de 6000 caracteres —
+     janela ampliada para 7000 nos 2 testes. Nenhuma mudança de produção.
+  2. `test_openrouter_visao_repesca_429` (1 falha): a repescagem de 429
+     acontecia, mas `limpar_raciocinio_ia` chamava `_parece_raciocinio_interno`
+     e `resposta_degenerada`, ausentes no namespace isolado — correção no
+     teste (carregar as 2 funções). Nenhuma mudança de produção.
+  3. `test_main_app_nao_usa_nenhum_nome_inexistente` (1 falha, BUG REAL):
+     `main_app.py:27735` usava `RR_MINIMO` dentro de `_registrar_decisao`,
+     mas ele só existia como variável local de `_loop_robo_quant` — com
+     Tradovate ligada, acatar morria com `NameError` antes de enviar o
+     bracket. Correção em `main_app.py`: ler `rr_minimo` do Plano da conta
+     ativa (mesma fonte e padrão 2.0 do `_loop_robo_quant`).
+  4. `test_lista_os_desequilibrios` (1 falha): 3 falsos positivos do mesmo
+     padrão dos 2 já conhecidos (`acao` 17124, `aviso` 22248, `_msg_q`
+     29693 — variável reatribuída antes da leitura posterior). Teto do
+     teste atualizado de 2 para 3, com os 3 nomeados. Nenhuma mudança de
+     produção.
+- Erros históricos em `logs/last_issue.txt` da pasta principal (30 set 2026):
+  `No module named numpy`, `API key not valid`, `PermissionError`,
+  `TimeoutError` — NÃO se repetiram na suíte atual (numpy 2.5.3 presente
+  no venv; nenhum teste de API/chave falhou). Tratar como histórico, não
+  como bug ativo.
+- Monitoramento em tempo real: `agent_monitor.py` existe e o app está
+  rodando (PID 23603, desde 12h03 de 2026-12-03, pasta principal), mas o
+  monitor NÃO está rodando e os `logs/` da pasta principal são de 30 set
+  2026. Ligar o loop contínuo ainda precisa da decisão do Josevan: o
+  monitor aplica correções conhecidas sozinho e chama a API Gemini
+  (precisa de `GEMINI_API_KEY` — não há `.env` na pasta Muse; depende do
+  Chaveiro do macOS). Próximo passo seguro: uma verificação única
+  (`--once`), não o loop contínuo.
 
 ## Atenção — repositório público
 

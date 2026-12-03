@@ -485,6 +485,7 @@ class TestCorrecoes02DezModelosEChatVisao(unittest.TestCase):
                  "_CONTRATO_JSON_LOCAL", "prompt_para_visao_local",
                  "analise_local_valida", "extrair_json_analise",
                  "diagnostico_de_provedor", "limpar_raciocinio_ia",
+                 "_parece_raciocinio_interno", "resposta_degenerada",
                  "_executar_openrouter_visao", "descrever_imagem_openrouter"],
                 stubs={
                     "requests": requests, "base64": base64, "BytesIO": BytesIO,
