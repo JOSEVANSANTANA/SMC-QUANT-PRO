@@ -111,3 +111,14 @@ Até lá, qualquer pessoa com o link pode ler o código.
 - Josevan autorizou de forma permanente: merge das correções da branch do Muse para a base `feature/update-v2-85` após cada conjunto de melhorias/correções, e reiniciar o app após a conclusão (verificado: sem posições abertas e heartbeat saudável após o restart).
 - Merge 2026-12-03: `agent/muse/v2-86-diagnostico` (b4abda4 testes, 3d263d5 monitor) incorporado à base via fast-forward e enviado ao GitHub. App reiniciado: PID antigo 23603 → novo PID 66264, heartbeat healthy 20:53:32.
 - Branches do Claude vistas no remoto em 2026-12-03 (não tocadas pelo Muse): `claude/correcoes-sobre-antigravity`, `claude/risco-por-operacao`, `claude/smc-quant-pro-context-009yzj`.
+
+## Mitigação de stops + ACATAR — 2026-12-03 noite (Muse)
+
+- Autorização do Josevan (22:24): "Fazer os dois: mitigação e ACATAR".
+- Commit `7c28c3c` na branch Muse, merge `0f8a3aa` na base (fast-forward) e push ao GitHub.
+- Tarefa 1 — mitigação: `validar_coerencia_sinal_ia` passou a bloquear BUY/SELL cuja tese contradiz a direção (vocabulário real usado em 03/12: "pressão vendedora/compradora", "estrutura de baixa/alta", "busca de liquidez inferior/superior" etc.); pausa após virada de direção — no ciclo da virada não há auto-execução, a sugestão continua para acatar manual marcada como virada; a mensagem do WhatsApp anuncia o que vai acontecer (`_autonomo` calculado antes dela).
+- Tarefa 2 — ACATAR: `_ler_saida_motor` persiste o stdout do motor em `motor.log` (rotação 2 MB); o poller avisa no WhatsApp quando um ACATAR/DISPENSAR chega obsoleto, em vez de descartar em silêncio; `motor/index.js` (MOTOR_BUILD seguro-v8) registra todo comando reconhecido em `comandos.log`.
+- Testes: 9 novos (coerência, virada, acatar); suíte completa 2038 testes OK (521 s). Antes: 2029 testes com 5 falhas + 2 erros.
+- Restart 23:02: PID 66264 → 77044 (0 posições ABERTA em 47; heartbeat healthy 23:02:53). Motor reiniciado às 23:06 com o código novo (PID 77416, MOTOR_BUILD seguro-v8, `motor.log` criado); ponte CONECTADO, sem quedas desde o restart.
+- Pendente: teste STATUS pelo Josevan no grupo (enviar STATUS e confirmar que o app responde). `comandos.log` só é criado no primeiro comando reconhecido após o restart.
+- Observação: a ponte Baileys registrou quedas "sessão corrompida" às 21:43 e 22:33 e uma queda (428) às 22:44 de 03/12 — antes das correções; o `motor.log` agora permite investigar a próxima.
