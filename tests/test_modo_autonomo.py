@@ -503,6 +503,40 @@ class TestViradaRecenteNaoExecutaSozinha(unittest.TestCase):
         self.assertIn("JANELA_VIRADA_SEG = 7 * 60", fonte)
         self.assertIn("< JANELA_VIRADA_SEG)", fonte)
 
+    def test_fuga_virada_sinal_forte_executa(self):
+        """03/12 noite: SELL 88% / R:R 2.0 apos virada nao pode ficar de
+        fora — sinal forte escapa da pausa."""
+        ns = carregar(["decidir_execucao_autonoma"])
+        executa, motivo = ns["decidir_execucao_autonoma"](
+            True, False, 2, virada_recente=True,
+            probabilidade=88.0, rr=2.0)
+        self.assertTrue(executa)
+        self.assertIn("sinal forte", motivo)
+
+    def test_fuga_virada_sinal_fraco_continua_barrado(self):
+        """Apos virada, prob baixa ou R:R baixo continuam barrados."""
+        ns = carregar(["decidir_execucao_autonoma"])
+        executa, _ = ns["decidir_execucao_autonoma"](
+            True, False, 2, virada_recente=True,
+            probabilidade=70.0, rr=2.5)
+        self.assertFalse(executa)
+        executa, _ = ns["decidir_execucao_autonoma"](
+            True, False, 2, virada_recente=True,
+            probabilidade=88.0, rr=1.5)
+        self.assertFalse(executa)
+
+    def test_fuga_virada_sem_numeros_continua_barrado(self):
+        """Sem prob/R:R informados, a trava vale (padrao seguro)."""
+        ns = carregar(["decidir_execucao_autonoma"])
+        executa, _ = ns["decidir_execucao_autonoma"](
+            True, False, 2, virada_recente=True)
+        self.assertFalse(executa)
+
+    def test_mensagem_da_virada_diz_a_janela_real(self):
+        """O aviso da virada citava 30 min com a janela em 7 min."""
+        fonte = fonte_do_arquivo()
+        self.assertIn('(últimos {JANELA_VIRADA_SEG // 60} min)', fonte)
+
     def test_sem_virada_nada_muda(self):
         ns = carregar(["decidir_execucao_autonoma"])
         executa, motivo = ns["decidir_execucao_autonoma"](
@@ -513,7 +547,7 @@ class TestViradaRecenteNaoExecutaSozinha(unittest.TestCase):
     def test_o_ciclo_segura_a_execucao_no_ciclo_da_virada(self):
         """O gancho da virada fica no ciclo, antes da chamada que executa."""
         fonte = fonte_do_arquivo()
-        self.assertIn("elif self._modo_autonomo() and _virada_recente:", fonte)
+        self.assertIn("elif self._modo_autonomo() and _virada_recente and not _fuga_virada:", fonte)
         i_virada = fonte.index("acabou de virar de lado")
         i_exec = fonte.index("self._acatar_sozinha(")
         self.assertLess(i_virada, i_exec)
