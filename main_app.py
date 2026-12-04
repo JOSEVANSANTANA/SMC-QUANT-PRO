@@ -29007,6 +29007,11 @@ class SmcQuantApp(ctk.CTk):
         # tratada como indecisão do mercado, não como cenário novo. Nela, virar
         # a mão exige probabilidade acima do piso normal.
         JANELA_ANTI_CHICOTE_SEG = 30 * 60
+        # PAUSA PÓS-VIRADA (03/12, decisão do Josevan): depois que o cenário
+        # vira de lado, a auto-execução fica pausada por 7 min — 30 min era
+        # tempo demais para o ritmo dele. Só vale para AUTO-execução; a
+        # sugestão continua aparecendo para acatar à mão.
+        JANELA_VIRADA_SEG = 7 * 60
         MARGEM_ANTI_CHICOTE = 10.0
         HORA_INICIO = config_horario.get("hora_inicio", "09:00")
         HORA_FIM = config_horario.get("hora_fim", "17:00")
@@ -30947,7 +30952,7 @@ class SmcQuantApp(ctk.CTk):
                         # VIRADA RECENTE (03/12): o lado inverteu há pouco —
                         # ou o sinal oposto está no log (`chicote`), ou um
                         # cenário foi invalidado pela virada neste ciclo ou
-                        # nos últimos 30 min (`_ultima_virada_ts`). A
+                        # nos últimos 7 min (`_ultima_virada_ts`). A
                         # sugestão continua valendo, mas NÃO é executada
                         # sozinha: virada se acata à mão. É o que faltou em
                         # 03/12 às 21:54 — BUY de 90% três minutos depois de
@@ -30956,7 +30961,7 @@ class SmcQuantApp(ctk.CTk):
                         # bastaria.
                         _virada_recente = bool(chicote) or (
                             (time.time() - getattr(self, "_ultima_virada_ts", 0))
-                            < JANELA_ANTI_CHICOTE_SEG)
+                            < JANELA_VIRADA_SEG)
 
                         # JÁ ESTÁ POSICIONADO NESSE ATIVO? A decisão é de CÓDIGO, não do
                         # modelo — e o cenário contra a posição vira alerta ou virada de mão.
