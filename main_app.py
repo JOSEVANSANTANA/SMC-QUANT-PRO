@@ -6552,8 +6552,19 @@ def risco_para_perseguir_a_meta(plano=None, lucro_ciclo=None):
 #  plano devolve zero contrato (drawdown do dia consumido, margem insuficiente,
 #  stop curto demais), não existe ordem para enviar. Zero contrato não é "envia
 #  um" — é "hoje não".
+# FUGA DA TRAVA DE VIRADA (03/12 noite, decisão do Josevan): a trava de
+# virada não pode custar uma boa entrada — ela barrava no relógio, sem olhar
+# o sinal (o SELL 88% / R:R 2.0 das 23:33 ficou de fora). Um sinal FORTE
+# escapa da pausa: prob >= 85% e R:R >= 2.0. O que continua barrado depois
+# de virada é sinal fraco — e a coerência com a tese, que já virou HOLD
+# antes de chegar aqui, continua valendo para todo mundo.
+PROB_MINIMA_FUGA_VIRADA = 85.0
+RR_MINIMO_FUGA_VIRADA = 2.0
+
+
 def decidir_execucao_autonoma(automacao_ligada, modo_teste, contratos,
-                              motivo_limite=None, virada_recente=False):
+                              motivo_limite=None, virada_recente=False,
+                              probabilidade=None, rr=None):
     """Esta sugestão vira ordem sozinha? Devolve (executa, motivo).
 
     Função PURA e determinística: é ela que decide mandar dinheiro para a
@@ -6561,9 +6572,16 @@ def decidir_execucao_autonoma(automacao_ligada, modo_teste, contratos,
     Chrome, sem mercado e sem interface.
 
     03/12: `virada_recente=True` (o cenário acabou de inverter de lado)
-    também barra a execução sozinha — a sugestão continua valendo para
-    acatar manual, mas o robô não entra sozinho no ciclo da virada."""
-    if virada_recente:
+    barra a execução sozinha — a sugestão continua valendo para
+    acatar manual, mas o robô não entra sozinho no ciclo da virada.
+    Exceção (03/12 noite): sinal FORTE escapa da pausa — prob >= 85% e
+    R:R >= 2.0. Sem probabilidade/R:R informados, a trava continua
+    valendo (padrão seguro)."""
+    fuga_virada = bool(virada_recente) and (
+        probabilidade is not None and rr is not None
+        and probabilidade >= PROB_MINIMA_FUGA_VIRADA
+        and rr >= RR_MINIMO_FUGA_VIRADA)
+    if virada_recente and not fuga_virada:
         return False, ("o cenário acabou de virar de lado — não vou executar "
                        "sozinha no ciclo da virada; acate você mesmo se quiser "
                        "entrar")
@@ -6581,6 +6599,9 @@ def decidir_execucao_autonoma(automacao_ligada, modo_teste, contratos,
     if modo_teste:
         return True, ("MODO TESTE: preencho o ticket e conferi os campos, mas "
                       "NÃO clico em Enviar")
+    if fuga_virada:
+        return True, (f"virada recente, mas sinal forte (prob {probabilidade:.0f}%, "
+                      f"R:R {rr:.2f}) — executando sozinha")
     return True, "executando sozinha"
 
 
@@ -22518,7 +22539,8 @@ class SmcQuantApp(ctk.CTk):
             return False
 
     def _acatar_sozinha(self, sinal_id, direcao, ativo, contratos,
-                        motivo_limite=None, virada_recente=False):
+                        motivo_limite=None, virada_recente=False,
+                        probabilidade=None, rr=None):
         """Acata a sugestão sem perguntar, quando o modo autônomo está ligado.
 
         Passa pelo MESMO caminho do botão 'Acatei' — `_registrar_decisao` — de
@@ -22529,7 +22551,8 @@ class SmcQuantApp(ctk.CTk):
         executa, motivo = decidir_execucao_autonoma(
             self._modo_autonomo(),
             bool(self._tradovate_preferencia("dry_run")),
-            contratos, motivo_limite, virada_recente=virada_recente)
+            contratos, motivo_limite, virada_recente=virada_recente,
+            probabilidade=probabilidade, rr=rr)
         if not executa:
             if self._modo_autonomo():
                 self.log(f"🤖 NÃO executei sozinha: {motivo}.")
@@ -31313,7 +31336,13 @@ class SmcQuantApp(ctk.CTk):
                             # o interruptor, prometeria uma ordem que não vai
                             # sair. Tempo verbal é honestidade aqui, e já
                             # custou caro uma vez.
-                            _autonomo = self._modo_autonomo() and not _e_aumento and not _virada_recente
+                            # FUGA DA TRAVA DE VIRADA (03/12 noite): sinal forte
+                            # (prob >= 85% e R:R >= 2.0) escapa da pausa — a
+                            # trava só segura sinal fraco depois da virada.
+                            _fuga_virada = bool(_virada_recente) and (
+                                probabilidade >= PROB_MINIMA_FUGA_VIRADA
+                                and rr_sinal >= RR_MINIMO_FUGA_VIRADA)
+                            _autonomo = self._modo_autonomo() and not _e_aumento and (not _virada_recente or _fuga_virada)
                             mensagem_wpp = (
                                 f"📘 *Estudo de Cenário — {ativo}*\n"
                                 f"🕐 {time.strftime('%d/%m/%Y %H:%M:%S')}\n"
@@ -31426,11 +31455,11 @@ class SmcQuantApp(ctk.CTk):
                                     "diário — acate se quiser somar.")
                                 self.log(aviso_aum)
                                 self._chat_feed(aviso_aum)
-                            elif self._modo_autonomo() and _virada_recente:
+                            elif self._modo_autonomo() and _virada_recente and not _fuga_virada:
                                 aviso_vir = (
                                     f"↔️ NÃO executei sozinha o {acao} {ativo}: "
                                     "o cenário acabou de virar de lado "
-                                    f"(últimos {JANELA_ANTI_CHICOTE_SEG // 60} min) "
+                                    f"(últimos {JANELA_VIRADA_SEG // 60} min) "
                                     "— entrar sozinha no ciclo da virada é o "
                                     "padrão que tomou stop nas duas pontas em "
                                     "03/12. A sugestão está no diário — acate "
@@ -31446,7 +31475,9 @@ class SmcQuantApp(ctk.CTk):
                                     novo_sinal_id, acao, ativo,
                                     sizing.get("contratos"),
                                     sizing.get("motivo_limite"),
-                                    virada_recente=_virada_recente)
+                                    virada_recente=_virada_recente,
+                                    probabilidade=probabilidade,
+                                    rr=rr_sinal)
                             self.after(0, self._atualizar_dashboard)
 
                         else:
