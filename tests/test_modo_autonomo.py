@@ -496,6 +496,13 @@ class TestViradaRecenteNaoExecutaSozinha(unittest.TestCase):
         self.assertFalse(executa)
         self.assertIn("virar de lado", motivo)
 
+    def test_pausa_pos_virada_e_de_7_minutos(self):
+        """03/12, decisão do Josevan: 30 min de pausa pós-virada era tempo
+        demais — a pausa passa a ser de 7 min (só auto-execução)."""
+        fonte = fonte_do_arquivo()
+        self.assertIn("JANELA_VIRADA_SEG = 7 * 60", fonte)
+        self.assertIn("< JANELA_VIRADA_SEG)", fonte)
+
     def test_sem_virada_nada_muda(self):
         ns = carregar(["decidir_execucao_autonoma"])
         executa, motivo = ns["decidir_execucao_autonoma"](
