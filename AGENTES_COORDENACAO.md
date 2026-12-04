@@ -106,3 +106,8 @@ Em 2026-12-03 o GitHub informava este repositório como **público**
 (`private: false`). Se o código deve ficar privado, o Josevan precisa
 mudar para privado em GitHub > Settings > Danger Zone > Change visibility.
 Até lá, qualquer pessoa com o link pode ler o código.
+
+## Atualização 2026-12-03 (Muse)
+- Josevan autorizou de forma permanente: merge das correções da branch do Muse para a base `feature/update-v2-85` após cada conjunto de melhorias/correções, e reiniciar o app após a conclusão (verificado: sem posições abertas e heartbeat saudável após o restart).
+- Merge 2026-12-03: `agent/muse/v2-86-diagnostico` (b4abda4 testes, 3d263d5 monitor) incorporado à base via fast-forward e enviado ao GitHub. App reiniciado: PID antigo 23603 → novo PID 66264, heartbeat healthy 20:53:32.
+- Branches do Claude vistas no remoto em 2026-12-03 (não tocadas pelo Muse): `claude/correcoes-sobre-antigravity`, `claude/risco-por-operacao`, `claude/smc-quant-pro-context-009yzj`.
