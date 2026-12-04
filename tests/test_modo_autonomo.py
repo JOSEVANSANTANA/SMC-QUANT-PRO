@@ -482,3 +482,32 @@ class TestElaNaoPodeDizerQueFezOQueNaoFEZ(unittest.TestCase):
         fonte = self._fonte()
         i = fonte.index("NÃO ENVIEI")
         self.assertIn("NENHUMA ordem foi para a plataforma", fonte[i:i + 500])
+
+
+class TestViradaRecenteNaoExecutaSozinha(unittest.TestCase):
+    """03/12: BUY de 90% às 21:54, três minutos depois de o cenário ter
+    virado para SELL — a trava de virada de mão só barrava probabilidade
+    baixa, e o auto-executar passou. Virada agora exige acatar manual."""
+
+    def test_virada_recente_bloqueia_execucao_sozinha(self):
+        ns = carregar(["decidir_execucao_autonoma"])
+        executa, motivo = ns["decidir_execucao_autonoma"](
+            True, False, 2, virada_recente=True)
+        self.assertFalse(executa)
+        self.assertIn("virar de lado", motivo)
+
+    def test_sem_virada_nada_muda(self):
+        ns = carregar(["decidir_execucao_autonoma"])
+        executa, motivo = ns["decidir_execucao_autonoma"](
+            True, False, 2, virada_recente=False)
+        self.assertTrue(executa)
+        self.assertIn("sozinha", motivo)
+
+    def test_o_ciclo_segura_a_execucao_no_ciclo_da_virada(self):
+        """O gancho da virada fica no ciclo, antes da chamada que executa."""
+        fonte = fonte_do_arquivo()
+        self.assertIn("elif self._modo_autonomo() and _virada_recente:", fonte)
+        i_virada = fonte.index("acabou de virar de lado")
+        i_exec = fonte.index("self._acatar_sozinha(")
+        self.assertLess(i_virada, i_exec)
+        self.assertIn("_virada_recente = bool(chicote)", fonte)

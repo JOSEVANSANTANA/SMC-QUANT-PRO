@@ -78,6 +78,70 @@ class TestCoerenciaSinalIA(unittest.TestCase):
         self.assertEqual(acao_corr, "BUY")
         self.assertEqual(motivo, "")
 
+    def test_buy_com_vocabulario_bearish_da_tese_e_bloqueado(self):
+        """03/12: a tese das 22:12 dizia 'pressão vendedora' e 'estrutura
+        de baixa' e o BUY passou — essas frases não estavam na lista."""
+        ns = _ns()
+        sinal = {
+            "action": "BUY",
+            "entry_price": 26265.0,
+            "stop_loss": 26245.0,
+            "take_profit_1": 26335.0,
+            "confluence_factors": [
+                "Liquidity sweep",
+                "FVG / ineficiência",
+            ],
+            "market_analysis": (
+                "A leitura indica continuidade da pressão vendedora em "
+                "direção a fundos anteriores, respeitando a estrutura de "
+                "baixa recente. O preço negocia próximo a 26275.50 após "
+                "buscar regiões de liquidez inferior."
+            ),
+        }
+        ok, acao_corr, motivo = ns["validar_coerencia_sinal_ia"](sinal)
+        self.assertFalse(ok)
+        self.assertEqual(acao_corr, "HOLD")
+        self.assertIn("contradição textual", motivo)
+
+    def test_sell_com_vocabulario_bullish_da_tese_e_bloqueado(self):
+        ns = _ns()
+        sinal = {
+            "action": "SELL",
+            "entry_price": 26265.0,
+            "stop_loss": 26285.0,
+            "take_profit_1": 26195.0,
+            "confluence_factors": ["Liquidity sweep"],
+            "market_analysis": (
+                "A leitura indica continuidade da pressão compradora em "
+                "direção a topos anteriores, respeitando a estrutura de "
+                "alta recente. O preço busca regiões de liquidez superior."
+            ),
+        }
+        ok, acao_corr, motivo = ns["validar_coerencia_sinal_ia"](sinal)
+        self.assertFalse(ok)
+        self.assertEqual(acao_corr, "HOLD")
+        self.assertIn("contradição textual", motivo)
+
+    def test_texto_misto_com_os_dois_lados_nao_bloqueia(self):
+        """Texto que cita os dois lados não é contradição provada."""
+        ns = _ns()
+        sinal = {
+            "action": "BUY",
+            "entry_price": 26265.0,
+            "stop_loss": 26245.0,
+            "take_profit_1": 26335.0,
+            "confluence_factors": ["Order Block bullish"],
+            "market_analysis": (
+                "Apesar da pressão vendedora da manhã, a estrutura de alta "
+                "se confirmou com o rompimento e a pressão compradora "
+                "domina agora."
+            ),
+        }
+        ok, acao_corr, motivo = ns["validar_coerencia_sinal_ia"](sinal)
+        self.assertTrue(ok)
+        self.assertEqual(acao_corr, "BUY")
+        self.assertEqual(motivo, "")
+
 
 class TestContraTendenciaForte(unittest.TestCase):
     """Item 13: Bloqueia operações contra tendência direcional forte sem reversão estrutural."""

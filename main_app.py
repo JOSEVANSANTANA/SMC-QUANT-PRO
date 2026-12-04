@@ -6553,12 +6553,20 @@ def risco_para_perseguir_a_meta(plano=None, lucro_ciclo=None):
 #  stop curto demais), não existe ordem para enviar. Zero contrato não é "envia
 #  um" — é "hoje não".
 def decidir_execucao_autonoma(automacao_ligada, modo_teste, contratos,
-                              motivo_limite=None):
+                              motivo_limite=None, virada_recente=False):
     """Esta sugestão vira ordem sozinha? Devolve (executa, motivo).
 
     Função PURA e determinística: é ela que decide mandar dinheiro para a
     plataforma sem ninguém olhando, e por isso precisa ser conferível sem
-    Chrome, sem mercado e sem interface."""
+    Chrome, sem mercado e sem interface.
+
+    03/12: `virada_recente=True` (o cenário acabou de inverter de lado)
+    também barra a execução sozinha — a sugestão continua valendo para
+    acatar manual, mas o robô não entra sozinho no ciclo da virada."""
+    if virada_recente:
+        return False, ("o cenário acabou de virar de lado — não vou executar "
+                       "sozinha no ciclo da virada; acate você mesmo se quiser "
+                       "entrar")
     if not automacao_ligada:
         return False, ("automação da Tradovate desligada — a sugestão fica "
                        "aguardando o seu ACATAR, como antes")
@@ -6726,15 +6734,39 @@ def validar_coerencia_sinal_ia(sinal):
     analise = str(sinal.get("market_analysis") or "").lower()
     texto = f"{confls} | {analise}"
 
+    # 03/12: o vocabulário que a IA de fato usa para dizer "o fluxo é
+    # vendedor" NÃO estava aqui — "pressão vendedora", "estrutura de
+    # baixa", "busca de liquidez inferior" e "em direção a fundos
+    # anteriores" passavam, e um BUY contra a própria tese saía como
+    # sugestão (21:54 e 22:09 de 03/12, NQZ6). A lista agora cobre o
+    # vocabulário direcional da tese, não só a frase da entrada.
+    # Fora de propósito: "fundos anteriores" sozinho (pode ser o suporte
+    # que segurou — tese de COMPRA) e "fluxo institucional" sem lado.
     marcas_venda_explicita = (
         "entrada curta", "entrada vendida", "operação de venda", "operacao de venda",
         "venda posicionada", "vender no order block", "order block bearish",
         "order block de venda", "bloco de ordens vendedoras",
+        "pressão vendedora", "pressao vendedora", "estrutura de baixa",
+        "estrutura baixista", "tendência de baixa", "tendencia de baixa",
+        "viés de baixa", "vies de baixa", "viés baixista", "vies baixista",
+        "fluxo vendedor", "fluxo de venda",
+        "continuidade da pressão vendedora", "continuidade da pressao vendedora",
+        "em direção a fundos anteriores", "direção a fundos anteriores",
+        "busca de liquidez inferior", "buscar regiões de liquidez inferior",
+        "buscar regioes de liquidez inferior",
     )
     marcas_compra_explicita = (
         "entrada comprada", "entrada longa", "operação de compra", "operacao de compra",
         "compra posicionada", "comprar no order block", "order block bullish",
         "order block de compra", "bloco de ordens compradoras",
+        "pressão compradora", "pressao compradora", "estrutura de alta",
+        "estrutura altista", "tendência de alta", "tendencia de alta",
+        "viés de alta", "vies de alta", "viés altista", "vies altista",
+        "fluxo comprador", "fluxo de compra",
+        "continuidade da pressão compradora", "continuidade da pressao compradora",
+        "em direção a topos anteriores", "direção a topos anteriores",
+        "busca de liquidez superior", "buscar regiões de liquidez superior",
+        "buscar regioes de liquidez superior",
     )
     tem_venda = any(m in texto for m in marcas_venda_explicita)
     tem_compra = any(m in texto for m in marcas_compra_explicita)
@@ -22486,7 +22518,7 @@ class SmcQuantApp(ctk.CTk):
             return False
 
     def _acatar_sozinha(self, sinal_id, direcao, ativo, contratos,
-                        motivo_limite=None):
+                        motivo_limite=None, virada_recente=False):
         """Acata a sugestão sem perguntar, quando o modo autônomo está ligado.
 
         Passa pelo MESMO caminho do botão 'Acatei' — `_registrar_decisao` — de
@@ -22497,7 +22529,7 @@ class SmcQuantApp(ctk.CTk):
         executa, motivo = decidir_execucao_autonoma(
             self._modo_autonomo(),
             bool(self._tradovate_preferencia("dry_run")),
-            contratos, motivo_limite)
+            contratos, motivo_limite, virada_recente=virada_recente)
         if not executa:
             if self._modo_autonomo():
                 self.log(f"🤖 NÃO executei sozinha: {motivo}.")
@@ -28222,6 +28254,9 @@ class SmcQuantApp(ctk.CTk):
                 if r.status_code != 200:
                     continue
                 comandos = r.json().get("comandos", [])
+                # Uma resposta por leva: se vários comandos obsoletos
+                # chegarem juntos, um aviso basta (ver abaixo).
+                self._avisei_comando_obsoleto = False
             except Exception:
                 continue  # motor fora do ar ou sem resposta: tenta no próximo ciclo
 
@@ -28320,6 +28355,20 @@ class SmcQuantApp(ctk.CTk):
                         idade = int((time.time() * 1000 - ts_cmd) / 1000)
                         self.log(f"⌛ Comando {tipo} do WhatsApp ignorado (obsoleto: "
                                   f"{idade}s na fila — provavelmente de antes de reabrir o app).")
+                        # 03/12: o silêncio aqui era o defeito. O ACATAR das
+                        # 22:14 chegou (ou ficou preso) e sumiu sem resposta —
+                        # ele mandou de novo sem saber se tinha sido ouvido.
+                        # Comando de AÇÃO obsoleto agora AVISA no WhatsApp,
+                        # uma vez por leva, em vez de sumir.
+                        if not getattr(self, "_avisei_comando_obsoleto", False):
+                            self._avisei_comando_obsoleto = True
+                            enviar_relatorio_whatsapp(
+                                f"⌛ Recebi seu {tipo}, mas ele chegou aqui "
+                                f"com {idade}s de atraso (ponte lenta) e o "
+                                f"cenário pode já ter expirado — NÃO apliquei. "
+                                f"Se ainda houver sugestão aguardando, responda "
+                                f"{tipo} de novo.",
+                                None, self.log)
                         continue
                     sinal = self._ultimo_sinal_pendente()
                     if not sinal:
@@ -28622,6 +28671,31 @@ class SmcQuantApp(ctk.CTk):
         # (o stream vem em bytes). readline() bloqueia até ter uma linha ou
         # o processo fechar — isso funciona de forma confiável no Windows,
         # ao contrário do text=True + bufsize=1 que engasgava.
+        #
+        # 03/12: o stdout do motor também é PERSISTIDO em motor.log (pasta
+        # do motor). Antes ele só ia para a janela do app — quando o app
+        # fechava ou reiniciava, o registro sumia junto. Foi por isso que o
+        # ACATAR perdido das 22:14 de 03/12 não deixou rastro nenhum para
+        # diagnosticar: não dava para saber se a ponte viu a mensagem.
+        # Agora cada linha do motor fica no disco (rotação simples em 2 MB),
+        # e o próximo comando perdido é investigável.
+        caminho_log_motor = os.path.join(DIR_DADOS_MOTOR, "motor.log")
+        _log_motor = None
+        try:
+            os.makedirs(DIR_DADOS_MOTOR, exist_ok=True)
+            if (os.path.exists(caminho_log_motor)
+                    and os.path.getsize(caminho_log_motor) > 2_000_000):
+                try:
+                    os.replace(caminho_log_motor, caminho_log_motor + ".1")
+                except OSError:
+                    pass
+            _log_motor = open(caminho_log_motor, "a", encoding="utf-8",
+                              errors="replace")
+            _log_motor.write("=== motor.log iniciado "
+                             + time.strftime("%d/%m/%Y %H:%M:%S") + " ===\n")
+            _log_motor.flush()
+        except Exception:
+            _log_motor = None
         try:
             for linha_bytes in iter(self.processo_motor.stdout.readline, b""):
                 if not linha_bytes:
@@ -28629,8 +28703,20 @@ class SmcQuantApp(ctk.CTk):
                 texto = linha_bytes.decode("utf-8", errors="replace").rstrip()
                 if texto:
                     self.log(texto)
+                    if _log_motor is not None:
+                        try:
+                            _log_motor.write(texto + "\n")
+                            _log_motor.flush()
+                        except Exception:
+                            _log_motor = None
         except Exception as e:
             self.log(f"(leitura de log encerrada: {e})")
+        finally:
+            if _log_motor is not None:
+                try:
+                    _log_motor.close()
+                except Exception:
+                    pass
 
         self.motor_rodando = False
         if not self.parar_solicitado:
@@ -30701,6 +30787,11 @@ class SmcQuantApp(ctk.CTk):
                                 f"cenário mudou para {acao}", permitir_liquidar_posicao=True)
                             if sid_inv in getattr(self, "_sinais_notificados", set()):
                                 self._sinais_notificados.discard(sid_inv)
+                            # VIRADA REGISTRADA (03/12): o cenário inverteu
+                            # de lado neste ciclo. Um sinal do lado novo que
+                            # sair agora não pode ser executado sozinho — ver
+                            # `_virada_recente` no bloco ANTI-CHICOTE abaixo.
+                            self._ultima_virada_ts = time.time()
                             sinal_ativo = {"estado": "ENCERRADA"}
                             self.after(0, self._atualizar_dashboard)
 
@@ -30714,6 +30805,9 @@ class SmcQuantApp(ctk.CTk):
                         # estado destes vazando de um ciclo para o outro seria
                         # pior do que não existir.
                         _e_aumento = False
+                        # VIRADA RECENTE: zerado a cada ciclo, como
+                        # `_e_aumento` — ver o bloco ANTI-CHICOTE abaixo.
+                        _virada_recente = False
 
                         # LEITURA CONGELADA: entra na MESMA porta que os outros
                         # filtros (`repetido`), porque o efeito é o mesmo — não
@@ -30850,6 +30944,20 @@ class SmcQuantApp(ctk.CTk):
                                 "para virar a mão. Mercado indeciso não é oportunidade — "
                                 "é a armadilha que faz tomar stop nas duas pontas.")
 
+                        # VIRADA RECENTE (03/12): o lado inverteu há pouco —
+                        # ou o sinal oposto está no log (`chicote`), ou um
+                        # cenário foi invalidado pela virada neste ciclo ou
+                        # nos últimos 30 min (`_ultima_virada_ts`). A
+                        # sugestão continua valendo, mas NÃO é executada
+                        # sozinha: virada se acata à mão. É o que faltou em
+                        # 03/12 às 21:54 — BUY de 90% três minutos depois de
+                        # o cenário ter virado para SELL, e o SELL da virada
+                        # nem virou sinal no log, então só o `chicote` não
+                        # bastaria.
+                        _virada_recente = bool(chicote) or (
+                            (time.time() - getattr(self, "_ultima_virada_ts", 0))
+                            < JANELA_ANTI_CHICOTE_SEG)
+
                         # JÁ ESTÁ POSICIONADO NESSE ATIVO? A decisão é de CÓDIGO, não do
                         # modelo — e o cenário contra a posição vira alerta ou virada de mão.
                         if not repetido and acao in ("BUY", "SELL") and qualidade_ok:
@@ -30879,6 +30987,9 @@ class SmcQuantApp(ctk.CTk):
                                         _pos_ab.get("confluencias"))
                                 except Exception:
                                     pass
+                                # VIRADA REGISTRADA (03/12): ver o comentário
+                                # no bloco de invalidação por virada acima.
+                                self._ultima_virada_ts = time.time()
                                 sinal_ativo = {"estado": "ENCERRADA"}
                                 # Continua para criar e enviar o novo sinal de entrada com ATM!
                             elif _dec == "BLOQUEIA":
@@ -31189,6 +31300,15 @@ class SmcQuantApp(ctk.CTk):
                                     "R:R do trade inteiro. Se você quer o 1:2 cheio, "
                                     "leve tudo até o Objetivo 2.")
 
+                            # `_autonomo` diz se a ordem VAI sair sozinha.
+                            # Aumento de posição não sai sozinho nem com o
+                            # modo ligado, e virada de lado também não
+                            # (03/12) — e a mensagem do WhatsApp abaixo
+                            # anuncia o que VAI acontecer. Se ela olhasse só
+                            # o interruptor, prometeria uma ordem que não vai
+                            # sair. Tempo verbal é honestidade aqui, e já
+                            # custou caro uma vez.
+                            _autonomo = self._modo_autonomo() and not _e_aumento and not _virada_recente
                             mensagem_wpp = (
                                 f"📘 *Estudo de Cenário — {ativo}*\n"
                                 f"🕐 {time.strftime('%d/%m/%Y %H:%M:%S')}\n"
@@ -31221,20 +31341,19 @@ class SmcQuantApp(ctk.CTk):
                                     "Confirmo em seguida se ela foi aceita.\n"
                                     "Para voltar a decidir você mesmo, desligue "
                                     "'Ligar automação' em Configurações.\n\n")
-                                   if self._modo_autonomo() else
-                                   ("❓ *Deseja acatar este cenário?*\n"
+                                   if _autonomo else
+                                   (("⚠️ VIRADA DE LADO: o cenário acabou de inverter — por isso "
+                                     "não executei sozinha; decida você.\n\n"
+                                     if _virada_recente and self._modo_autonomo() else "")
+                                    + "❓ *Deseja acatar este cenário?*\n"
                                     "Responda *ACATAR* para eu registrar e plotar as ordens (entrada, "
                                     "stop e alvo) na plataforma, ou *NÃO ACATAR* para dispensar.\n\n"))
                                 + "_Material educacional. A decisão de operar é sua._"
                             )
                             enviar_relatorio_whatsapp(mensagem_wpp, screenshot, self.log)
-                            # `_autonomo` diz se o modo está LIGADO. Só que
-                            # aumento de posição não sai sozinho nem com ele
-                            # ligado, e as mensagens abaixo anunciam o que VAI
-                            # ACONTECER — se elas olharem só o interruptor, vão
-                            # prometer uma ordem que não vai sair. Tempo verbal
-                            # é honestidade aqui, e já custou caro uma vez.
-                            _autonomo = self._modo_autonomo() and not _e_aumento
+                            # `_autonomo` já foi calculado ANTES da mensagem do
+                            # WhatsApp acima, para a mensagem anunciar o que
+                            # VAI acontecer (ver o comentário lá).
                             falar(
                                 (f"Mandando ordem sozinha: {acao} em {ativo}, "
                                  f"probabilidade {probabilidade:.0f} por cento."
@@ -31286,10 +31405,11 @@ class SmcQuantApp(ctk.CTk):
                             # ordem sai. Se algo falhar no envio, o aviso já
                             # existe — o contrário deixaria ordem na plataforma
                             # sem uma linha em lugar nenhum dizendo por quê.
-                            # `_autonomo` já exclui o aumento (ver acima), então
-                            # aqui a pergunta é sobre o INTERRUPTOR: se ele está
-                            # ligado e mesmo assim eu não vou executar, ele
-                            # precisa saber POR QUE — silêncio pareceria falha.
+                            # `_autonomo` já exclui o aumento e a virada
+                            # (ver acima), então aqui a pergunta é sobre o
+                            # INTERRUPTOR: se ele está ligado e mesmo assim eu
+                            # não vou executar, ele precisa saber POR QUE —
+                            # silêncio pareceria falha.
                             if self._modo_autonomo() and _e_aumento:
                                 aviso_aum = (
                                     f"✋ NÃO executei sozinha o {acao} {ativo}: "
@@ -31301,11 +31421,27 @@ class SmcQuantApp(ctk.CTk):
                                     "diário — acate se quiser somar.")
                                 self.log(aviso_aum)
                                 self._chat_feed(aviso_aum)
+                            elif self._modo_autonomo() and _virada_recente:
+                                aviso_vir = (
+                                    f"↔️ NÃO executei sozinha o {acao} {ativo}: "
+                                    "o cenário acabou de virar de lado "
+                                    f"(últimos {JANELA_ANTI_CHICOTE_SEG // 60} min) "
+                                    "— entrar sozinha no ciclo da virada é o "
+                                    "padrão que tomou stop nas duas pontas em "
+                                    "03/12. A sugestão está no diário — acate "
+                                    "você mesmo se quiser entrar.")
+                                self.log(aviso_vir)
+                                self._chat_feed(aviso_vir)
+                            # `_autonomo` já é False quando é _e_aumento ou
+                            # _virada_recente (decidido junto da mensagem do
+                            # WhatsApp, acima) — este elif não precisa
+                            # re-testar os dois.
                             elif _autonomo:
                                 self._acatar_sozinha(
                                     novo_sinal_id, acao, ativo,
                                     sizing.get("contratos"),
-                                    sizing.get("motivo_limite"))
+                                    sizing.get("motivo_limite"),
+                                    virada_recente=_virada_recente)
                             self.after(0, self._atualizar_dashboard)
 
                         else:

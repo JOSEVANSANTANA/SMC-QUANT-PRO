@@ -9,7 +9,7 @@ const path = require('path');
 // ⚠️ MARCADOR DE BUILD — se esta linha NÃO aparecer no Registro de atividade ao
 // iniciar, o app está rodando um motor ANTIGO (troque o motor/index.js certo e
 // finalize processos node.exe órfãos antes de reiniciar).
-const MOTOR_BUILD = '2026-07-21 · seguro-v7 (so-dono-comanda + acatar-de-qualquer-chat)';
+const MOTOR_BUILD = '2026-12-03 · seguro-v8 (so-dono-comanda + acatar-de-qualquer-chat + diario-de-comandos)';
 
 // ⚠️ BLINDAGEM CONTRA MORTE DO PROCESSO.
 // O Baileys, durante turbulência de conexão (WebSocket 1006/408/428/500...),
@@ -164,6 +164,19 @@ function limparSessao(porque) {
 // Fila de comandos vindos do WhatsApp (ex: ACATAR) que o app (main_app.py)
 // consome via GET /comandos. É esvaziada a cada leitura.
 let filaComandos = [];
+
+// Diário persistente de comandos (03/12): o console do motor se perdia
+// quando o app fechava — foi por isso que o ACATAR das 22:14 de 03/12 não
+// deixou rastro para diagnosticar. Todo comando reconhecido também vai
+// para comandos.log, na pasta do motor, com data/hora. Ler o arquivo
+// responde "a ponte viu meu ACATAR?" sem depender da janela do app.
+const caminhoComandosLog = path.join(__dirname, 'comandos.log');
+function registrarComandoLog(linha) {
+    try {
+        fs.appendFileSync(caminhoComandosLog,
+            new Date().toISOString() + ' ' + linha + '\n');
+    } catch (e) { /* log é diagnóstico: nunca pode derrubar o motor */ }
+}
 
 const caminhoInscritos = path.join(__dirname, 'subscribers.json');
 const caminhoConfigJidAntigo = path.join(__dirname, 'registered_jid.json'); // legado (1 contato)
@@ -482,6 +495,7 @@ async function connectToWhatsApp() {
 
         const inscrito = lerInscritos().includes(jidAlvo);
         console.log(`✅ Comando reconhecido: "${texto}" (chat inscrito: ${inscrito})`);
+        registrarComandoLog(`COMANDO ${texto} chat=${jidAlvo} inscrito=${inscrito}`);
 
         // START: você inscreve um chat enviando START DENTRO dele (só você pode,
         // pois só fromMe chega aqui). É a única forma de um chat passar a receber.
