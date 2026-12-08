@@ -38,7 +38,8 @@ def _ns():
     return carregar(
         ["censurar_segredos", "_CHAVES_DE_SEGREDO", "linha_de_evento",
          "registrar_evento", "limpar_diario_tecnico",
-         "caminho_do_diario_tecnico", "DIARIO_TECNICO_DIAS",
+         "caminho_do_diario_tecnico", "caminho_do_log_de_preco",
+         "registrar_preco_do_ciclo", "DIARIO_TECNICO_DIAS",
          "DIARIO_TECNICO_MAX_MB"],
         stubs={"pasta_dados_usuario": lambda: tempfile.gettempdir()})
 
@@ -218,6 +219,13 @@ class TestOsEventosQueDecidemDINHEIROEstaoGravados(unittest.TestCase):
         i_uso = corpo.index('registrar_evento(\n                "cancelamento"')
         self.assertLess(i_init, i_uso)
 
+    def test_o_ciclo_registra_o_preco_lido(self):
+        """Sem a chamada no loop, a função existe e ninguém a usa — e a
+        série de preço volta a não existir, que é o buraco que este log
+        veio fechar."""
+        corpo = funcao_inteira(fonte_do_arquivo(), "_loop_robo_quant")
+        self.assertIn("registrar_preco_do_ciclo(ativo, preco)", corpo)
+
 
 class TestOBotaoDeExportar(unittest.TestCase):
 
@@ -242,6 +250,57 @@ class TestOBotaoDeExportar(unittest.TestCase):
         comparar com o código de nenhum dia específico."""
         corpo = funcao_inteira(fonte_do_arquivo(), "_exportar_diario_tecnico")
         self.assertIn("VERSAO_ATUAL", corpo)
+
+
+class TestLogDePrecoPorCiclo(unittest.TestCase):
+    """07/12: para calibrar a distância do stop faltava a série de preço —
+    o diário guardava só o snapshot final de cada posição, e o caminho
+    intra-trade era inobservável. Uma linha por ciclo, em arquivo separado
+    para não mudar o que consome o motor-*.jsonl."""
+
+    def setUp(self):
+        self.pasta = tempfile.mkdtemp(prefix="preco-ciclo-")
+        self.addCleanup(shutil.rmtree, self.pasta, True)
+
+    def test_grava_ts_simbolo_e_preco(self):
+        ns = _ns()
+        quando = datetime.datetime(2026, 12, 7, 17, 20, 0)
+        self.assertTrue(ns["registrar_preco_do_ciclo"](
+            "MNQZ6", 26465.0, pasta=self.pasta, agora=quando))
+        caminho = ns["caminho_do_log_de_preco"](quando, self.pasta)
+        self.assertTrue(caminho.endswith("preco-ciclo-2026-12-07.jsonl"))
+        with open(caminho, encoding="utf-8") as fh:
+            d = json.loads(fh.readline())
+        self.assertEqual(d["ts"], "2026-12-07T17:20:00")
+        self.assertEqual(d["simbolo"], "MNQZ6")
+        self.assertEqual(d["preco_atual"], 26465.0)
+
+    def test_preco_ausente_ou_invalido_nao_grava_nem_levanta(self):
+        """Linha com preço inventado poluiria a série que se quer calibrar."""
+        ns = _ns()
+        for preco in (None, "abc", 0, -5):
+            self.assertFalse(ns["registrar_preco_do_ciclo"](
+                "MNQZ6", preco, pasta=self.pasta))
+        self.assertEqual(os.listdir(self.pasta), [])
+
+    def test_pasta_impossivel_nao_derruba_o_ciclo(self):
+        """Chamada de dentro do loop do motor: falhar calado, sempre."""
+        ns = _ns()
+        impossivel = os.path.join(self.pasta, "arquivo-nao-pasta")
+        with open(impossivel, "w") as fh:
+            fh.write("x")
+        self.assertFalse(ns["registrar_preco_do_ciclo"](
+            "MNQZ6", 26465.0, pasta=impossivel))
+
+    def test_limpeza_apaga_preco_velho_e_mantem_o_de_hoje(self):
+        ns = _ns()
+        hoje = datetime.date(2026, 12, 7)
+        for dia in (hoje, hoje - datetime.timedelta(days=40)):
+            with open(ns["caminho_do_log_de_preco"](dia, self.pasta),
+                      "w", encoding="utf-8") as fh:
+                fh.write("{}\n")
+        self.assertEqual(ns["limpar_diario_tecnico"](self.pasta, 30, hoje), 1)
+        self.assertIn("preco-ciclo-2026-12-07.jsonl", os.listdir(self.pasta))
 
 
 if __name__ == "__main__":

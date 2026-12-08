@@ -634,6 +634,54 @@ def registrar_evento(tipo, pasta=None, agora=None, **campos):
         return False
 
 
+def caminho_do_log_de_preco(dia=None, pasta=None):
+    """O arquivo diário de preço por ciclo. Um por pregão, com a data no nome."""
+    pasta = pasta or DIARIO_TECNICO_DIR
+    dia = dia or datetime.date.today()
+    if isinstance(dia, datetime.datetime):
+        dia = dia.date()
+    return os.path.join(pasta, f"preco-ciclo-{dia.isoformat()}.jsonl")
+
+
+def registrar_preco_do_ciclo(simbolo, preco_atual, pasta=None, agora=None):
+    """Grava o preço lido NESTE ciclo — um por ciclo, para calibrar stops.
+
+    Fica em arquivo separado do diário técnico de propósito: o motor-*.jsonl
+    é consumido por quem espera EVENTO (ordem, cancelamento); misturar uma
+    linha de preço a cada ciclo inflaria esse arquivo e mudaria o que os
+    consumidores leem. Até 08/12 só o snapshot final de cada posição era
+    guardado — o caminho intra-trade era inobservável, e distância de stop
+    sem caminho é chute.
+
+    NUNCA levanta, pelo mesmo motivo do `registrar_evento`: esta função é
+    chamada de dentro do ciclo do motor, e log que quebra o ciclo é pior
+    que log nenhum. Preço ausente, inválido ou não positivo não grava —
+    linha com preço inventado poluiria a série que se quer calibrar.
+    """
+    try:
+        try:
+            preco = float(preco_atual)
+        except (TypeError, ValueError):
+            return False
+        if preco <= 0:
+            return False
+        pasta = pasta or DIARIO_TECNICO_DIR
+        os.makedirs(pasta, exist_ok=True)
+        caminho = caminho_do_log_de_preco(agora, pasta)
+        try:
+            if os.path.getsize(caminho) > DIARIO_TECNICO_MAX_MB * 1024 * 1024:
+                return False
+        except OSError:
+            pass
+        linha = linha_de_evento("preco_ciclo", agora=agora,
+                                simbolo=simbolo, preco_atual=preco)
+        with open(caminho, "a", encoding="utf-8") as fh:
+            fh.write(linha + "\n")
+        return True
+    except Exception:
+        return False
+
+
 def limpar_diario_tecnico(pasta=None, dias=DIARIO_TECNICO_DIAS, hoje=None):
     """Apaga os arquivos mais velhos que `dias`. Devolve quantos saíram."""
     pasta = pasta or DIARIO_TECNICO_DIR
@@ -645,10 +693,16 @@ def limpar_diario_tecnico(pasta=None, dias=DIARIO_TECNICO_DIAS, hoje=None):
     except OSError:
         return 0
     for nome in nomes:
-        if not (nome.startswith("motor-") and nome.endswith(".jsonl")):
+        if nome.startswith("motor-"):
+            resto = nome[6:]
+        elif nome.startswith("preco-ciclo-"):
+            resto = nome[12:]
+        else:
+            continue
+        if not resto.endswith(".jsonl"):
             continue
         try:
-            dia = datetime.date.fromisoformat(nome[6:-6])
+            dia = datetime.date.fromisoformat(resto[:-6])
         except ValueError:
             continue
         if dia < limite:
@@ -30071,6 +30125,13 @@ class SmcQuantApp(ctk.CTk):
                         probabilidade = sinal.get("probabilidade", 0)
                         confluencias = sinal.get("confluence_factors", []) or []
                         ativo = sinal.get("asset_symbol", "DESCONHECIDO")
+
+                        # LOG DE PREÇO POR CICLO (diagnóstico de stops):
+                        # uma linha por ciclo com o preço lido agora — é
+                        # disto que se calibra a distância do stop com
+                        # dados, em vez de chute. A gravação nunca levanta:
+                        # log que quebra o ciclo é pior que log nenhum.
+                        registrar_preco_do_ciclo(ativo, preco)
 
                         # ---- VALIDAÇÃO DE COERÊNCIA INTERNA DO SINAL IA ----
                         # Bloqueia imediatamente respostas em que o JSON diz BUY mas

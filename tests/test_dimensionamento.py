@@ -124,6 +124,40 @@ class TestTetoDeContratos(unittest.TestCase):
         self.assertIsNone(r["motivo_limite"])
 
 
+class TestTetoDoPlanoViaDimensionarPeloPlano(unittest.TestCase):
+    """07/12, conta apex100k: o plano declara max_contratos=5 e as ordens
+    automáticas da tarde saíram com 15.
+
+    O cálculo em si já cortava (TestTetoDeContratos) — o que faltava provar
+    é o REPASSE: `dimensionar_pelo_plano` é a porta por onde todo caminho de
+    ordem automática passa, e é ele quem leva o teto do plano ao cálculo.
+    Se um dia trocarem essa chamada e o teto sumir em silêncio, é aqui que
+    o vermelho aparece — não no pregão."""
+
+    PLANO = {"margem": 3000.0, "risco_pct": 20.0, "drawdown_maximo": 2000.0,
+             "max_contratos": 5, "min_ticks_stop": 8}
+
+    def test_o_auto_respeita_o_teto_do_plano(self):
+        ns = _ns()
+        # MNQZ6, stop de 20 pontos = US$40/contrato. US$600 de risco
+        # permitiriam 15 contratos; o teto do plano corta para 5.
+        r = ns["dimensionar_pelo_plano"](26415.0, 26395.0, "MNQZ6",
+                                         dict(self.PLANO), restante_dia=2000.0)
+        self.assertEqual(r["contratos"], 5)
+        self.assertIn("teto de 5", r["motivo_limite"])
+        self.assertEqual(r["risco_real_usd"], 200.0)
+
+    def test_sem_teto_o_orcamento_de_risco_manda(self):
+        # O contraste é o ponto: sem o teto, o MESMO plano dimensiona 15.
+        # Se os dois testes dessem 5, o corte estaria vindo do orçamento —
+        # e o teto do plano continuaria sem prova nenhuma.
+        ns = _ns()
+        r = ns["dimensionar_pelo_plano"](26415.0, 26395.0, "MNQZ6",
+                                         dict(self.PLANO, max_contratos=0),
+                                         restante_dia=2000.0)
+        self.assertEqual(r["contratos"], 15)
+
+
 class TestDrawdownRestante(unittest.TestCase):
     def test_teto_passa_a_ser_UMA_FATIA_do_que_sobrou_do_dia(self):
         """ATUALIZADO EM 22/08, e o motivo da mudança está no log do pregão.
