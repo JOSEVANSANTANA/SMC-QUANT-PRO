@@ -514,6 +514,7 @@ CONFIG_FILE = os.path.join(pasta_dados_usuario(), "config_smc.json")
 PERFORMANCE_FILE = os.path.join(pasta_dados_usuario(), "performance_db.json")
 SIGNALS_LOG_FILE = os.path.join(pasta_dados_usuario(), "signals_log.json")
 POSITIONS_FILE = os.path.join(pasta_dados_usuario(), "positions_db.json")
+_trava_posicoes = threading.RLock()
 LICENCA_FILE = os.path.join(pasta_dados_usuario(), "licenca.json")
 # IA interativa: conversa persistida + lições que VOCÊ ensina ao robô.
 CHAT_FILE = os.path.join(pasta_dados_usuario(), "chat_ia.json")
@@ -1033,6 +1034,12 @@ PLANO_PADRAO = {
     "max_stops_seguidos": 2,
     "cooldown_stop_min": 30,
     "max_operacoes_dia": 6,
+    # Institucionais configuráveis e DESATIVADOS por padrão (0/False =
+    # sem efeito até o Josevan definir valores; nenhum threshold inventado).
+    "kill_switch_automatico": False,
+    "max_posicoes_simultaneas": 0,
+    "max_contratos_expostos": 0,
+    "fator_correlacao": 0,
     # O QUE FAZER QUANDO VOCÊ JÁ ESTÁ POSICIONADO NO ATIVO:
     #   "alerta"   (padrão) -> cenário CONTRA a posição vira ALERTA DE RISCO, e
     #                          cenário A FAVOR vira sugestão de AUMENTO
@@ -4474,9 +4481,17 @@ def apagar_lancamentos_do_dia(dia_pregao, ids=None, cfg=None):
 
 
 def salvar_posicoes(lista):
-    with open(POSITIONS_FILE, "w", encoding="utf-8") as f:
-        json.dump(lista[-500:], f, ensure_ascii=False, indent=2)
-    _cache_json.pop(POSITIONS_FILE, None)
+    """Escrita atômica com lock: leitor nunca vê JSON pela metade."""
+    with _trava_posicoes:
+        pasta = os.path.dirname(POSITIONS_FILE) or "."
+        os.makedirs(pasta, exist_ok=True)
+        temporario = POSITIONS_FILE + ".tmp"
+        with open(temporario, "w", encoding="utf-8") as f:
+            json.dump(lista[-500:], f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporario, POSITIONS_FILE)
+        _cache_json.pop(POSITIONS_FILE, None)
 
 def _novo_id_posicao(lista=None):
     """ID único de posição. O id identifica a posição nos botões Fechar/Cancelar,
@@ -4488,7 +4503,7 @@ def _novo_id_posicao(lista=None):
         novo += 1
     return novo
 
-def abrir_posicao(origem, direcao, ativo, entry, stop, tp1, tp2, contratos, status_inicial="ABERTA"):
+def abrir_posicao(origem, direcao, ativo, entry, stop, tp1, tp2, contratos, status_inicial="ABERTA", metadados=None, conta_id=None):
     """
     status_inicial:
       - "PENDENTE": aguardando o preço tocar a região de entrada (sinais acatados).
@@ -4498,7 +4513,7 @@ def abrir_posicao(origem, direcao, ativo, entry, stop, tp1, tp2, contratos, stat
     lista = carregar_posicoes()
     pos = {
         "id": _novo_id_posicao(lista),
-        "conta_id": conta_ativa_id(),   # a posição pertence à conta selecionada
+        "conta_id": conta_id or conta_ativa_id(),   # a posição pertence à conta selecionada
         # "ROBO" (acatou sugestão), "MANUAL" (diário) ou "PLATAFORMA" (detectada
         # automaticamente na corretora)
         "origem": origem,
@@ -4525,7 +4540,16 @@ def abrir_posicao(origem, direcao, ativo, entry, stop, tp1, tp2, contratos, stat
         "data_abertura": time.strftime('%d/%m/%Y %H:%M') if status_inicial == "ABERTA" else None,
         "data_fechamento": None,
         "pnl_final": None,
+        "versao_app": VERSAO_ATUAL,
     }
+    if isinstance(metadados, dict):
+        # Metadados de evidência/governança; nunca sobrescrevem identidade,
+        # status ou PnL da posição.
+        for campo in ("probabilidade", "confluencias", "setup",
+                      "origem_decisao", "ambiente", "snapshot_parametros",
+                      "rr", "variante"):
+            if campo in metadados:
+                pos[campo] = metadados[campo]
     lista.append(pos)
     salvar_posicoes(lista)
     return pos
@@ -4695,14 +4719,16 @@ def atualizar_posicoes_com_preco(preco, ativo=None, exigir_confirmacao_plataform
                 #    única resposta honesta é NÃO SEI, e ele tem de conferir.
                 pos["status"] = "CANCELADA"
                 pos["data_fechamento"] = time.strftime('%d/%m/%Y %H:%M')
-                pos["pnl_final"] = 0.0
                 if pos.get("enviada_plataforma") or pos.get("entrada_vista_no_preco"):
+                    pos["pnl_final"] = None
+                    pos["desfecho_incerto"] = True
                     pos["execucao_incerta"] = True
                     pos["motivo_cancelamento"] = (
                         "o preço passou do stop e eu não vi execução — mas a "
                         "ordem ESTAVA na plataforma e pode ter entrado e saído "
                         "entre duas leituras")
                 else:
+                    pos["pnl_final"] = 0.0
                     pos["motivo_cancelamento"] = (
                         "stop rompido antes da entrada (a ordem não chegou a "
                         "ir para a plataforma)")
@@ -5921,7 +5947,12 @@ def cancelar_pendentes_do_sinal(sinal_id, motivo="cenário invalidado"):
                 and pos.get("status") == "PENDENTE"):
             pos["status"] = "CANCELADA"
             pos["data_fechamento"] = time.strftime('%d/%m/%Y %H:%M')
-            pos["pnl_final"] = 0.0
+            if pos.get("enviada_plataforma") or pos.get("execucao_incerta"):
+                pos["pnl_final"] = None
+                pos["desfecho_incerto"] = True
+                pos["execucao_incerta"] = True
+            else:
+                pos["pnl_final"] = 0.0
             pos["motivo_cancelamento"] = motivo
             # CANCELAR AQUI NÃO CANCELA LÁ, e isso precisa ficar explícito.
             # Este cancelamento é no DIÁRIO. A ordem limitada continua viva na
@@ -6415,7 +6446,7 @@ def texto_do_risco_comprometido(posicoes):
             + ". Esse dinheiro sai do orçamento antes de dimensionar a próxima.")
 
 
-def drawdown_restante_hoje(plano=None):
+def drawdown_restante_hoje(plano=None, fail_closed=False):
     """Quanto do drawdown do dia AINDA SOBRA — realizado, aberto e COMPROMETIDO.
 
     Existe porque o dimensionamento usava o drawdown CHEIO como teto o dia
@@ -6452,7 +6483,10 @@ def drawdown_restante_hoje(plano=None):
                      for p in vivas if p.get("status") == "ABERTA")
         comprometido = risco_comprometido_nas_posicoes(vivas)
     except Exception:
-        return drawdown
+        # Fail-open continua sendo o comportamento histórico para leitura/
+        # dimensionamento manual. O gate AUTOMÁTICO pede fail_closed=True:
+        # sem saber quanto resta, ele não envia.
+        return 0.0 if fail_closed else drawdown
     usado = min(0.0, realizado + aberto)      # lucro NÃO aumenta o limite
     return max(0.0, drawdown - abs(usado) - comprometido)
 
@@ -6697,15 +6731,10 @@ def freio_de_sugestoes(plano=None, agora=None, conta_id=None):
     # SEM O FILTRO DO CICLO. O freio é risco, não relatório: reiniciar o ciclo
     # apagava dele o prejuízo já realizado no mesmo pregão. Ver a explicação
     # inteira, com o diário de 22/08, em operacoes_fechadas_hoje.
+    todas_posicoes = carregar_posicoes()
     if conta_id:
-        hoje_str = data_do_pregao()
-        fechadas = [
-            p for p in carregar_posicoes()
-            if p.get("conta_id") == conta_id
-            and p.get("status") == "FECHADA"
-            and p.get("pnl_final") is not None
-            and str(p.get("data_fechamento") or "").startswith(hoje_str)
-        ]
+        fechadas = _fechadas_no_pregao(todas_posicoes, conta_id=conta_id,
+                                       agora=agora)
     else:
         fechadas = operacoes_fechadas_hoje(ignorar_ciclo=True)
 
@@ -6730,10 +6759,19 @@ def freio_de_sugestoes(plano=None, agora=None, conta_id=None):
                 "conta, e ele já foi usado.")
 
     # 2) TETO DE OPERAÇÕES NO DIA — excesso de trade é o que corrói o resultado.
-    if max_ops > 0 and len(fechadas) >= max_ops:
-        return False, (
-            f"você já fechou {len(fechadas)} operações hoje, que é o teto do seu "
-            f"plano ({max_ops}). Parar aqui é decisão de gestão, não de mercado.")
+    # Conta também pendentes/abertas: elas já comprometeram o teto, mesmo que
+    # ainda não tenham fechado.
+    if max_ops > 0:
+        universo = ([p for p in todas_posicoes if p.get("conta_id") == conta_id]
+                    if conta_id else
+                    [p for p in todas_posicoes if _e_da_conta_ativa(p)])
+        comprometidas = operacoes_comprometidas_hoje(
+            universo, conta_id=conta_id, agora=agora)
+        if comprometidas >= max_ops:
+            return False, (
+                f"você já comprometeu {comprometidas} operações hoje "
+                f"(fechadas, pendentes e abertas), que é o teto do seu "
+                f"plano ({max_ops}). Parar aqui é decisão de gestão, não de mercado.")
 
     # 3) STOPS SEGUIDOS — depois de N stops em sequência, silêncio por um tempo.
     if max_stops > 0 and cooldown_min > 0:
@@ -6774,6 +6812,456 @@ def freio_de_sugestoes(plano=None, agora=None, conta_id=None):
                     "encerradas neste pregão para blindar o seu lucro — só "
                     "voltamos no próximo pregão.")
     return True, None
+
+
+
+# ====================================================================
+# CAMADAS INSTITUCIONAIS — funções puras de risco/evidência/governança
+# ====================================================================
+# A Mesa de Risco já existia. Estas funções fecham lacunas de revalidação,
+# contagem comprometida, reconciliação e evidência sem criar uma segunda
+# mesa e sem inventar thresholds: todos os limites vêm do plano existente.
+
+_CAMPOS_SNAPSHOT_PLANO = (
+    "margem", "meta_alvo", "dias_meta", "drawdown_maximo", "risco_pct",
+    "risco_max_pct", "max_contratos", "stop_minimo_ticks",
+    "probabilidade_minima", "rr_minimo", "cooldown_stop_min",
+    "max_stops_seguidos", "max_operacoes_dia", "timeout_acatar_min",
+    "perseguir_meta", "parar_na_meta_diaria",
+)
+
+
+def snapshot_parametros_plano(plano):
+    """Snapshot auditável dos parâmetros que governaram uma decisão."""
+    plano = plano or {}
+    return {campo: plano.get(campo) for campo in _CAMPOS_SNAPSHOT_PLANO
+            if campo in plano}
+
+
+def ambiente_da_decisao(dry_run=False, replay=False, paper=False, conta=None):
+    """Rótulo honesto do ambiente. `paper` aqui é só estratégia paper
+    (pairs/market-making); o fluxo principal não vira paper por esse flag."""
+    if dry_run:
+        return "dry_run"
+    if replay or str(conta or "").upper().startswith("RPL"):
+        return "replay"
+    if paper:
+        return "paper"
+    return "live"
+
+
+def _fechadas_no_pregao(posicoes, conta_id=None, cfg=None, agora=None):
+    """Fechadas do pregão atual, mapeando cada fechamento ao pregão dele.
+
+    Corrige o ramo por conta do freio: comparar o texto da data com o rótulo
+    de hoje erra quando o pregão atravessa a meia-noite. Ordena cronologicamente
+    para stops seguidos/cooldown enxergarem a sequência real."""
+    if cfg is not None:
+        c = cfg
+    else:
+        try:
+            c = carregar_config()
+        except Exception:
+            c = {}
+    hoje = data_do_pregao(agora, c)
+    corte = _hora_do_registro(c.get("virada_manual")) if isinstance(c, dict) else None
+    if corte and agora and (agora - corte) >= datetime.timedelta(hours=24):
+        corte = None
+    fechadas = []
+    for pos in posicoes or []:
+        if conta_id is not None and pos.get("conta_id") != conta_id:
+            continue
+        if pos.get("status") != "FECHADA" or pos.get("pnl_final") is None:
+            continue
+        quando = _hora_do_registro(pos.get("data_fechamento"))
+        if quando is None:
+            if not str(pos.get("data_fechamento") or "").startswith(hoje):
+                continue
+        else:
+            if corte and quando < corte:
+                continue
+            if data_do_pregao(quando, c) != hoje:
+                continue
+        fechadas.append(pos)
+    fechadas.sort(key=lambda pos: _hora_do_registro(pos.get("data_fechamento"))
+                  or datetime.datetime.min)
+    return fechadas
+
+
+def operacoes_comprometidas_hoje(posicoes, conta_id=None, cfg=None, agora=None):
+    """Fechadas do pregão + pendentes/abertas que já ocupam o teto do dia."""
+    posicoes = list(posicoes or [])
+    fechadas = _fechadas_no_pregao(posicoes, conta_id=conta_id, cfg=cfg,
+                                   agora=agora)
+    vivas = [pos for pos in posicoes
+             if (conta_id is None or pos.get("conta_id") == conta_id)
+             and str(pos.get("status") or "").upper() in ("PENDENTE", "ABERTA")]
+    return len(fechadas) + len(vivas)
+
+
+def gate_automatico_envio(plano, posicoes, contratos_recalculados,
+                          risco_proposto_usd=None, drawdown_restante=None,
+                          conta_id=None, cfg=None, agora=None,
+                          posicoes_legiveis=True):
+    """Última revalidação antes do envio AUTOMÁTICO. Função pura.
+
+    Não bloqueia envio manual: quem chama é só `_acatar_sozinha`. Sem leitura
+    confiável das posições, fail-closed. Limites vêm do plano existente."""
+    if not posicoes_legiveis:
+        return False, ("não consegui ler as posições/drawdown com segurança; "
+                       "gate automático fechado (fail-closed)")
+    try:
+        contratos = int(contratos_recalculados or 0)
+    except (TypeError, ValueError):
+        contratos = 0
+    if contratos <= 0:
+        return False, "sizing recalculado no envio devolveu zero contrato"
+    plano = plano or {}
+    # Kill switch e tetos brutos só atuam se configurados no plano;
+    # ausência = desativado (nenhum threshold inventado).
+    if plano.get("kill_switch_automatico"):
+        return False, "kill switch do automático ligado no plano"
+    vivas = [x for x in (posicoes or [])
+             if x.get("status") in ("PENDENTE", "ABERTA")]
+    max_pos = plano.get("max_posicoes_simultaneas")
+    if max_pos and len(vivas) >= int(max_pos):
+        return False, f"teto de posições simultâneas ({max_pos}) atingido"
+    max_exp = plano.get("max_contratos_expostos")
+    if max_exp:
+        expostos = sum(int(x.get("contratos") or 0) for x in vivas)
+        if expostos + contratos > int(max_exp):
+            return False, (f"teto bruto de contratos expostos ({max_exp}) "
+                           "seria ultrapassado")
+    try:
+        max_ops = int(float(plano.get("max_operacoes_dia", 0) or 0))
+    except (TypeError, ValueError):
+        max_ops = 0
+    if max_ops > 0:
+        comprometidas = operacoes_comprometidas_hoje(
+            posicoes, conta_id=conta_id, cfg=cfg, agora=agora)
+        if comprometidas >= max_ops:
+            return False, (f"teto de operações do dia já comprometido: "
+                           f"{comprometidas}/{max_ops} entre fechadas, "
+                           "pendentes e abertas")
+    try:
+        drawdown = abs(float(plano.get("drawdown_maximo", 0) or 0))
+    except (TypeError, ValueError):
+        drawdown = 0.0
+    if drawdown > 0 and drawdown_restante is not None:
+        try:
+            restante = float(drawdown_restante)
+        except (TypeError, ValueError):
+            return False, "drawdown restante ilegível; gate automático fechado"
+        if restante <= 0:
+            return False, "drawdown do dia esgotado na revalidação do envio"
+        if risco_proposto_usd is not None:
+            try:
+                risco = abs(float(risco_proposto_usd))
+            except (TypeError, ValueError):
+                return False, "risco proposto ilegível; gate automático fechado"
+            if risco > restante:
+                return False, (f"risco proposto US${risco:,.2f} maior que o "
+                               f"drawdown restante US${restante:,.2f}")
+    return True, None
+
+
+def mae_mfe_amostral(pos, precos):
+    """MAE/MFE a partir da memória de preço. Sem sobreposição, devolve None.
+
+    É amostral por construção: a série é por ciclo, não tick a tick. Não
+    retroage sobre trade sem preços no intervalo."""
+    if not pos or not precos:
+        return None
+    direcao = str(pos.get("direcao") or "").upper()
+    try:
+        entry = float(pos.get("entry"))
+        stop = float(pos.get("stop"))
+    except (TypeError, ValueError):
+        return None
+    risco = abs(entry - stop)
+    if direcao not in ("BUY", "SELL") or risco <= 0:
+        return None
+    valores = []
+    for item in precos:
+        bruto = item.get("preco_atual") if isinstance(item, dict) else item
+        try:
+            preco = float(bruto)
+        except (TypeError, ValueError):
+            continue
+        if preco > 0:
+            valores.append(preco)
+    if not valores:
+        return None
+    if direcao == "BUY":
+        mfe = max(valores) - entry
+        mae = entry - min(valores)
+    else:
+        mfe = entry - min(valores)
+        mae = max(valores) - entry
+    return {
+        "amostras": len(valores),
+        "mae_pontos": round(max(0.0, mae), 4),
+        "mfe_pontos": round(max(0.0, mfe), 4),
+        "mae_r": round(max(0.0, mae) / risco, 4),
+        "mfe_r": round(max(0.0, mfe) / risco, 4),
+        "amostral": True,
+    }
+
+
+def _resumo_grupo_operacoes(grupo, minimo):
+    n = len(grupo)
+    wins = sum(1 for pos in grupo if float(pos.get("pnl_final") or 0) > 0)
+    pnl = round(sum(float(pos.get("pnl_final") or 0) for pos in grupo), 2)
+    return {
+        "n": n,
+        "wins": wins,
+        "pnl": pnl,
+        "win_rate": round(wins / n, 4) if n else None,
+        "amostra_suficiente": n >= minimo,
+    }
+
+
+def scorecard_operacoes(posicoes, minimo=20):
+    """Scorecard por setup/hora/origem + calibração, sem conclusão sem amostra."""
+    fechadas = [pos for pos in (posicoes or [])
+                if pos.get("status") == "FECHADA"
+                and pos.get("pnl_final") is not None]
+    def agrupar(chave_fn):
+        grupos = {}
+        for pos in fechadas:
+            grupos.setdefault(chave_fn(pos), []).append(pos)
+        return {chave: _resumo_grupo_operacoes(grupo, minimo)
+                for chave, grupo in sorted(grupos.items(), key=lambda kv: str(kv[0]))}
+    def setup_de(pos):
+        if pos.get("setup"):
+            return str(pos["setup"])
+        confl = pos.get("confluencias") or []
+        return str(confl[0]) if confl else "sem_setup_registrado"
+    def hora_de(pos):
+        quando = _hora_do_registro(pos.get("data_fechamento"))
+        return f"{quando.hour:02d}h" if quando else "sem_hora"
+    faixas = [(0, 59), (60, 69), (70, 79), (80, 89), (90, 100)]
+    calibracao = {}
+    for ini, fim in faixas:
+        grupo = []
+        for pos in fechadas:
+            try:
+                prob = float(pos.get("probabilidade"))
+            except (TypeError, ValueError):
+                continue
+            if ini <= prob <= fim:
+                grupo.append(pos)
+        resumo = _resumo_grupo_operacoes(grupo, minimo)
+        resumo["probabilidade_media"] = (
+            round(sum(float(pos["probabilidade"]) for pos in grupo) / len(grupo), 2)
+            if grupo else None)
+        calibracao[f"{ini}-{fim}"] = resumo
+    return {
+        "total_fechadas": len(fechadas),
+        "amostra_minima": minimo,
+        "amostra_suficiente": len(fechadas) >= minimo,
+        "por_setup": agrupar(setup_de),
+        "por_hora": agrupar(hora_de),
+        "por_origem_decisao": agrupar(
+            lambda pos: str(pos.get("origem_decisao") or pos.get("origem") or "sem_origem")),
+        "calibracao_probabilidade": calibracao,
+    }
+
+
+def resumo_bloqueios(eventos):
+    """Conta bloqueios estruturados do diário técnico, por tipo."""
+    resumo = {}
+    for evento in eventos or []:
+        tipo = str((evento or {}).get("tipo") or "")
+        if any(marca in tipo for marca in ("bloque", "recus", "freio", "gate")):
+            resumo[tipo] = resumo.get(tipo, 0) + 1
+    return resumo
+
+
+def comparar_champion_challenger(registros, minimo=20):
+    """Compara variantes shadow/champion/challenger sem mudar envio."""
+    grupos = {}
+    for reg in registros or []:
+        if reg.get("pnl_final") is None and reg.get("pnl") is None:
+            continue
+        variante = str(reg.get("variante") or reg.get("papel") or "champion")
+        normalizado = dict(reg)
+        if normalizado.get("pnl_final") is None:
+            normalizado["pnl_final"] = normalizado.get("pnl")
+        grupos.setdefault(variante, []).append(normalizado)
+    return {variante: _resumo_grupo_operacoes(grupo, minimo)
+            for variante, grupo in sorted(grupos.items())}
+
+
+def _ids_plataforma_consumidos(posicoes):
+    consumidos = set()
+    for pos in posicoes or []:
+        for oid in pos.get("ordens_plataforma_ids") or []:
+            consumidos.add(str(oid))
+        if pos.get("ordem_plataforma_id"):
+            consumidos.add(str(pos["ordem_plataforma_id"]))
+    return consumidos
+
+
+def reconciliar_execucoes_extrato(posicoes, ordens):
+    """Reconcilia posições com ordens do extrato consumindo cada ID uma vez.
+
+    Resolve incertos quando há evidência; parcial vira parcial/incerto, nunca
+    posição cheia; cancelada incerta sem evidência fica sem PnL inventado."""
+    lista = [dict(pos) for pos in (posicoes or [])]
+    ordens = list(ordens or [])
+    consumidos = _ids_plataforma_consumidos(lista)
+    resumo = {"abertas": 0, "fechadas": 0, "parciais": 0,
+              "nao_executadas": 0, "incertas_sem_pnl": 0}
+
+    def mesmo_ativo(ordem, pos):
+        a, b = ordem.get("ativo"), pos.get("ativo")
+        return (not a or not b or str(a).upper()[:3] == str(b).upper()[:3])
+
+    def candidatos(pos, lado, estados):
+        achados = []
+        for idx, ordem in enumerate(ordens):
+            oid = str(ordem.get("id") or "")
+            if not oid or oid in consumidos:
+                continue
+            if ordem.get("estado") not in estados or ordem.get("lado") != lado:
+                continue
+            if not mesmo_ativo(ordem, pos):
+                continue
+            total = ordem.get("total")
+            if total is not None:
+                try:
+                    if int(total) != int(pos.get("contratos") or 0):
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            try:
+                distancia = abs(float(ordem.get("preco")) - float(pos.get("entry")))
+            except (TypeError, ValueError):
+                distancia = float("inf")
+            achados.append((distancia, idx, ordem))
+        return [ordem for _, _, ordem in sorted(achados, key=lambda x: (x[0], x[1]))]
+
+    for pos in lista:
+        if pos.get("origem") not in (None, "ROBO"):
+            continue
+        status = str(pos.get("status") or "").upper()
+        if status not in ("PENDENTE", "ABERTA", "CANCELADA"):
+            continue
+        if status == "CANCELADA" and not (
+                pos.get("enviada_plataforma") or pos.get("execucao_incerta")):
+            continue
+        if pos.get("desfecho_por") == "extrato_plataforma":
+            continue
+        direcao = str(pos.get("direcao") or "").upper()
+        if direcao not in ("BUY", "SELL"):
+            continue
+        contratos = int(pos.get("contratos") or 0)
+        if contratos <= 0:
+            continue
+        ids = list(pos.get("ordens_plataforma_ids") or [])
+        entradas = candidatos(pos, direcao, ("executada",))
+        entrada = entradas[0] if entradas else None
+        if entrada is None:
+            canceladas = candidatos(pos, direcao, ("cancelada", "rejeitada"))
+            if canceladas and status in ("PENDENTE", "CANCELADA"):
+                ordem = canceladas[0]
+                consumidos.add(str(ordem["id"]))
+                ids.append(str(ordem["id"]))
+                pos["ordens_plataforma_ids"] = ids
+                pos["status"] = "CANCELADA_NAO_EXECUTOU"
+                pos["execucao_incerta"] = False
+                pos["desfecho_incerto"] = False
+                pos["pnl_final"] = 0.0
+                pos["desfecho_por"] = "extrato_plataforma"
+                pos["motivo_desfecho"] = "extrato: ordem de entrada cancelada/rejeitada sem execução"
+                resumo["nao_executadas"] += 1
+            elif status == "CANCELADA" and pos.get("execucao_incerta"):
+                if pos.get("pnl_final") == 0:
+                    pos["pnl_final"] = None
+                pos["desfecho_incerto"] = True
+                resumo["incertas_sem_pnl"] += 1
+            continue
+        executados = entrada.get("executados")
+        try:
+            executados = int(executados) if executados is not None else contratos
+        except (TypeError, ValueError):
+            executados = contratos
+        consumidos.add(str(entrada["id"]))
+        ids.append(str(entrada["id"]))
+        pos["ordens_plataforma_ids"] = ids
+        pos["ordem_plataforma_id"] = str(entrada["id"])
+        preco_entrada = entrada.get("preco")
+        if preco_entrada is not None:
+            pos["preco_entrada_real"] = preco_entrada
+            try:
+                pos["slippage_pontos"] = round(
+                    (float(preco_entrada) - float(pos.get("entry")))
+                    if direcao == "BUY" else
+                    (float(pos.get("entry")) - float(preco_entrada)), 4)
+            except (TypeError, ValueError):
+                pass
+        if 0 < executados < contratos:
+            pos["status"] = "ABERTA"
+            pos["execucao"] = "PARCIAL"
+            pos["execucao_parcial"] = True
+            pos["execucao_incerta"] = True
+            pos["contratos_executados"] = executados
+            pos["pnl_final"] = None
+            pos["motivo_incerteza"] = (
+                f"preenchimento parcial no extrato: {executados}/{contratos}")
+            resumo["parciais"] += 1
+            continue
+        pos["contratos_executados"] = executados
+        lado_saida = "SELL" if direcao == "BUY" else "BUY"
+        saidas = candidatos(pos, lado_saida, ("executada",))
+        saida = saidas[0] if saidas else None
+        if saida is None:
+            pos["status"] = "ABERTA"
+            pos["execucao"] = "CONFIRMADA"
+            pos["execucao_incerta"] = False
+            pos["desfecho_incerto"] = False
+            resumo["abertas"] += 1
+            continue
+        executados_saida = saida.get("executados")
+        try:
+            executados_saida = (int(executados_saida)
+                                if executados_saida is not None else contratos)
+        except (TypeError, ValueError):
+            executados_saida = contratos
+        consumidos.add(str(saida["id"]))
+        ids.append(str(saida["id"]))
+        pos["ordens_plataforma_ids"] = ids
+        if 0 < executados_saida < contratos:
+            pos["status"] = "ABERTA"
+            pos["execucao"] = "PARCIAL"
+            pos["execucao_parcial"] = True
+            pos["execucao_incerta"] = True
+            pos["contratos_saida_executados"] = executados_saida
+            pos["pnl_final"] = None
+            pos["motivo_incerteza"] = (
+                f"saída parcial no extrato: {executados_saida}/{contratos}")
+            resumo["parciais"] += 1
+            continue
+        preco_saida = saida.get("preco")
+        if preco_entrada is None or preco_saida is None or not pos.get("vpp"):
+            pos["execucao_incerta"] = True
+            pos["pnl_final"] = None
+            resumo["incertas_sem_pnl"] += 1
+            continue
+        pontos = ((float(preco_saida) - float(preco_entrada)) if direcao == "BUY"
+                  else (float(preco_entrada) - float(preco_saida)))
+        pos["status"] = "FECHADA"
+        pos["execucao"] = "CONFIRMADA"
+        pos["execucao_incerta"] = False
+        pos["desfecho_incerto"] = False
+        pos["preco_saida"] = preco_saida
+        pos["pnl_final"] = round(pontos * float(pos["vpp"]) * contratos, 2)
+        pos["pnl_atual"] = pos["pnl_final"]
+        pos["desfecho_por"] = "extrato_plataforma"
+        pos["motivo_desfecho"] = "extrato da plataforma: entrada e saída executadas"
+        resumo["fechadas"] += 1
+    return lista, resumo
 
 
 def validar_coerencia_sinal_ia(sinal):
@@ -8217,7 +8705,7 @@ def situacao_do_sinal(sinal, posicoes=None):
         return ("🔄 invalidada — o cenário mudou antes de você acatar", COR["dim"])
     return ("⏳ aguardando sua decisão", COR["amarelo"])
 
-def registrar_novo_sinal_log(direcao, entry, stop, tp1, tp2, ativo="DESCONHECIDO"):
+def registrar_novo_sinal_log(direcao, entry, stop, tp1, tp2, ativo="DESCONHECIDO", probabilidade=None, confluencias=None, ambiente=None, snapshot_parametros=None, rr=None):
     lista = carregar_sinais_log()
     # ID único: o ACATAR do WhatsApp e os botões do dashboard identificam a
     # sugestão por este id — uma colisão decidiria o cenário errado.
@@ -8236,6 +8724,13 @@ def registrar_novo_sinal_log(direcao, entry, stop, tp1, tp2, ativo="DESCONHECIDO
         "tp1": tp1,
         "tp2": tp2,
         "decisao": None,
+        "probabilidade": probabilidade,
+        "confluencias": list(confluencias or []),
+        "setup": (str(confluencias[0]) if confluencias else None),
+        "ambiente": ambiente,
+        "versao_app": VERSAO_ATUAL,
+        "snapshot_parametros": snapshot_parametros,
+        "rr": rr,
     })
     salvar_sinais_log(lista)
     return novo_id
@@ -17289,7 +17784,10 @@ class SmcQuantApp(ctk.CTk):
             posicoes = carregar_posicoes()
             achou = False
             for p in reversed(posicoes):
-                if p.get("execucao_incerta") or (p.get("status") in ("PENDENTE", "ABERTA") and _e_da_conta_ativa(p)):
+                if (_e_da_conta_ativa(p)
+                        and p.get("status") in ("PENDENTE", "CANCELADA")
+                        and (p.get("execucao_incerta")
+                             or p.get("enviada_plataforma"))):
                     p["execucao_incerta"] = False
                     p["status"] = "CANCELADA_NAO_EXECUTOU"
                     p["motivo_desfecho"] = "Trader confirmou que a ordem não executou na Tradovate"
@@ -22616,13 +23114,64 @@ class SmcQuantApp(ctk.CTk):
             if self._modo_autonomo():
                 self.log(f"🤖 NÃO executei sozinha: {motivo}.")
                 self._chat_feed(f"🤖 Não executei este cenário: {motivo}.")
+                registrar_evento(
+                    "gate_automatico_bloqueio", ativo=ativo, direcao=direcao,
+                    contratos=contratos, motivo=motivo, sinal_id=sinal_id,
+                    probabilidade=probabilidade, rr=rr,
+                    origem_decisao="automatico")
+            return False
+        # GATE DURO DO AUTOMÁTICO: a sugestão pode ter nascido minutos atrás;
+        # entre ela e o clique, drawdown/cooldown/teto podem ter virado.
+        # Revalida freio, sizing recalculado, operações comprometidas e
+        # exposição. Manual não passa por aqui.
+        try:
+            sinal_gate = next((x for x in carregar_sinais_log()
+                               if x.get("id") == sinal_id), None)
+            plano_gate = plano_da_conta_ativa()
+            pode_freio, motivo_freio = freio_de_sugestoes(plano_gate)
+            if not pode_freio:
+                raise RuntimeError(motivo_freio or "freio de sugestões ativo")
+            posicoes_gate = [p for p in carregar_posicoes()
+                             if _e_da_conta_ativa(p)]
+            # Leitura ilegível não vira lista vazia liberando envio.
+            try:
+                with open(POSITIONS_FILE, encoding="utf-8") as _fh:
+                    _bruto_gate = json.load(_fh)
+                legivel_gate = isinstance(_bruto_gate, list)
+            except FileNotFoundError:
+                legivel_gate = True
+            except Exception:
+                legivel_gate = False
+            sizing_gate = (dimensionar_pelo_plano(
+                sinal_gate["entry"], sinal_gate["stop"],
+                sinal_gate.get("ativo", ativo), plano_gate)
+                if sinal_gate else {"contratos": contratos})
+            pode_gate, motivo_gate = gate_automatico_envio(
+                plano_gate, posicoes_gate, sizing_gate.get("contratos"),
+                risco_proposto_usd=sizing_gate.get("risco_real_usd"),
+                drawdown_restante=drawdown_restante_hoje(
+                    plano_gate, fail_closed=True),
+                posicoes_legiveis=legivel_gate)
+            if not pode_gate:
+                raise RuntimeError(motivo_gate or "gate automático bloqueou")
+        except Exception as _e_gate:
+            motivo_bloqueio = str(_e_gate)
+            self.log(f"🤖 NÃO executei sozinha: {motivo_bloqueio}.")
+            self._chat_feed(f"🤖 Não executei este cenário: {motivo_bloqueio}.")
+            registrar_evento(
+                "gate_automatico_bloqueio", ativo=ativo, direcao=direcao,
+                contratos=contratos, motivo=motivo_bloqueio,
+                sinal_id=sinal_id, probabilidade=probabilidade, rr=rr,
+                origem_decisao="automatico",
+                snapshot_parametros=snapshot_parametros_plano(
+                    plano_da_conta_ativa()))
             return False
         decisao = "ACATOU_COMPRA" if direcao == "BUY" else "ACATOU_VENDA"
         self.log(f"🤖 MODO AUTÔNOMO: acatando {direcao} {ativo} sozinha "
                  f"({contratos} ctr) — {motivo}.")
         # De volta à thread da interface: `_registrar_decisao` mexe no
         # dashboard, e Tk não aceita isso vindo da thread do motor.
-        self.after(0, lambda: self._registrar_decisao(sinal_id, decisao))
+        self.after(0, lambda: self._registrar_decisao(sinal_id, decisao, origem_decisao="automatico"))
         return True
 
     def _varrer_prazo_de_execucao(self):
@@ -22823,6 +23372,30 @@ class SmcQuantApp(ctk.CTk):
                 alvo_depois=(res or {}).get("alvo_depois") if isinstance(res, dict) else None,
                 colateral=(res or {}).get("colateral") if isinstance(res, dict) else None,
                 aviso=aviso)
+            # Writeback do cancelamento na corretora, sem inventar PnL.
+            try:
+                if isinstance(res, dict) and (res.get("ok") or res.get("incerto")):
+                    lista_c = carregar_posicoes(); mudou_c = False
+                    for pos_c in lista_c:
+                        if (pos_c.get("status") == "PENDENTE"
+                                and pos_c.get("enviada_plataforma")
+                                and (not ativo or pos_c.get("ativo") == ativo)
+                                and pos_c.get("origem") in (None, "ROBO")):
+                            if res.get("ok"):
+                                pos_c["cancelada_na_corretora"] = True
+                                pos_c["status"] = "CANCELADA"
+                                pos_c["pnl_final"] = 0
+                                pos_c["execucao_incerta"] = False
+                                pos_c["desfecho_incerto"] = False
+                            else:
+                                pos_c["execucao_incerta"] = True
+                                pos_c["desfecho_incerto"] = True
+                                pos_c["pnl_final"] = None
+                            mudou_c = True
+                    if mudou_c:
+                        salvar_posicoes(lista_c)
+            except Exception:
+                pass
             self.log(aviso)
             self._chat_feed(aviso)
             try:
@@ -23112,6 +23685,14 @@ class SmcQuantApp(ctk.CTk):
             try:
                 bot = self._tv_conectar()
                 if not bot:
+                    registrar_evento(
+                        "ordem_resultado_envio", ativo=ativo, direcao=direcao,
+                        contratos=qtd, entry=entry, stop=stop, alvo=alvo,
+                        ok=False, incerto=False, exposto=False, teste=bool(dry),
+                        resultado="falha_conexao_antes_do_clique",
+                        probabilidade=probabilidade, sinal_id=sinal_id)
+                    if not dry:
+                        self.after(0, lambda: self._desmarcar_ordem_na_corretora(sinal_id))
                     self.log("❌ Tradovate: sem conexão. Abra o Chrome pelo botão e faça login.")
                     return
                 # A CORRETORA TEM A ÚLTIMA PALAVRA. Ver
@@ -23148,10 +23729,14 @@ class SmcQuantApp(ctk.CTk):
                 # ws pode ter caído entre um uso e outro — força reconferir
                 rotulo_ativo = f" {ativo}" if ativo else ""
                 registrar_evento(
-                    "ordem_enviada", ativo=ativo, direcao=direcao, entry=entry,
-                    stop=stop, alvo=alvo, contratos=qtd, teste=bool(dry),
-                    probabilidade=probabilidade, sinal_id=sinal_id,
-                    drawdown_restante=_dd_resta, rr=_rr)
+                    "ordem_tentativa_envio", ativo=ativo, direcao=direcao,
+                    entry=entry, stop=stop, alvo=alvo, contratos=qtd,
+                    teste=bool(dry), probabilidade=probabilidade,
+                    sinal_id=sinal_id, drawdown_restante=_dd_resta, rr=_rr,
+                    ambiente=ambiente_da_decisao(dry_run=bool(dry)),
+                    versao_app=VERSAO_ATUAL,
+                    snapshot_parametros=snapshot_parametros_plano(
+                        plano_da_conta_ativa()))
                 self.log(f"🎯 Tradovate: enviando bracket {direcao}{rotulo_ativo} "
                          f"(entrada {entry} · stop {stop} · alvo {alvo} · {qtd} ctr)"
                          + (" [TESTE]" if dry else ""))
@@ -23239,6 +23824,24 @@ class SmcQuantApp(ctk.CTk):
                     enviar_relatorio_whatsapp(aviso, None, self.log)
                 except Exception:
                     pass
+                if isinstance(res, dict):
+                    registrar_evento(
+                        "ordem_resultado_envio", ativo=ativo, direcao=direcao,
+                        contratos=qtd, entry=entry, stop=stop, alvo=alvo,
+                        ok=bool(res.get("ok")), incerto=bool(res.get("incerto")),
+                        exposto=bool(res.get("exposto")), teste=bool(dry),
+                        erro=res.get("erro"), probabilidade=probabilidade,
+                        sinal_id=sinal_id, rr=_rr)
+                    if res.get("ok") and not dry:
+                        registrar_evento(
+                            "ordem_enviada", ativo=ativo, direcao=direcao,
+                            contratos=qtd, entry=entry, stop=stop, alvo=alvo,
+                            probabilidade=probabilidade, sinal_id=sinal_id,
+                            rr=_rr, confirmada=True)
+                    if res.get("incerto") or res.get("exposto"):
+                        self._marcar_execucao_incerta(
+                            sinal_id,
+                            str(res.get("erro") or "resultado incerto/exposto")[:120])
                 # Compatível com versões que devolviam só True/False.
                 if not isinstance(res, dict):
                     return
@@ -23336,6 +23939,12 @@ class SmcQuantApp(ctk.CTk):
                 # O carimbo posto antes do clique FICA. Exceção depois do
                 # Enviar é exatamente o caso em que a ordem pode existir sem
                 # eu saber, e é para ele que o carimbo antecipado existe.
+                registrar_evento(
+                    "ordem_resultado_envio", ativo=ativo, direcao=direcao,
+                    contratos=qtd, entry=entry, stop=stop, alvo=alvo,
+                    ok=False, incerto=True, exposto=False, teste=bool(dry),
+                    resultado="excecao_durante_envio", erro=str(e)[:200],
+                    probabilidade=probabilidade, sinal_id=sinal_id)
                 self._marcar_execucao_incerta(sinal_id, str(e)[:120])
                 # zera a conexão pra forçar reconexão limpa no próximo envio
                 self._tv_bot = None
@@ -23393,6 +24002,17 @@ class SmcQuantApp(ctk.CTk):
                     self.log(f"⛔ Multi-Contas ({titulo_aba}): ordem segurada — {_motivo}")
                     continue
                 plano_aba = plano_da_conta_ativa()
+                pode_aba, motivo_aba = freio_de_sugestoes(plano_aba)
+                if not pode_aba:
+                    registrar_evento(
+                        "ordem_resultado_envio", ativo=ativo_alvo,
+                        direcao=direcao, contratos=None, entry=entry,
+                        stop=stop, alvo=alvo, ok=False, incerto=False,
+                        resultado="bloqueada_freio_multicontas",
+                        motivo=motivo_aba, conta=titulo_aba,
+                        sinal_id=sinal_id, probabilidade=probabilidade)
+                    self.log(f"⛔ Multi-Contas ({titulo_aba}): {motivo_aba}")
+                    continue
                 sizing_aba = dimensionar_pelo_plano(entry, stop, ativo_alvo, plano_aba)
                 qtd_aba = int(sizing_aba.get("contratos") or 0)
                 if qtd_aba <= 0:
@@ -23404,9 +24024,22 @@ class SmcQuantApp(ctk.CTk):
                     valor_do_tick=_vt, drawdown_restante=drawdown_restante_hoje(plano_aba),
                     ligado=usar_trail, modo_r=_modo_r, ruido_ticks=_atr_ticks,
                     ativo=ativo_alvo)
+                registrar_evento(
+                    "ordem_tentativa_envio", ativo=ativo_alvo, direcao=direcao,
+                    contratos=qtd_aba, entry=entry, stop=stop, alvo=alvo,
+                    conta=titulo_aba, sinal_id=sinal_id,
+                    probabilidade=probabilidade)
                 res_aba = bot_extra.enviar_ordem_com_atm(
                     direcao, entry, stop, alvo, tick, qtd=qtd_aba,
                     enviar=True, trailing=trail_aba, ativo=ativo_alvo)
+                registrar_evento(
+                    "ordem_resultado_envio", ativo=ativo_alvo, direcao=direcao,
+                    contratos=qtd_aba, entry=entry, stop=stop, alvo=alvo,
+                    ok=bool(res_aba.get("ok")),
+                    incerto=bool(res_aba.get("incerto")),
+                    exposto=bool(res_aba.get("exposto")),
+                    erro=res_aba.get("erro"), conta=titulo_aba,
+                    sinal_id=sinal_id, probabilidade=probabilidade)
                 if res_aba.get("ok"):
                     self.log(f"✅ MULTI-CONTAS ({titulo_aba}): {direcao} {ativo_alvo} "
                              f"{qtd_aba} ctr @ {entry} enviada com ATM.")
@@ -23454,9 +24087,45 @@ class SmcQuantApp(ctk.CTk):
                     valor_do_tick=_vt, drawdown_restante=drawdown_restante_hoje(plano_c),
                     ligado=usar_trail, modo_r=_modo_r, ruido_ticks=_atr_ticks,
                     ativo=ativo_alvo)
+                registrar_evento(
+                    "ordem_tentativa_envio", ativo=ativo_alvo, direcao=direcao,
+                    contratos=qtd_c, entry=entry, stop=stop, alvo=alvo,
+                    conta=nome_c, conta_id=id_c, sinal_id=sinal_id,
+                    probabilidade=probabilidade,
+                    snapshot_parametros=snapshot_parametros_plano(plano_c))
                 res_c = bot_primario.enviar_ordem_com_atm(
                     direcao, entry, stop, alvo, tick, qtd=qtd_c,
                     enviar=True, trailing=trail_c, ativo=ativo_alvo)
+                registrar_evento(
+                    "ordem_resultado_envio", ativo=ativo_alvo, direcao=direcao,
+                    contratos=qtd_c, entry=entry, stop=stop, alvo=alvo,
+                    ok=bool(res_c.get("ok")), incerto=bool(res_c.get("incerto")),
+                    exposto=bool(res_c.get("exposto")), erro=res_c.get("erro"),
+                    conta=nome_c, conta_id=id_c, sinal_id=sinal_id,
+                    probabilidade=probabilidade)
+                # Registro próprio por conta cadastrada (não só evento).
+                try:
+                    pos_mc = abrir_posicao(
+                        ativo_alvo, direcao, entry, stop, alvo, qtd_c,
+                        metadados={"probabilidade": probabilidade,
+                                   "origem_decisao": "automatico_multicontas",
+                                   "ambiente": ambiente_da_decisao(),
+                                   "snapshot_parametros": snapshot_parametros_plano(plano_c)},
+                        conta_id=id_c)
+                    pos_mc["sinal_id"] = sinal_id
+                    pos_mc["enviada_plataforma"] = bool(res_c.get("ok"))
+                    if res_c.get("incerto") or res_c.get("exposto"):
+                        pos_mc["execucao_incerta"] = True
+                        pos_mc["desfecho_incerto"] = True
+                        pos_mc["pnl_final"] = None
+                    elif not res_c.get("ok"):
+                        pos_mc["status"] = "CANCELADA_NAO_EXECUTOU"
+                        pos_mc["pnl_final"] = 0
+                    lista_mc = carregar_posicoes()
+                    lista_mc.append(pos_mc)
+                    salvar_posicoes(lista_mc)
+                except Exception:
+                    pass
                 if res_c.get("ok"):
                     self.log(f"✅ MULTI-CONTAS ('{nome_c}'): {direcao} {ativo_alvo} "
                              f"{qtd_c} ctr @ {entry} enviada com ATM.")
@@ -24995,7 +25664,12 @@ class SmcQuantApp(ctk.CTk):
             if pos["id"] == pos_id and pos["status"] == "PENDENTE":
                 pos["status"] = "CANCELADA"
                 pos["data_fechamento"] = time.strftime('%d/%m/%Y %H:%M')
-                pos["pnl_final"] = 0.0
+                if pos.get("enviada_plataforma") or pos.get("execucao_incerta"):
+                    pos["pnl_final"] = None
+                    pos["desfecho_incerto"] = True
+                    pos["execucao_incerta"] = True
+                else:
+                    pos["pnl_final"] = 0.0
                 pos["motivo_cancelamento"] = "cancelada por você"
                 sinal_id = pos.get("sinal_id")
                 pos_cancelada = dict(pos)
@@ -25390,7 +26064,8 @@ class SmcQuantApp(ctk.CTk):
         try:
             arquivos = sorted(
                 nome for nome in os.listdir(DIARIO_TECNICO_DIR)
-                if nome.startswith("motor-") and nome.endswith(".jsonl"))
+                if (nome.startswith("motor-") or nome.startswith("preco-ciclo-"))
+                and nome.endswith(".jsonl"))
         except OSError:
             arquivos = []
         if not arquivos:
@@ -25415,6 +26090,12 @@ class SmcQuantApp(ctk.CTk):
                     {"versao": VERSAO_ATUAL, "gerado_em": carimbo,
                      "plano_de_trading": plano},
                     ensure_ascii=False, indent=2, default=str))
+                try:
+                    decisoes = censurar_segredos(carregar_sinais_log())
+                except Exception:
+                    decisoes = []
+                z.writestr("decisoes.json", json.dumps(
+                    decisoes, ensure_ascii=False, indent=2, default=str))
         except Exception as e:
             self.log(f"❌ Não consegui montar o diário técnico: {e}")
             return
@@ -25918,17 +26599,28 @@ class SmcQuantApp(ctk.CTk):
             return 0
 
         lista = carregar_posicoes()
+        subset = [p for p in lista
+                  if p.get("origem") == "ROBO" and _e_da_conta_ativa(p)
+                  and reconciliavel_pelo_extrato(p)]
+        reconciliadas, resumo_recon = reconciliar_execucoes_extrato(subset, ordens)
+        por_id = {p.get("id"): p for p in reconciliadas}
         mudou = 0
         for pos in lista:
-            if pos.get("origem") != "ROBO" or not _e_da_conta_ativa(pos):
+            if pos.get("id") not in por_id:
                 continue
-            if not reconciliavel_pelo_extrato(pos):
+            novo_pos = por_id[pos.get("id")]
+            if novo_pos == pos:
                 continue
             era_cancelada = pos.get("status") == "CANCELADA"
-            novo, saida, pnl, motivo = desfecho_pelas_execucoes(pos, ordens)
-            if not novo or novo == pos.get("status"):
-                continue
-            if era_cancelada:
+            novo = novo_pos.get("status")
+            saida = novo_pos.get("preco_saida")
+            pnl = novo_pos.get("pnl_final")
+            motivo = (novo_pos.get("motivo_desfecho")
+                      or novo_pos.get("motivo_incerteza")
+                      or "reconciliado pelo extrato")
+            pos.clear()
+            pos.update(novo_pos)
+            if era_cancelada and novo in ("ABERTA", "FECHADA"):
                 # UM DESMENTIDO NÃO PODE PASSAR EM SILÊNCIO. O programa disse
                 # a ele, com todas as letras, que a ordem não tinha ido para a
                 # plataforma. Foi. Corrigir de fininho e seguir seria a mesma
@@ -25947,20 +26639,14 @@ class SmcQuantApp(ctk.CTk):
                     pass
                 pos.pop("motivo_cancelamento", None)
             if novo == "ABERTA":
-                pos["status"] = "ABERTA"
-                pos["execucao"] = "CONFIRMADA"
-                pos["data_abertura"] = time.strftime('%d/%m/%Y %H:%M')
+                if not pos.get("data_abertura"):
+                    pos["data_abertura"] = time.strftime('%d/%m/%Y %H:%M')
                 self.log(f"✅ EXECUTADA na plataforma: {pos.get('direcao')} "
                          f"{pos.get('ativo')} {pos.get('contratos')} ctr — {motivo}.")
                 mudou += 1
             elif novo == "FECHADA":
-                pos["status"] = "FECHADA"
-                pos["execucao"] = "CONFIRMADA"
-                pos["preco_saida"] = saida
-                pos["pnl_final"] = pnl
-                pos["pnl_atual"] = pnl
-                pos["data_fechamento"] = time.strftime('%d/%m/%Y %H:%M')
-                pos["desfecho_por"] = "extrato_plataforma"
+                if not pos.get("data_fechamento"):
+                    pos["data_fechamento"] = time.strftime('%d/%m/%Y %H:%M')
                 sinal = "+" if (pnl or 0) >= 0 else ""
                 self.log(f"📕 FECHADA pelo extrato: {pos.get('direcao')} "
                          f"{pos.get('ativo')} — US${sinal}{pnl:,.2f} · {motivo}.")
@@ -25968,6 +26654,8 @@ class SmcQuantApp(ctk.CTk):
                     f"📕 {pos.get('direcao')} {pos.get('ativo')} "
                     f"{pos.get('contratos')} ctr encerrada: US${sinal}{pnl:,.2f}. "
                     "Li isso no extrato da plataforma, não estimei pelo preço.")
+                mudou += 1
+            else:
                 mudou += 1
         if mudou:
             salvar_posicoes(lista)
@@ -27754,7 +28442,7 @@ class SmcQuantApp(ctk.CTk):
             ctk.CTkButton(frame_botoes, text="❌ Não operei", width=120, fg_color="#555555",
                           command=lambda i=sinal_id: self._registrar_decisao(i, "NAO_OPEROU")).pack(side="left", padx=3)
 
-    def _registrar_decisao(self, sinal_id, decisao):
+    def _registrar_decisao(self, sinal_id, decisao, origem_decisao="manual_acatado"):
         atualizar_decisao_sinal(sinal_id, decisao)
 
         # "Não operei": marca o sinal como dispensado para o robô ENCERRAR o
@@ -27826,7 +28514,19 @@ class SmcQuantApp(ctk.CTk):
                         "ROBO", direcao, sinal.get("ativo", "DESCONHECIDO"),
                         sinal["entry"], sinal["stop"], sinal.get("tp1"), sinal.get("tp2"),
                         sizing["contratos"],
-                        status_inicial="PENDENTE"  # só executa se o preço tocar a entrada
+                        status_inicial="PENDENTE",  # só executa se o preço tocar a entrada
+                        metadados={
+                            "probabilidade": sinal.get("probabilidade"),
+                            "confluencias": list(sinal.get("confluencias") or []),
+                            "setup": sinal.get("setup"),
+                            "origem_decisao": origem_decisao,
+                            "ambiente": sinal.get("ambiente") or ambiente_da_decisao(
+                                dry_run=bool(self._tradovate_preferencia("dry_run"))),
+                            "snapshot_parametros": (
+                                sinal.get("snapshot_parametros")
+                                or snapshot_parametros_plano(plano_da_conta_ativa())),
+                            "rr": sinal.get("rr"),
+                        },
                     )
                     # vincula ao sinal para não duplicar
                     lista = carregar_posicoes()
@@ -31225,7 +31925,15 @@ class SmcQuantApp(ctk.CTk):
                                 and qualidade_ok and not repetido and regime_ok:
                             novo_sinal_id = registrar_novo_sinal_log(
                                 acao, sinal.get("entry_price"), sinal.get("stop_loss"),
-                                sinal.get("take_profit_1"), sinal.get("take_profit_2"), ativo)
+                                sinal.get("take_profit_1"), sinal.get("take_profit_2"), ativo,
+                                probabilidade=probabilidade,
+                                confluencias=list(confluencias or []),
+                                ambiente=ambiente_da_decisao(
+                                    dry_run=bool(self._tradovate_preferencia("dry_run")),
+                                    replay=_eh_replay,
+                                    conta=_conta_amb),
+                                snapshot_parametros=snapshot_parametros_plano(
+                                    plano_da_conta_ativa()))
                             # Saiu cenário: a contagem de descartes deste ativo+lado
                             # zera, para o próximo balanço falar do período novo.
                             getattr(self, "_descartes_qualidade", {}).pop(

@@ -191,8 +191,12 @@ class TestOsEventosQueDecidemDINHEIROEstaoGravados(unittest.TestCase):
 
     def test_a_ordem_enviada(self):
         corpo = funcao_inteira(fonte_do_arquivo(), "_tv_enviar_bracket")
-        self.assertIn('registrar_evento(\n                    "ordem_enviada"',
-                      corpo)
+        # Tentativa antes do clique; "enviada" só depois do ok confirmado.
+        self.assertIn('"ordem_tentativa_envio"', corpo)
+        self.assertIn('"ordem_resultado_envio"', corpo)
+        self.assertIn('"ordem_enviada"', corpo)
+        self.assertLess(corpo.index('"ordem_tentativa_envio"'),
+                        corpo.index('"ordem_enviada"'))
 
     def test_a_recusa_por_exposicao_na_plataforma(self):
         corpo = funcao_inteira(fonte_do_arquivo(), "_tv_enviar_bracket")

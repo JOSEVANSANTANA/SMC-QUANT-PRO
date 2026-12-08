@@ -150,3 +150,41 @@ Até lá, qualquer pessoa com o link pode ler o código.
   "precisa manter memorias dos precos"). A limpeza dos `motor-*` com
   mais de 30 dias continua igual. Teste:
   `test_diario_tecnico.TestLogDePrecoPorCiclo.test_limpeza_NUNCA_apaga_memoria_de_preco`.
+### 2026-12-08 (Muse) — camadas institucionais (risco/execução/pesquisa/governança)
+
+- Autorização do Josevan: 17:40 "Por mim pode implementar tudo" e 18:00
+  "Autorizo processar, executar e testar o SMC Quant Pro para concluir".
+  Auditoria prévia: a mesa de risco JÁ existia e era substancial; o trabalho
+  foi completar lacunas, sem duplicar controles nem inventar parâmetros.
+- Risco: gate duro em `_acatar_sozinha` revalida `freio_de_sugestoes`,
+  sizing recalculado, operações comprometidas (fechadas+pendentes+abertas)
+  e drawdown restante fail-closed antes do envio AUTOMÁTICO; envio manual
+  não passa pelo gate. Freio por `conta_id` usa dia de pregão/ordenação
+  (`_fechadas_no_pregao`). Kill switch (`kill_switch_automatico`) e tetos
+  brutos (`max_posicoes_simultaneas`, `max_contratos_expostos`) só atuam se
+  configurados no plano; `fator_correlacao` é só snapshot até o Josevan
+  definir valor/uso. Nenhum threshold novo foi inventado.
+- Execução: eventos honestos `ordem_tentativa_envio`/`ordem_resultado_envio`;
+  `ordem_enviada` só após ok confirmado. Falha de conexão pré-clique desfaz
+  carimbo e registra resultado. Incerto/exposto marca `execucao_incerta` sem
+  PnL zero. `reconciliar_execucoes_extrato` consome IDs da plataforma uma
+  única vez, trata partial fills, slippage numérico e resolve incertos com
+  evidência; sem evidência, PnL fica `None`. Writeback de cancelamento na
+  corretora. Multicontas: abas extras passam pelo freio e geram eventos por
+  aba (plano ainda é o da conta ativa — pendente); contas cadastradas geram
+  registro próprio por conta. `positions_db.json` com escrita atômica+lock.
+- Pesquisa/governança: probabilidade/confluências/setup, `origem_decisao`,
+  ambiente (live/replay/paper/dry_run), `versao_app` e
+  `snapshot_parametros` persistem em sinal/posição. Funções puras testadas:
+  `mae_mfe_amostral`, `scorecard_operacoes` (amostra mínima 20),
+  calibração de probabilidade, `resumo_bloqueios`,
+  `comparar_champion_challenger`. Exportação técnica inclui memórias de
+  preço `preco-ciclo-*.jsonl`, contexto e decisões censuradas.
+- Pendente exato: valores de kill switch/tetos brutos/fator de correlação
+  (decisão do Josevan); plano próprio por aba extra e registro por aba;
+  captura imediata de ID da plataforma pós-clique (hoje via reconciliação
+  do extrato); timestamps completos tentativa/clique/confirmação/fill;
+  ligar MAE/MFE/scorecard/calibração/champion-challenger à interface;
+  atribuição de variante/shadow na criação do sinal; ledger append-only
+  dedicado de decisões além dos eventos/exportação atuais.
+

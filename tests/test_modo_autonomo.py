@@ -95,7 +95,7 @@ class TestAsTravasCONTINUAMValendo(unittest.TestCase):
         self.assertIn("novo_sinal_id = registrar_novo_sinal_log(", antes)
 
     def test_o_freio_continua_no_codigo_e_nao_foi_afrouxado(self):
-        ns = carregar(["freio_de_sugestoes"],
+        ns = carregar(["freio_de_sugestoes", "_fechadas_no_pregao", "operacoes_comprometidas_hoje"],
                       stubs={"plano_da_conta_ativa": lambda: {
                                  "drawdown_maximo": 100, "max_stops_seguidos": 2,
                                  "cooldown_stop_min": 30, "max_operacoes_dia": 6},
@@ -117,8 +117,7 @@ class TestAsTravasCONTINUAMValendo(unittest.TestCase):
         """Um atalho próprio aqui viraria um segundo caminho para manter, e é
         sempre o segundo caminho que fica para trás."""
         fonte = self._fonte()
-        i = fonte.index("def _acatar_sozinha(")
-        bloco = fonte[i:i + 2000]
+        bloco = funcao_inteira(fonte, "_acatar_sozinha")
         self.assertIn("_registrar_decisao(", bloco)
         self.assertIn("ACATOU_COMPRA", bloco)
         self.assertIn("ACATOU_VENDA", bloco)
@@ -127,8 +126,7 @@ class TestAsTravasCONTINUAMValendo(unittest.TestCase):
         """`_registrar_decisao` mexe no dashboard, e o Tk não aceita isso
         vindo da thread do motor — daria pane no meio do pregão."""
         fonte = self._fonte()
-        i = fonte.index("def _acatar_sozinha(")
-        self.assertIn("self.after(0,", fonte[i:i + 2000])
+        self.assertIn("self.after(0,", funcao_inteira(fonte, "_acatar_sozinha"))
 
 
 class TestOQueEleVEQuandoElaOperaSozinha(unittest.TestCase):
@@ -189,8 +187,7 @@ class TestOQueEleVEQuandoElaOperaSozinha(unittest.TestCase):
 
     def test_quando_NAO_executa_ele_fica_sabendo_o_motivo(self):
         fonte = self._fonte()
-        i = fonte.index("def _acatar_sozinha(")
-        bloco = fonte[i:i + 2000]
+        bloco = funcao_inteira(fonte, "_acatar_sozinha")
         self.assertIn("NÃO executei sozinha", bloco)
 
 
@@ -327,8 +324,9 @@ class TestNaoEmpilharOrdemNaCorretora(unittest.TestCase):
     def test_o_carimbo_so_e_desfeito_quando_a_falha_e_PROVADA(self):
         """`incerto` e `exposto` são casos em que a ordem PODE estar lá.
 
-        DOIS LUGARES DESFAZEM O CARIMBO, e cada um tem a sua prova:
+        TRÊS LUGARES DESFAZEM O CARIMBO, e cada um tem a sua prova:
 
+          · ANTES DO CLIQUE, sem conexão com a Tradovate;
           · ANTES DO CLIQUE, quando a conferência contra a plataforma recusa
             o envio. A prova aqui é a mais forte que existe: a função volta
             sem nunca ter chegado ao `enviar_ordem_com_atm`.
@@ -336,7 +334,7 @@ class TestNaoEmpilharOrdemNaCorretora(unittest.TestCase):
             `incerto` e sem `exposto`.
 
         O teste enumera TODOS os pontos que desfazem — se aparecer um
-        terceiro, sem prova, ele reprova."""
+        quarto, sem prova, ele reprova."""
         fonte = fonte_do_arquivo()
         corpo = funcao_inteira(fonte, "_tv_enviar_bracket")
         alvo = "self._desmarcar_ordem_na_corretora(sinal_id)"
@@ -345,17 +343,19 @@ class TestNaoEmpilharOrdemNaCorretora(unittest.TestCase):
         while i != -1:
             posicoes.append(i)
             i = corpo.find(alvo, i + 1)
-        self.assertEqual(len(posicoes), 2,
-                         "só dois lugares podem desfazer o carimbo")
+        self.assertEqual(len(posicoes), 3,
+                         "só três lugares provados podem desfazer o carimbo")
 
-        # (1) o de antes do clique — recusa da conferência de plataforma
-        antes = corpo[:posicoes[0]]
+        # (1) sem conexão, antes de qualquer clique
+        self.assertIn("falha_conexao_antes_do_clique", corpo[:posicoes[0]][-900:])
+        # (2) recusa da conferência de plataforma, também antes do clique
+        antes = corpo[:posicoes[1]]
         self.assertIn("NÃO MANDEI A ORDEM", antes[-900:])
-        self.assertLess(posicoes[0], corpo.index("bot.enviar_ordem_com_atm("),
+        self.assertLess(posicoes[1], corpo.index("bot.enviar_ordem_com_atm("),
                         "esta é a que volta SEM ter clicado")
 
-        # (2) o de depois do envio — a prova tem de ser tripla
-        bloco = corpo[posicoes[1] - 700:posicoes[1]]
+        # (3) o de depois do envio — a prova tem de ser tripla
+        bloco = corpo[posicoes[2] - 700:posicoes[2]]
         self.assertIn('not res.get("ok")', bloco)
         self.assertIn('not res.get("incerto")', bloco,
                       "se eu NÃO SEI se saiu, tenho de tratar como se tivesse "

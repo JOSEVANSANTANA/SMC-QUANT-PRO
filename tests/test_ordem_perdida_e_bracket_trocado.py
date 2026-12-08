@@ -42,7 +42,7 @@ Ninguém conferiu, e todo o dimensionamento seguinte saiu desse número falso.
 
 import unittest
 
-from harness import carregar, fonte_do_arquivo, funcao_inteira
+from harness import funcao_inteira, carregar, fonte_do_arquivo, funcao_inteira
 
 
 def _ns():
@@ -325,8 +325,7 @@ class TestOBracketQueChegouNaoEraOQueEuDecidi(unittest.TestCase):
         """Função que existe e não é chamada é o `self.order_flow` de novo."""
         fonte = fonte_do_arquivo()
         self.assertIn("divergencia_do_bracket(", fonte)
-        i = fonte.index("def _tv_enviar_bracket")
-        trecho = fonte[i:i + 14000]
+        trecho = funcao_inteira(fonte, "_tv_enviar_bracket")
         self.assertIn("divergencia_do_bracket(", trecho)
         j = trecho.index("divergencia_do_bracket(")
         self.assertIn("_chat_feed", trecho[j:j + 1400])

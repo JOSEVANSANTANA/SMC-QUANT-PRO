@@ -102,7 +102,7 @@ def _ns(posicoes, agora, ciclo=None):
         ["operacoes_fechadas_hoje", "drawdown_restante_hoje",
          "risco_comprometido_nas_posicoes", "valor_por_ponto_do_ativo",
          "VALOR_POR_PONTO", "VALOR_POR_PONTO_PADRAO",
-         "freio_de_sugestoes", "data_do_pregao"],
+         "freio_de_sugestoes", "_fechadas_no_pregao", "operacoes_comprometidas_hoje", "data_do_pregao"],
         stubs={
             "carregar_posicoes": lambda: list(posicoes),
             "posicoes_do_ciclo": lambda: [

@@ -12,8 +12,8 @@ import tradovate_auto
 def _ns():
     return carregar([
         "validar_coerencia_sinal_ia",
-        "freio_de_sugestoes",
-        "data_do_pregao",
+        "freio_de_sugestoes", "_fechadas_no_pregao", "operacoes_comprometidas_hoje",
+        "data_do_pregao", "_hora_do_registro",
     ])
 
 
