@@ -683,7 +683,13 @@ def registrar_preco_do_ciclo(simbolo, preco_atual, pasta=None, agora=None):
 
 
 def limpar_diario_tecnico(pasta=None, dias=DIARIO_TECNICO_DIAS, hoje=None):
-    """Apaga os arquivos mais velhos que `dias`. Devolve quantos saíram."""
+    """Apaga os arquivos do diário mais velhos que `dias`.
+
+    Os arquivos `preco-ciclo-*.jsonl` NUNCA são apagados: são as
+    memórias de preço por ciclo, e o Josevan determinou em 2026-12-08
+    que elas sejam mantidas (retenção permanente — uma linha pequena
+    por ciclo). Devolve quantos arquivos saíram.
+    """
     pasta = pasta or DIARIO_TECNICO_DIR
     hoje = hoje or datetime.date.today()
     limite = hoje - datetime.timedelta(days=dias)
@@ -693,12 +699,11 @@ def limpar_diario_tecnico(pasta=None, dias=DIARIO_TECNICO_DIAS, hoje=None):
     except OSError:
         return 0
     for nome in nomes:
-        if nome.startswith("motor-"):
-            resto = nome[6:]
-        elif nome.startswith("preco-ciclo-"):
-            resto = nome[12:]
-        else:
+        if not nome.startswith("motor-"):
+            # preco-ciclo-*.jsonl: memória de preço, retenção permanente
+            # (decisão do Josevan, 2026-12-08) — nunca entra na limpeza.
             continue
+        resto = nome[6:]
         if not resto.endswith(".jsonl"):
             continue
         try:

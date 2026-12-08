@@ -292,15 +292,31 @@ class TestLogDePrecoPorCiclo(unittest.TestCase):
         self.assertFalse(ns["registrar_preco_do_ciclo"](
             "MNQZ6", 26465.0, pasta=impossivel))
 
-    def test_limpeza_apaga_preco_velho_e_mantem_o_de_hoje(self):
+    def test_limpeza_NUNCA_apaga_memoria_de_preco(self):
+        """Decisão do Josevan (2026-12-08): manter as memórias dos preços.
+
+        O preco-ciclo antigo fica para sempre; a limpeza dos outros
+        arquivos do diário (motor-*) continua funcionando igual.
+        """
         ns = _ns()
         hoje = datetime.date(2026, 12, 7)
-        for dia in (hoje, hoje - datetime.timedelta(days=40)):
+        velho = hoje - datetime.timedelta(days=40)
+        for dia in (hoje, velho):
             with open(ns["caminho_do_log_de_preco"](dia, self.pasta),
                       "w", encoding="utf-8") as fh:
                 fh.write("{}\n")
+        with open(ns["caminho_do_diario_tecnico"](velho, self.pasta),
+                  "w", encoding="utf-8") as fh:
+            fh.write("{}\n")
+        # Só o motor velho sai; nenhuma memória de preço é apagada.
         self.assertEqual(ns["limpar_diario_tecnico"](self.pasta, 30, hoje), 1)
-        self.assertIn("preco-ciclo-2026-12-07.jsonl", os.listdir(self.pasta))
+        restou = os.listdir(self.pasta)
+        self.assertIn("preco-ciclo-2026-12-07.jsonl", restou)
+        self.assertIn(
+            "preco-ciclo-%s.jsonl" % velho.isoformat(), restou,
+            "memória de preço antiga tem retenção permanente")
+        self.assertNotIn(
+            "motor-%s.jsonl" % velho.isoformat(), restou)
 
 
 if __name__ == "__main__":

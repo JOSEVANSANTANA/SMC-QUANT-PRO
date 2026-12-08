@@ -16,7 +16,7 @@
 | Agente | Branch | Pasta local no Mac | Situação |
 | --- | --- | --- | --- |
 | Claude / Antigravity | `feature/update-v2-85` (branch base, trabalho histórico) | `SMC_QUANT_PRO` | Ativa — ver histórico de commits |
-| Muse | `agent/muse/v2-86-diagnostico` | `SMC_QUANT_PRO_MUSE` | Criada em 2026-12-03 a partir de `a4fd041` |
+| Muse | `feature/update-v2-85` (branch base, na pasta principal) | `SMC_QUANT_PRO` | Desde 2026-12-08 trabalha somente dentro da pasta principal; a pasta separada `SMC_QUANT_PRO_MUSE` foi removida a pedido do Josevan (ver seção de consolidação abaixo) |
 
 Não foi encontrada nenhuma branch separada para Claude ou Antigravity no
 GitHub em 2026-12-03 — o trabalho deles estava direto na branch base.
@@ -127,6 +127,26 @@ Até lá, qualquer pessoa com o link pode ler o código.
 
 - Aprovação do Josevan às 00:17: "Aplicar teto de 5 no auto + log de preço por ciclo", com merge e restart autorizados.
 - Correção 1 — teto `max_contratos` no dimensionamento AUTOMÁTICO: a auditoria provou que o teto JÁ existia e funciona. `calcular_contratos` corta em `max_contratos` (código desde 30/09, commit `de51273`) e `dimensionar_pelo_plano` repassa o teto do plano; todos os caminhos automáticos de ordem passam por aí (loop do robô, re-dimensionamento ao registrar decisão, perna paper, multi-conta). Prova executada com o plano real apex100k (máx. 5, risco 20%, margem 3000): entrada 26415 / stop 26395 dimensiona 5 contratos ("limitado pelo teto de 5"); com teto 0 dimensiona 15 — ou seja, quem cortou foi o teto. Nenhuma mudança de produção foi necessária; entraram testes que travam esse caminho (`test_dimensionamento.TestTetoDoPlanoViaDimensionarPeloPlano`, 2 testes). Leitura dos sizings de 07/12: os de 15 contratos da tarde são anteriores ao salvamento do teto=5 na config (arquivo salvo às 19:05); o de 20:15 já dimensionou 5. Envios manuais do Josevan continuam SEM limite (decisão dele). Dois usos diretos de `calcular_contratos` sem `max_contratos` são cálculos contábeis/hipotéticos (não enviam ordem) — mantidos fora do escopo, registrados aqui.
-- Correção 2 — log de preço por ciclo: `registrar_preco_do_ciclo(simbolo, preco_atual)` grava `{ts, simbolo, preco_atual}` (via `linha_de_evento("preco_ciclo")`) em arquivo diário separado `diario_tecnico/preco-ciclo-YYYY-MM-DD.jsonl`, chamado uma vez por ciclo em `_loop_robo_quant` logo após a leitura do preço. try/except total: falha de log nunca quebra o ciclo; preço ausente/inválido não grava; guarda de 20 MB igual à do diário do motor; `limpar_diario_tecnico` também apaga `preco-ciclo-*` com mais de 30 dias. Testes: `test_diario_tecnico.TestLogDePrecoPorCiclo` (4 testes) + teste de fonte do gancho no ciclo (1).
+- Correção 2 — log de preço por ciclo: `registrar_preco_do_ciclo(simbolo, preco_atual)` grava `{ts, simbolo, preco_atual}` (via `linha_de_evento("preco_ciclo")`) em arquivo diário separado `diario_tecnico/preco-ciclo-YYYY-MM-DD.jsonl`, chamado uma vez por ciclo em `_loop_robo_quant` logo após a leitura do preço. try/except total: falha de log nunca quebra o ciclo; preço ausente/inválido não grava; guarda de 20 MB igual à do diário do motor; `limpar_diario_tecnico` apaga `motor-*` com mais de 30 dias, mas NUNCA apaga `preco-ciclo-*`: as memórias de preço têm retenção permanente (decisão do Josevan em 2026-12-08). Testes: `test_diario_tecnico.TestLogDePrecoPorCiclo` (4 testes) + teste de fonte do gancho no ciclo (1).
 - Testes: focados 63 OK; suíte completa 2050 testes OK (473 s) — 2043 anteriores + 7 novos, zero regressões.
 - Nada além disso foi alterado: distância de stop, drawdown diário, coerência, pausa pós-virada e risco/operação seguem pendentes de decisão do Josevan.
+
+### 2026-12-08 (Muse) — consolidação na pasta principal + memórias de preço permanentes
+
+- O Josevan esclareceu que nunca pediu a pasta separada
+  `SMC_QUANT_PRO_MUSE`: a ideia sempre foi fazer tudo, todas as
+  atualizações, dentro da pasta que já existia (`SMC_QUANT_PRO`).
+- Verificado antes de remover: clone limpo (sem uncommitted, sem stash,
+  sem commits não pushados; HEAD `e2644a3` já estava em
+  `origin/feature/update-v2-85`). Pasta `SMC_QUANT_PRO_MUSE` apagada em
+  2026-12-08 (17 MB liberados) e ausência confirmada.
+- A partir de 2026-12-08, o Muse trabalha SOMENTE dentro da pasta
+  principal `SMC_QUANT_PRO`, na branch base `feature/update-v2-85`,
+  seguindo este arquivo (fetch antes, status limpo ou parar e reportar
+  se houver mudanças de outro agente, commit + push após cada conjunto,
+  nunca `.env`/`logs/`/`*.zip`/`__pycache__/`/`.venv/`).
+- Memórias de preço: `limpar_diario_tecnico` não apaga mais
+  `preco-ciclo-*.jsonl` (retenção permanente, decisão do Josevan:
+  "precisa manter memorias dos precos"). A limpeza dos `motor-*` com
+  mais de 30 dias continua igual. Teste:
+  `test_diario_tecnico.TestLogDePrecoPorCiclo.test_limpeza_NUNCA_apaga_memoria_de_preco`.
