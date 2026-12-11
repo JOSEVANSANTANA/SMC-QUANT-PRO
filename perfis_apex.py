@@ -13,12 +13,11 @@ trade, teto de contratos, pausa após stops, máximo de operações por dia) e
 nada mais. Tudo continua editável na tela e só vira regra quando o trader
 clica em "Salvar Plano".
 
-Isto NÃO muda o motor de execução e NÃO envia ordem nenhuma. Conta com
-perfil Apex opera em MODO MANUAL (sugestão): o caminho autônomo do app
-(`_acatar_sozinha` e o espelhamento multi-contas) é bloqueado quando o
-plano da conta tem um perfil Apex, porque o contrato da Apex exige envio
-manual de cada ordem na avaliação e na PA. O modo automático continua
-existindo só para demo comum e replay, como antes.
+Isto NÃO muda o motor de execução e NÃO envia ordem nenhuma. O perfil
+NUNCA impõe o modo de execução: o modo é escolha do trader, por conta,
+no campo "modo_execucao" do plano ("automatico" ou "sugestao"). Conta
+em "sugestao" só sugere; em "automatico" o motor se comporta como
+antes. Aplicar um perfil nunca muda o modo escolhido.
 
 MAPEAMENTOS QUE PRECISAM ESTAR EXPLÍCITOS
 ------------------------------------------
@@ -43,6 +42,8 @@ MAPEAMENTOS QUE PRECISAM ESTAR EXPLÍCITOS
    EOD Trail padrão US$149 em todos os tamanhos. Instant não tem taxa de
    ativação (conta direta) e PA já foi ativada (taxa 0).
 """
+
+import unicodedata
 
 # Padrões de gestão da aba Gestao_Risco da planilha (editáveis lá; aqui são
 # os padrões que o perfil carrega — o trader pode mudar conta a conta).
@@ -252,9 +253,18 @@ def alvo_diario_usd(perfil):
     return round(ALVO_DIARIO_PCT_META * float(perfil["meta"]))
 
 
-def perfil_apex_e_manual(plano):
-    """A conta tem perfil Apex? Se sim, execução é MANUAL (sugestão)."""
-    return bool((plano or {}).get("perfil_apex"))
+def modo_execucao_e_sugestao(plano):
+    """A conta está em modo 'Sugestão'? Só o trader decide, por conta.
+
+    O perfil Apex NÃO entra aqui: aplicar um perfil nunca muda o modo de
+    execução. Padrão (campo ausente) é "automatico", o comportamento de
+    antes da modalidade Apex. Aceita "Sugestão" com acento (texto do menu)
+    e "sugestao" sem acento (valor gravado).
+    """
+    valor = str((plano or {}).get("modo_execucao", "automatico")).strip().lower()
+    valor = "".join(c for c in unicodedata.normalize("NFKD", valor)
+                    if not unicodedata.combining(c))
+    return valor == "sugestao"
 
 
 def aplicar_perfil_apex(plano, perfil_id):
@@ -286,7 +296,7 @@ def aplicar_perfil_apex(plano, perfil_id):
 
 
 def rotulo_perfil_apex(perfil_id):
-    """Texto de uma linha para a tela: limites do perfil + modo de execução."""
+    """Texto de uma linha para a tela: limites do perfil."""
     perfil = obter_perfil_apex(perfil_id)
     if perfil is None:
         return "Sem perfil Apex — execução conforme o interruptor da Tradovate."
@@ -300,5 +310,5 @@ def rotulo_perfil_apex(perfil_id):
         f"teto {perfil['max_mini']} mini / {perfil['max_micro']} micro · "
         f"risco/trade US$ {risco_trade_usd(perfil):,.0f} · "
         f"stop do dia sugerido US$ {stop_dia_usd(perfil):,.0f} · "
-        f"EXECUÇÃO MANUAL (a Apex exige envio manual na avaliação e na PA)"
+        f"modo de execução: escolha do trader no Plano de Trading"
     )

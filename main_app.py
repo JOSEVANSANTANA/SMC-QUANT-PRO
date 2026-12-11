@@ -52,7 +52,7 @@ except Exception:
 import plano_recomendado
 from perfis_apex import (
     SEM_PERFIL_APEX, listar_perfis_apex, aplicar_perfil_apex,
-    rotulo_perfil_apex, perfil_apex_e_manual,
+    rotulo_perfil_apex, modo_execucao_e_sugestao,
 )
 
 SISTEMA = plataforma.SISTEMA
@@ -1053,11 +1053,16 @@ PLANO_PADRAO = {
     # ---- MODALIDADE APEX (perfil de conta) ----
     # Id do perfil Apex da planilha (ex.: "50k-eod") ou None. Selecionar
     # a modalidade carrega os padrões do perfil nos campos editáveis do
-    # plano; tudo continua editável e só vira regra ao salvar. Conta com
-    # perfil Apex opera em MODO MANUAL: o caminho autônomo é bloqueado
-    # em `_acatar_sozinha` e no espelhamento multi-contas, porque a Apex
-    # exige envio manual de cada ordem na avaliação e na PA.
+    # plano; tudo continua editável e só vira regra ao salvar. O perfil
+    # NUNCA impõe o modo de execução: isso é escolha do trader, por
+    # conta, no campo "modo_execucao" abaixo.
     "perfil_apex": None,
+    # ---- MODO DE EXECUÇÃO (escolha do trader, por conta) ----
+    # "automatico" -> o motor se comporta como antes da modalidade Apex:
+    # o interruptor da Tradovate decide se o acate é autônomo.
+    # "sugestao"   -> só sugere; acate autônomo e espelhamento desligados
+    # nesta conta. O perfil Apex não muda este campo.
+    "modo_execucao": "automatico",
     # ---- OPERAÇÃO MULTI-CONTAS / TRADE COPIER (1 a 20 contas simultâneas) ----
     # Para quem opera grupos de contas de mesa proprietária espelhadas (Apex, Topstep, etc).
     # O robô divide os resultados e dimensiona os limites por conta individualmente.
@@ -6840,6 +6845,7 @@ _CAMPOS_SNAPSHOT_PLANO = (
     "probabilidade_minima", "rr_minimo", "cooldown_stop_min",
     "max_stops_seguidos", "max_operacoes_dia", "timeout_acatar_min",
     "perseguir_meta", "parar_na_meta_diaria", "perfil_apex",
+    "modo_execucao",
 )
 
 
@@ -23117,18 +23123,18 @@ class SmcQuantApp(ctk.CTk):
         envio à plataforma são o mesmo código dos dois jeitos. Um atalho
         próprio aqui viraria um segundo caminho para manter, e é sempre o
         segundo caminho que fica para trás."""
-        # PERFIL APEX = MODO MANUAL. A Apex exige envio manual de cada
-        # ordem na avaliação e na PA: o caminho autônomo não dispara
-        # nesta conta. A sugestão continua valendo para acatar na mão.
-        if perfil_apex_e_manual(plano_da_conta_ativa()):
-            _motivo_apex = ("conta com perfil Apex — execução automática "
-                            "bloqueada; a Apex exige envio manual, acate "
-                            "você mesmo se quiser entrar")
-            self.log(f"🤖 NÃO executei sozinha: {_motivo_apex}.")
-            self._chat_feed(f"🤖 Não executei este cenário: {_motivo_apex}.")
+        # MODO DE EXECUÇÃO — escolha do trader, por conta. "Sugestão"
+        # não dispara o caminho autônomo; "Automático" segue o
+        # comportamento de antes (o interruptor da Tradovate decide).
+        # O perfil Apex só carrega padrões e nunca impõe o modo.
+        if modo_execucao_e_sugestao(plano_da_conta_ativa()):
+            _motivo_modo = ("modo de execução 'Sugestão' escolhido nesta "
+                            "conta — acate você mesmo se quiser entrar")
+            self.log(f"🤖 NÃO executei sozinha: {_motivo_modo}.")
+            self._chat_feed(f"🤖 Não executei este cenário: {_motivo_modo}.")
             registrar_evento(
                 "gate_automatico_bloqueio", ativo=ativo, direcao=direcao,
-                contratos=contratos, motivo=_motivo_apex, sinal_id=sinal_id,
+                contratos=contratos, motivo=_motivo_modo, sinal_id=sinal_id,
                 probabilidade=probabilidade, rr=rr,
                 origem_decisao="automatico")
             return False
@@ -23995,11 +24001,12 @@ class SmcQuantApp(ctk.CTk):
         """
         if not TRADOVATE_DISPONIVEL or not tick:
             return
-        # PERFIL APEX = MODO MANUAL também no espelho: ordem manual numa
-        # conta Apex não pode virar envio automático em outras abas.
-        if perfil_apex_e_manual(plano_da_conta_ativa()):
-            self.log("🛑 Multi-Contas: conta com perfil Apex — espelhamento "
-                     "automático bloqueado; acate em cada conta Apex na mão.")
+        # MODO DE EXECUÇÃO (escolha do trader): conta em "Sugestão"
+        # não vira envio automático em outras abas — espelhe na mão
+        # se quiser. "Automático" replica como antes.
+        if modo_execucao_e_sugestao(plano_da_conta_ativa()):
+            self.log("🛑 Multi-Contas: conta em modo 'Sugestão' — espelhamento "
+                     "automático desligado por escolha do trader.")
             return
         ativo_alvo = ativo or getattr(self, "_ultimo_ativo_lido", None)
         _vt = (valor_por_ponto_do_ativo(ativo_alvo or "") or 0) * (tick or 0)
@@ -24095,14 +24102,14 @@ class SmcQuantApp(ctk.CTk):
             c for c in contas
             if c.get("id") != id_ativa
             and bool((c.get("plano_trading") or {}).get("participar_multicontas", True))
-            and not (c.get("plano_trading") or {}).get("perfil_apex")
+            and not modo_execucao_e_sugestao(c.get("plano_trading") or {})
         ]
-        for _c_apex in contas:
-            if (_c_apex.get("id") != id_ativa
-                    and (_c_apex.get("plano_trading") or {})
-                    .get("perfil_apex")):
-                self.log(f"🛑 Multi-Contas ('{_c_apex.get('nome') or ''}'): perfil "
-                         f"Apex — espelhamento automático bloqueado; opere manual.")
+        for _c_sugestao in contas:
+            if (_c_sugestao.get("id") != id_ativa
+                    and modo_execucao_e_sugestao(
+                        _c_sugestao.get("plano_trading") or {})):
+                self.log(f"🛑 Multi-Contas ('{_c_sugestao.get('nome') or ''}'): modo "
+                         f"'Sugestão' — espelhamento automático desligado; opere manual.")
         if contas_extras and not abas_extras:
             for c_extra in contas_extras:
                 nome_c = c_extra.get("nome") or ""
@@ -24522,7 +24529,7 @@ class SmcQuantApp(ctk.CTk):
 
         # MODALIDADE APEX — ao lado do seletor de conta. Escolher carrega
         # os padrões do perfil nos campos do plano (nada é salvo até
-        # "Salvar Plano"). Conta com perfil Apex opera em MODO MANUAL.
+        # "Salvar Plano"). O perfil nunca impõe o modo de execução.
         ctk.CTkLabel(frame_conta, text="MODALIDADE", font=ctk.CTkFont(size=11, weight="bold"),
                      text_color=COR["dim"]).pack(side="left", padx=(12, 6), pady=10)
         self.perfil_apex_var = tk.StringVar(value=SEM_PERFIL_APEX)
@@ -24532,6 +24539,20 @@ class SmcQuantApp(ctk.CTk):
             width=210, fg_color=COR["input"], button_color="#2a4a7a",
             font=ctk.CTkFont(size=12), command=self._ao_escolher_perfil_apex)
         self.opt_perfil_apex.pack(side="left", padx=4, pady=10)
+
+        # MODO DE EXECUÇÃO — escolha do trader, por conta. "Automático"
+        # segue o comportamento de antes; "Sugestão" só sugere (sem
+        # acate autônomo nem espelhamento nesta conta). Salvo por conta
+        # junto com o plano; o perfil Apex nunca muda este campo.
+        ctk.CTkLabel(frame_conta, text="MODO DE EXECUÇÃO", font=ctk.CTkFont(size=11, weight="bold"),
+                     text_color=COR["dim"]).pack(side="left", padx=(12, 6), pady=10)
+        self.modo_execucao_var = tk.StringVar(value="Automático")
+        self.opt_modo_execucao = ctk.CTkOptionMenu(
+            frame_conta, variable=self.modo_execucao_var,
+            values=["Automático", "Sugestão"],
+            width=130, fg_color=COR["input"], button_color="#2a4a7a",
+            font=ctk.CTkFont(size=12))
+        self.opt_modo_execucao.pack(side="left", padx=4, pady=10)
 
         ctk.CTkButton(frame_conta, text="➕ Nova", width=70, fg_color=COR["verde_esc"],
                       hover_color=COR["verde"], command=self._nova_conta
@@ -26392,6 +26413,13 @@ class SmcQuantApp(ctk.CTk):
             self.opt_perfil_apex.set(_nome_perfil)
             self.perfil_apex_var.set(_nome_perfil)
             self._atualizar_rotulo_perfil_apex()
+        # O modo de execução também é POR CONTA: trocar de conta traz o
+        # modo dela, e não deixa o da anterior selecionado.
+        if hasattr(self, "opt_modo_execucao"):
+            _rot_modo = self._rotulo_modo_execucao(
+                self.plano.get("modo_execucao", "automatico"))
+            self.opt_modo_execucao.set(_rot_modo)
+            self.modo_execucao_var.set(_rot_modo)
         # O interruptor da meta é POR CONTA, como o resto do plano: trocar de
         # conta tem de trazer o estado dela, e não deixar ligado o que estava
         # ligado na anterior.
@@ -26515,6 +26543,22 @@ class SmcQuantApp(ctk.CTk):
                 return chave
         return "alerta"
 
+    # De/para entre o texto do menu MODO DE EXECUÇÃO e o valor gravado.
+    _MODO_EXECUCAO_ROTULOS = {
+        "automatico": "Automático",
+        "sugestao": "Sugestão",
+    }
+
+    def _rotulo_modo_execucao(self, valor):
+        return self._MODO_EXECUCAO_ROTULOS.get(
+            str(valor).strip().lower(), self._MODO_EXECUCAO_ROTULOS["automatico"])
+
+    def _valor_modo_execucao(self, rotulo):
+        for chave, texto in self._MODO_EXECUCAO_ROTULOS.items():
+            if texto == rotulo:
+                return chave
+        return "automatico"
+
     def _atualizar_rotulo_perfil_apex(self):
         """Texto do perfil aplicado (ou "sem perfil") no Plano de Trading."""
         if not hasattr(self, "lbl_perfil_apex"):
@@ -26552,7 +26596,7 @@ class SmcQuantApp(ctk.CTk):
         self._atualizar_rotulo_perfil_apex()
         self.log(f"🏦 Perfil Apex aplicado no plano: {nome_escolhido} — "
                  f"confira os campos e clique em 'Salvar Plano'. "
-                 f"Execução MANUAL nesta conta.")
+                 f"O modo de execução não muda: ele é escolha sua.")
 
     def salvar_plano_trading(self):
         try:
@@ -26615,6 +26659,12 @@ class SmcQuantApp(ctk.CTk):
             self.plano["perfil_apex"] = next(
                 (i for i, n in listar_perfis_apex() if n == _nome_perfil),
                 None)
+            # MODO DE EXECUÇÃO — escolha do trader, por conta. O perfil
+            # Apex nunca impõe o modo; "Automático" é o comportamento de
+            # antes, "Sugestão" só sugere.
+            self.plano["modo_execucao"] = (
+                self._valor_modo_execucao(self.opt_modo_execucao.get())
+                if hasattr(self, "opt_modo_execucao") else "automatico")
             # PERSEGUIR A META. O teto aceita 0 (= automático, 3× o risco
             # base) e não aceita negativo — teto negativo zeraria a posição
             # sem dizer por quê.

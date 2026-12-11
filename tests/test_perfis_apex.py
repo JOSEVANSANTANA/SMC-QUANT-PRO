@@ -17,7 +17,7 @@ from perfis_apex import (
     alvo_diario_usd,
     listar_perfis_apex,
     obter_perfil_apex,
-    perfil_apex_e_manual,
+    modo_execucao_e_sugestao,
     risco_trade_usd,
     rotulo_perfil_apex,
     stop_dia_usd,
@@ -128,13 +128,24 @@ class TestPerfisApex(unittest.TestCase):
         self.assertEqual(plano["margem"], 0)
         self.assertNotIn("perfil_apex", plano)
 
-    def test_aplicar_pa_zera_meta_e_marca_manual(self):
+    def test_aplicar_pa_zera_meta_e_nao_muda_modo(self):
+        # O perfil preenche padrões; o modo de execução é escolha do
+        # trader e nunca é imposto pelo perfil.
         novo = aplicar_perfil_apex({}, "25k-pa")
         self.assertEqual(novo["meta_alvo"], 0)
         self.assertEqual(novo["max_contratos"], 10)
-        self.assertTrue(perfil_apex_e_manual(novo))
-        self.assertFalse(perfil_apex_e_manual({}))
-        self.assertFalse(perfil_apex_e_manual({"perfil_apex": None}))
+        self.assertNotIn("modo_execucao", novo)
+        plano_sugestao = {"modo_execucao": "sugestao"}
+        self.assertEqual(
+            aplicar_perfil_apex(plano_sugestao, "25k-pa")["modo_execucao"],
+            "sugestao")
+
+    def test_modo_execucao_e_sugestao(self):
+        self.assertFalse(modo_execucao_e_sugestao({}))
+        self.assertFalse(modo_execucao_e_sugestao({"modo_execucao": "automatico"}))
+        self.assertFalse(modo_execucao_e_sugestao({"modo_execucao": None}))
+        self.assertTrue(modo_execucao_e_sugestao({"modo_execucao": "sugestao"}))
+        self.assertTrue(modo_execucao_e_sugestao({"modo_execucao": "Sugestão"}))
 
     def test_aplicar_perfil_desconhecido_nao_muda_nada(self):
         plano = {"margem": 2000, "meta_alvo": 3000}
@@ -149,10 +160,11 @@ class TestPerfisApex(unittest.TestCase):
         p2 = obter_perfil_apex("50k-pa")
         self.assertEqual(p2["niveis_pa"][0]["mini"], 2)
 
-    def test_rotulo_mostra_modo_manual(self):
+    def test_rotulo_mostra_limites_sem_impor_modo(self):
+        # O rótulo mostra os limites do perfil; não impõe modo de execução.
         rotulo = rotulo_perfil_apex("25k-intraday")
         self.assertIn("25K Intraday Trail", rotulo)
-        self.assertIn("MANUAL", rotulo)
+        self.assertNotIn("MANUAL", rotulo)
         self.assertIn("4 mini / 40 micro", rotulo)
         self.assertIn("Sem perfil Apex",
                       rotulo_perfil_apex("nao-existe"))
