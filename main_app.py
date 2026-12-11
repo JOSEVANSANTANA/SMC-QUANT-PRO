@@ -50,6 +50,10 @@ except Exception:
 # direto, sem guarda: é biblioteca padrão pura e, se faltar, a pergunta que
 # ele fez em 28/08 volta a cair no modelo, que é o defeito que ela conserta.
 import plano_recomendado
+from perfis_apex import (
+    SEM_PERFIL_APEX, listar_perfis_apex, aplicar_perfil_apex,
+    rotulo_perfil_apex, perfil_apex_e_manual,
+)
 
 SISTEMA = plataforma.SISTEMA
 E_MACOS = plataforma.E_MACOS
@@ -1046,6 +1050,14 @@ PLANO_PADRAO = {
     #   "livre"             -> sugere normalmente, como se não houvesse posição
     #   "bloquear"          -> não sugere nada enquanto houver posição no ativo
     "com_posicao_aberta": "alerta",
+    # ---- MODALIDADE APEX (perfil de conta) ----
+    # Id do perfil Apex da planilha (ex.: "50k-eod") ou None. Selecionar
+    # a modalidade carrega os padrões do perfil nos campos editáveis do
+    # plano; tudo continua editável e só vira regra ao salvar. Conta com
+    # perfil Apex opera em MODO MANUAL: o caminho autônomo é bloqueado
+    # em `_acatar_sozinha` e no espelhamento multi-contas, porque a Apex
+    # exige envio manual de cada ordem na avaliação e na PA.
+    "perfil_apex": None,
     # ---- OPERAÇÃO MULTI-CONTAS / TRADE COPIER (1 a 20 contas simultâneas) ----
     # Para quem opera grupos de contas de mesa proprietária espelhadas (Apex, Topstep, etc).
     # O robô divide os resultados e dimensiona os limites por conta individualmente.
@@ -6827,7 +6839,7 @@ _CAMPOS_SNAPSHOT_PLANO = (
     "risco_max_pct", "max_contratos", "stop_minimo_ticks",
     "probabilidade_minima", "rr_minimo", "cooldown_stop_min",
     "max_stops_seguidos", "max_operacoes_dia", "timeout_acatar_min",
-    "perseguir_meta", "parar_na_meta_diaria",
+    "perseguir_meta", "parar_na_meta_diaria", "perfil_apex",
 )
 
 
@@ -23105,6 +23117,21 @@ class SmcQuantApp(ctk.CTk):
         envio à plataforma são o mesmo código dos dois jeitos. Um atalho
         próprio aqui viraria um segundo caminho para manter, e é sempre o
         segundo caminho que fica para trás."""
+        # PERFIL APEX = MODO MANUAL. A Apex exige envio manual de cada
+        # ordem na avaliação e na PA: o caminho autônomo não dispara
+        # nesta conta. A sugestão continua valendo para acatar na mão.
+        if perfil_apex_e_manual(plano_da_conta_ativa()):
+            _motivo_apex = ("conta com perfil Apex — execução automática "
+                            "bloqueada; a Apex exige envio manual, acate "
+                            "você mesmo se quiser entrar")
+            self.log(f"🤖 NÃO executei sozinha: {_motivo_apex}.")
+            self._chat_feed(f"🤖 Não executei este cenário: {_motivo_apex}.")
+            registrar_evento(
+                "gate_automatico_bloqueio", ativo=ativo, direcao=direcao,
+                contratos=contratos, motivo=_motivo_apex, sinal_id=sinal_id,
+                probabilidade=probabilidade, rr=rr,
+                origem_decisao="automatico")
+            return False
         executa, motivo = decidir_execucao_autonoma(
             self._modo_autonomo(),
             bool(self._tradovate_preferencia("dry_run")),
@@ -23968,6 +23995,12 @@ class SmcQuantApp(ctk.CTk):
         """
         if not TRADOVATE_DISPONIVEL or not tick:
             return
+        # PERFIL APEX = MODO MANUAL também no espelho: ordem manual numa
+        # conta Apex não pode virar envio automático em outras abas.
+        if perfil_apex_e_manual(plano_da_conta_ativa()):
+            self.log("🛑 Multi-Contas: conta com perfil Apex — espelhamento "
+                     "automático bloqueado; acate em cada conta Apex na mão.")
+            return
         ativo_alvo = ativo or getattr(self, "_ultimo_ativo_lido", None)
         _vt = (valor_por_ponto_do_ativo(ativo_alvo or "") or 0) * (tick or 0)
         _risco = abs(float(entry) - float(stop))
@@ -24062,7 +24095,14 @@ class SmcQuantApp(ctk.CTk):
             c for c in contas
             if c.get("id") != id_ativa
             and bool((c.get("plano_trading") or {}).get("participar_multicontas", True))
+            and not (c.get("plano_trading") or {}).get("perfil_apex")
         ]
+        for _c_apex in contas:
+            if (_c_apex.get("id") != id_ativa
+                    and (_c_apex.get("plano_trading") or {})
+                    .get("perfil_apex")):
+                self.log(f"🛑 Multi-Contas ('{_c_apex.get('nome') or ''}'): perfil "
+                         f"Apex — espelhamento automático bloqueado; opere manual.")
         if contas_extras and not abas_extras:
             for c_extra in contas_extras:
                 nome_c = c_extra.get("nome") or ""
@@ -24480,6 +24520,19 @@ class SmcQuantApp(ctk.CTk):
             font=ctk.CTkFont(size=12, weight="bold"), command=self._trocar_conta)
         self.menu_contas.pack(side="left", padx=4, pady=10)
 
+        # MODALIDADE APEX — ao lado do seletor de conta. Escolher carrega
+        # os padrões do perfil nos campos do plano (nada é salvo até
+        # "Salvar Plano"). Conta com perfil Apex opera em MODO MANUAL.
+        ctk.CTkLabel(frame_conta, text="MODALIDADE", font=ctk.CTkFont(size=11, weight="bold"),
+                     text_color=COR["dim"]).pack(side="left", padx=(12, 6), pady=10)
+        self.perfil_apex_var = tk.StringVar(value=SEM_PERFIL_APEX)
+        self.opt_perfil_apex = ctk.CTkOptionMenu(
+            frame_conta, variable=self.perfil_apex_var,
+            values=[SEM_PERFIL_APEX] + [n for _, n in listar_perfis_apex()],
+            width=210, fg_color=COR["input"], button_color="#2a4a7a",
+            font=ctk.CTkFont(size=12), command=self._ao_escolher_perfil_apex)
+        self.opt_perfil_apex.pack(side="left", padx=4, pady=10)
+
         ctk.CTkButton(frame_conta, text="➕ Nova", width=70, fg_color=COR["verde_esc"],
                       hover_color=COR["verde"], command=self._nova_conta
                       ).pack(side="left", padx=(10, 3), pady=10)
@@ -24669,6 +24722,14 @@ class SmcQuantApp(ctk.CTk):
         ctk.CTkButton(frame_botoes_plano, text="🖨️ Imprimir / PDF", width=150,
                       fg_color="#2a3f5f", hover_color="#3a5580",
                       command=self._imprimir_dashboard).pack(side="left", padx=6)
+
+        # Rótulo do perfil Apex aplicado: limites + modo de execução. É só
+        # leitura — os valores editáveis continuam nos campos acima.
+        self.lbl_perfil_apex = ctk.CTkLabel(
+            frame_config, text="", text_color=COR["dim"],
+            font=ctk.CTkFont(size=9), justify="left", wraplength=560)
+        self.lbl_perfil_apex.grid(row=18, column=0, columnspan=4,
+                                  sticky="w", padx=12, pady=(0, 2))
 
         # ================= GRÁFICOS LADO A LADO =================
         sec_graf = self._secao(scroll, "📈  GRÁFICOS — EQUITY E RESULTADO POR DIA",
@@ -26321,6 +26382,16 @@ class SmcQuantApp(ctk.CTk):
             widget.insert(0, str(self.plano.get(chave, padrao)))
         self.opt_com_posicao.set(self._rotulo_com_posicao(
             self.plano.get("com_posicao_aberta", "alerta")))
+        # A modalidade Apex também é POR CONTA: trocar de conta traz o
+        # perfil dela, e não deixa o da anterior selecionado.
+        if hasattr(self, "opt_perfil_apex"):
+            _pid = self.plano.get("perfil_apex")
+            _nome_perfil = next(
+                (n for i, n in listar_perfis_apex() if i == _pid),
+                SEM_PERFIL_APEX)
+            self.opt_perfil_apex.set(_nome_perfil)
+            self.perfil_apex_var.set(_nome_perfil)
+            self._atualizar_rotulo_perfil_apex()
         # O interruptor da meta é POR CONTA, como o resto do plano: trocar de
         # conta tem de trazer o estado dela, e não deixar ligado o que estava
         # ligado na anterior.
@@ -26444,6 +26515,45 @@ class SmcQuantApp(ctk.CTk):
                 return chave
         return "alerta"
 
+    def _atualizar_rotulo_perfil_apex(self):
+        """Texto do perfil aplicado (ou "sem perfil") no Plano de Trading."""
+        if not hasattr(self, "lbl_perfil_apex"):
+            return
+        pid = (self.plano or {}).get("perfil_apex")
+        self.lbl_perfil_apex.configure(text=rotulo_perfil_apex(pid))
+
+    def _ao_escolher_perfil_apex(self, nome_escolhido):
+        """Modalidade escolhida: carrega os padrões nos campos editáveis.
+
+        Só preenche a TELA — nada é salvo até "Salvar Plano", e o que o
+        trader editar depois continua valendo. Escolher "Sem perfil Apex"
+        limpa a modalidade sem tocar nos valores dos campos.
+        """
+        pid = next((i for i, n in listar_perfis_apex() if n == nome_escolhido),
+                   None)
+        if pid is None:
+            self.plano["perfil_apex"] = None
+            self._atualizar_rotulo_perfil_apex()
+            self.log("🏦 Modalidade Apex removida — o plano continua como estava.")
+            return
+        self.plano = aplicar_perfil_apex(self.plano, pid)
+        for widget, chave, padrao in [
+            (self.entry_margem, "margem", 0),
+            (self.entry_meta, "meta_alvo", 0),
+            (self.entry_dd, "drawdown_maximo", 0),
+            (self.entry_risco, "risco_pct", 1.0),
+            (self.entry_max_ctr, "max_contratos", 0),
+            (self.entry_max_stops, "max_stops_seguidos", 2),
+            (self.entry_cooldown, "cooldown_stop_min", 30),
+            (self.entry_max_ops, "max_operacoes_dia", 6),
+        ]:
+            widget.delete(0, tk.END)
+            widget.insert(0, str(self.plano.get(chave, padrao)))
+        self._atualizar_rotulo_perfil_apex()
+        self.log(f"🏦 Perfil Apex aplicado no plano: {nome_escolhido} — "
+                 f"confira os campos e clique em 'Salvar Plano'. "
+                 f"Execução MANUAL nesta conta.")
+
     def salvar_plano_trading(self):
         try:
             self.plano["margem"] = float(self.entry_margem.get().replace(",", "."))
@@ -26496,6 +26606,15 @@ class SmcQuantApp(ctk.CTk):
                 self.plano["multi_contas"] = 1
             self.plano["com_posicao_aberta"] = self._valor_com_posicao(
                 self.opt_com_posicao.get())
+            # MODALIDADE APEX. O perfil é a fonte dos padrões, não uma
+            # trava: editar um campo depois de aplicar e salvar mantém a
+            # edição — o perfil não é reaplicado por cima do salvo.
+            _nome_perfil = (self.opt_perfil_apex.get()
+                            if hasattr(self, "opt_perfil_apex")
+                            else SEM_PERFIL_APEX)
+            self.plano["perfil_apex"] = next(
+                (i for i, n in listar_perfis_apex() if n == _nome_perfil),
+                None)
             # PERSEGUIR A META. O teto aceita 0 (= automático, 3× o risco
             # base) e não aceita negativo — teto negativo zeraria a posição
             # sem dizer por quê.
