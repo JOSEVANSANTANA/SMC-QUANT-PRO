@@ -45,6 +45,7 @@ def _ns():
     return carregar(
         ["avaliar_tamanho_do_stop", "faixa_de_stop_do_ativo",
          "FAIXA_TICKS_STOP", "_instrucao_de_escala_do_stop",
+         "faixa_de_stop_efetiva",
          "CICLOS_PARA_PRECO_CONGELADO"],
         stubs={"tick_do_ativo": lambda a: (
             0.25 if str(a).upper().startswith(("MES", "ES", "MNQ", "NQ")) else None)})
@@ -204,6 +205,47 @@ class TestATravaEstaNoCicloAntesDoDimensionamento(unittest.TestCase):
         i_stop = fonte.index("_ok_stop, _tk_stop, _motivo_stop")
         i_dist = fonte.index("_ok_dist, _dist_r = avaliar_distancia_da_entrada")
         self.assertLess(i_stop, i_dist)
+
+
+class TestAFaixaEfetivaRespeitaOPisoDoPlano(unittest.TestCase):
+    """16/12/2026: plano com piso de 30 ticks, prompt dizendo 12 a 60.
+
+    O modelo devolveu stops de 26, 16 e 15 ticks no MESH7, dentro da
+    régua que ele recebeu, e o dimensionamento zerou os três pelo piso
+    do plano. A faixa que o modelo recebe e a que valida têm de ser a
+    mesma que dimensiona.
+    """
+
+    def test_piso_do_plano_eleva_o_minimo_da_faixa(self):
+        f = _ns()["faixa_de_stop_efetiva"]
+        self.assertEqual(f("MESH7", plano={"min_ticks_stop": 30}), (30, 60))
+
+    def test_piso_menor_que_o_ativo_nao_afrouxa(self):
+        f = _ns()["faixa_de_stop_efetiva"]
+        self.assertEqual(f("MESH7", plano={"min_ticks_stop": 8}), (12, 60))
+        self.assertEqual(f("MESH7", plano={"min_ticks_stop": 0}), (12, 60))
+
+    def test_piso_acima_do_teto_vira_faixa_de_um_valor(self):
+        f = _ns()["faixa_de_stop_efetiva"]
+        self.assertEqual(f("MESH7", plano={"min_ticks_stop": 80}), (80, 80))
+
+    def test_a_instrucao_ao_modelo_traz_o_piso_do_plano(self):
+        txt = _ns()["_instrucao_de_escala_do_stop"](
+            "MESH7", plano={"min_ticks_stop": 30})
+        self.assertIn("30", txt)
+        self.assertIn("60", txt)
+        self.assertIn("7.5", txt)
+
+    def test_os_stops_de_16_12_sao_recusados_antes_do_dimensionamento(self):
+        f = _ns()["avaliar_tamanho_do_stop"]
+        plano = {"min_ticks_stop": 30}
+        for entrada, stop in ((6994.5, 6988.0), (6997.25, 6993.25),
+                              (6993.25, 6989.5)):
+            ok, ticks, motivo = f(entrada, stop, "MESH7", plano=plano)
+            self.assertFalse(ok, f"{ticks} ticks passou: {motivo}")
+        ok, ticks, _ = f(7000.0, 6992.5, "MESH7", plano=plano)
+        self.assertTrue(ok)
+        self.assertEqual(ticks, 30)
 
 
 if __name__ == "__main__":

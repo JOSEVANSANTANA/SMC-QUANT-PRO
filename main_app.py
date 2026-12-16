@@ -3509,7 +3509,7 @@ def ruido_ticks_do_atr(atr_por_ativo, ativo, tick, agora=None,
     return round(ticks, 1)
 
 
-def avaliar_tamanho_do_stop(entry, stop, asset_symbol, faixa=None):
+def avaliar_tamanho_do_stop(entry, stop, asset_symbol, faixa=None, plano=None):
     """O stop tem tamanho compatível com o ativo? Função PURA.
 
     Devolve (ok, ticks, motivo). `ok=True` com motivo=None é o caso normal.
@@ -3519,7 +3519,7 @@ def avaliar_tamanho_do_stop(entry, stop, asset_symbol, faixa=None):
     corrigir, é um CENÁRIO a recusar. Dimensionar em cima dele só transforma
     a leitura ruim numa posição ruim.
     """
-    faixa = faixa if faixa is not None else faixa_de_stop_do_ativo(asset_symbol)
+    faixa = faixa_de_stop_efetiva(asset_symbol, faixa=faixa, plano=plano)
     if not faixa:
         return True, None, None          # ativo desconhecido: não julgo
     if entry is None or stop is None or entry == stop:
@@ -3614,7 +3614,40 @@ def faixa_de_stop_dinamica(asset_symbol, atr_por_ativo=None, negocios_por_ativo=
     return (lo_dyn, hi_dyn)
 
 
-def _instrucao_de_escala_do_stop(asset_symbol, faixa=None):
+def faixa_de_stop_efetiva(asset_symbol, faixa=None, plano=None):
+    """A faixa que vale de verdade: ativo E plano, a mais exigente das duas.
+
+    16/12/2026: a conta ativa tinha piso de 30 ticks no plano
+    (`min_ticks_stop`), mas o prompt dizia ao modelo que no MES o stop
+    válido ficava entre 12 e 60 ticks. O modelo devolveu stops de 26, 16
+    e 15 ticks, todos dentro da régua que ele recebeu, e o
+    dimensionamento zerou os três pelo piso do plano. Três ciclos
+    desperdiçados por desencontro de réguas, não por falta de setup.
+
+    A faixa efetiva eleva o mínimo ao piso do plano quando ele é maior
+    que o mínimo do ativo. Piso menor que o mínimo do ativo NÃO afrouxa
+    a faixa. Piso acima do teto do ativo vira faixa de um valor só, o
+    próprio piso, para a instrução continuar dizendo um número operável
+    em vez de um intervalo vazio.
+    """
+    faixa = faixa if faixa is not None else faixa_de_stop_do_ativo(asset_symbol)
+    if not faixa:
+        return None
+    if plano is None:
+        try:
+            plano = plano_da_conta_ativa()
+        except Exception:
+            plano = None
+    try:
+        piso = int(float((plano or {}).get("min_ticks_stop") or 0))
+    except (TypeError, ValueError):
+        piso = 0
+    minimo = max(int(faixa[0]), piso)
+    maximo = max(int(faixa[1]), minimo)
+    return (minimo, maximo)
+
+
+def _instrucao_de_escala_do_stop(asset_symbol, faixa=None, plano=None):
     """A faixa do ativo, dita ao modelo ANTES de ele escolher o stop.
 
     Recusar depois protege o dinheiro, mas desperdiça o ciclo: o cenário
@@ -3622,7 +3655,7 @@ def _instrucao_de_escala_do_stop(asset_symbol, faixa=None):
     modelo mirar dentro dela — e as recusas passam a ser a exceção, não a
     rotina. Sem ativo conhecido, devolve texto vazio: eu não invento faixa
     para um contrato que não conheço."""
-    faixa = faixa if faixa is not None else faixa_de_stop_do_ativo(asset_symbol)
+    faixa = faixa_de_stop_efetiva(asset_symbol, faixa=faixa, plano=plano)
     if not faixa:
         return ""
     minimo, maximo = faixa
@@ -30596,10 +30629,12 @@ class SmcQuantApp(ctk.CTk):
                             "colocado assim (largo o suficiente), o R:R do 1º alvo AINDA fechar 1:2.\n"
                             + _instrucao_de_escala_do_stop(
                                 est.get("ultimo_ativo") or getattr(self, "_ultimo_ativo_lido", None),
-                                faixa=faixa_de_stop_dinamica(
+                                faixa=faixa_de_stop_efetiva(
                                     est.get("ultimo_ativo") or getattr(self, "_ultimo_ativo_lido", None),
-                                    getattr(self, "_atr_por_ativo", None),
-                                    getattr(self, "_negocios_por_ativo", None)))
+                                    faixa=faixa_de_stop_dinamica(
+                                        est.get("ultimo_ativo") or getattr(self, "_ultimo_ativo_lido", None),
+                                        getattr(self, "_atr_por_ativo", None),
+                                        getattr(self, "_negocios_por_ativo", None))))
                             + (self.memoria_evolutiva.gerar_prompt_autocorrecao_ciclo(
                                 est.get("ultimo_ativo") or getattr(self, "_ultimo_ativo_lido", None))
                                if getattr(self, "memoria_evolutiva", None) is not None else "")
@@ -31523,10 +31558,13 @@ class SmcQuantApp(ctk.CTk):
                                 _tp2_bruto = sinal.get("take_profit_2") or 0
                                 _tk_at = tick_do_ativo(ativo) or 0.25
                                 _vpp_at = valor_por_ponto_do_ativo(ativo) or 20.0
-                                _fx_at = faixa_de_stop_dinamica(
+                                _fx_at = faixa_de_stop_efetiva(
                                     ativo,
-                                    getattr(self, "_atr_por_ativo", None),
-                                    getattr(self, "_negocios_por_ativo", None),
+                                    faixa=faixa_de_stop_dinamica(
+                                        ativo,
+                                        getattr(self, "_atr_por_ativo", None),
+                                        getattr(self, "_negocios_por_ativo", None),
+                                    ),
                                 )
                                 _orc_max = None
                                 try:
@@ -31793,10 +31831,13 @@ class SmcQuantApp(ctk.CTk):
                         # curto é varrido por ruído (e vira "só tomo stop"); o
                         # largo pede um alvo que raramente vem.
                         if not repetido and acao in ("BUY", "SELL"):
-                            _fx_stop = faixa_de_stop_dinamica(
+                            _fx_stop = faixa_de_stop_efetiva(
                                 ativo,
-                                getattr(self, "_atr_por_ativo", None),
-                                getattr(self, "_negocios_por_ativo", None),
+                                faixa=faixa_de_stop_dinamica(
+                                    ativo,
+                                    getattr(self, "_atr_por_ativo", None),
+                                    getattr(self, "_negocios_por_ativo", None),
+                                ),
                             )
                             _ok_stop, _tk_stop, _motivo_stop = avaliar_tamanho_do_stop(
                                 _ep, _sl, ativo, faixa=_fx_stop)
