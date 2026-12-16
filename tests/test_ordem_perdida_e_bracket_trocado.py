@@ -98,7 +98,7 @@ class TestOCarimboVemANTESDoClique(unittest.TestCase):
     def test_marca_antes_de_abrir_a_thread_de_envio(self):
         fonte = fonte_do_arquivo()
         i = fonte.index("def _tv_enviar_bracket")
-        trecho = _sem_comentarios(fonte[i:i + 20000])
+        trecho = _sem_comentarios(fonte[i:i + 30000])
         i_marca = trecho.index("_marcar_ordem_na_corretora(sinal_id)")
         i_thread = trecho.index("threading.Thread(target=tarefa")
         self.assertLess(i_marca, i_thread,
@@ -110,7 +110,7 @@ class TestOCarimboVemANTESDoClique(unittest.TestCase):
         robô segurar sugestões por causa de uma ordem que não existe."""
         fonte = fonte_do_arquivo()
         i = fonte.index("def _tv_enviar_bracket")
-        trecho = _sem_comentarios(fonte[i:i + 20000])
+        trecho = _sem_comentarios(fonte[i:i + 30000])
         i_marca = trecho.index("_marcar_ordem_na_corretora(sinal_id)")
         self.assertIn("if not dry:", trecho[max(0, i_marca - 200):i_marca])
 

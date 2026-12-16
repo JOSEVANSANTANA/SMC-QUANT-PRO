@@ -212,7 +212,8 @@ class TestReconciliacaoExtrato(unittest.TestCase):
         self.assertIn("ordem_resultado_envio", corpo)
         self.assertLess(corpo.index("ordem_tentativa_envio"),
                         corpo.index('"ordem_enviada"'))
-        self.assertIn('if res.get("ok") and not dry:', corpo)
+        # confirmação por perna: parcial e runner registram o próprio ok
+        self.assertIn('if res_perna.get("ok") and not dry:', corpo)
 
 
 if __name__ == "__main__":

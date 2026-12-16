@@ -468,8 +468,9 @@ class TestElaNaoPodeDizerQueFezOQueNaoFEZ(unittest.TestCase):
         desmentia."""
         fonte = self._fonte()
         i = fonte.index("A CONFIRMAÇÃO. O QUE ACONTECEU DE VERDADE.")
-        bloco = fonte[i:i + 2200]
+        bloco = fonte[i:i + 4200]
         self.assertIn("ORDEM ENVIADA", bloco)
+        self.assertIn("ENVIO PARCIAL", bloco)
         self.assertIn("NÃO ENVIEI", bloco)
         self.assertIn("NÃO SEI dizer se a ", bloco)
         self.assertIn("MODO TESTE", bloco)

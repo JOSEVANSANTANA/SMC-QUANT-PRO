@@ -3967,23 +3967,129 @@ def avisos_do_plano(plano):
                     f"orçamento de risco, não este teto.")
     return avisos
 
+def plano_de_parciais(acao, entry, stop, tp1, tp2, contratos):
+    """Como a posição sai: parcial no TP1 + runner no TP2. Função PURA.
+
+    Decisão do trader em 16/12/2026: a sugestão sempre anunciou parcial no
+    Objetivo 1 e runner no Objetivo 2, mas a execução mandava UMA ordem com
+    todos os contratos para um alvo só. A partir daqui sugestão, gate e
+    execução usam ESTE plano, o mesmo número nos três lugares.
+
+    Divisão: metade para baixo no TP1 (5 -> 2 + 3), resto runner. Um contrato
+    não fraciona: vai inteiro para o TP2 quando ele existe e está do lado
+    certo, senão para o TP1. Sem TP2 válido, tudo no TP1. Sem TP1 válido,
+    tudo no TP2.
+
+    rr_combinado é o R:R real da operação inteira: retorno ponderado das
+    pernas dividido pelo risco total. É contra ele que o piso mede.
+    """
+    entry = entry or 0
+    stop = stop or 0
+    tp1 = tp1 or 0
+    tp2 = tp2 or 0
+    risco = abs(entry - stop)
+    n = int(contratos or 0)
+
+    def _lado_ok(alvo):
+        if not alvo or acao not in ("BUY", "SELL"):
+            return False
+        return alvo > entry if acao == "BUY" else alvo < entry
+
+    tp1_ok = _lado_ok(tp1)
+    tp2_ok = _lado_ok(tp2) and abs(tp2 - entry) > abs(tp1 - entry) if tp1_ok else _lado_ok(tp2)
+    rr_tp1 = (abs(tp1 - entry) / risco) if (risco and tp1_ok) else 0.0
+    rr_tp2 = (abs(tp2 - entry) / risco) if (risco and tp2_ok) else 0.0
+
+    if n >= 2 and tp1_ok and tp2_ok:
+        parcial = n // 2
+        runner = n - parcial
+        return {
+            "tem_parcial": True,
+            "contratos": n,
+            "contratos_tp1": parcial,
+            "contratos_runner": runner,
+            "alvo_tp1": tp1,
+            "alvo_runner": tp2,
+            "alvo_unico": None,
+            "rr_tp1": rr_tp1,
+            "rr_tp2": rr_tp2,
+            "rr_combinado": (parcial * rr_tp1 + runner * rr_tp2) / n if n else 0.0,
+        }
+    if tp2_ok:
+        return {
+            "tem_parcial": False, "contratos": n,
+            "contratos_tp1": 0, "contratos_runner": n,
+            "alvo_tp1": tp1 if tp1_ok else None, "alvo_runner": tp2,
+            "alvo_unico": tp2, "rr_tp1": rr_tp1, "rr_tp2": rr_tp2,
+            "rr_combinado": rr_tp2,
+        }
+    if tp1_ok:
+        return {
+            "tem_parcial": False, "contratos": n,
+            "contratos_tp1": n, "contratos_runner": 0,
+            "alvo_tp1": tp1, "alvo_runner": None,
+            "alvo_unico": tp1, "rr_tp1": rr_tp1, "rr_tp2": rr_tp2,
+            "rr_combinado": rr_tp1,
+        }
+    return {
+        "tem_parcial": False, "contratos": n,
+        "contratos_tp1": 0, "contratos_runner": 0,
+        "alvo_tp1": None, "alvo_runner": None, "alvo_unico": None,
+        "rr_tp1": rr_tp1, "rr_tp2": rr_tp2, "rr_combinado": 0.0,
+    }
+
+
+def agregar_resultados_pernas(resultados):
+    """Agrega o envio das pernas (parcial + runner) num resultado só.
+
+    ok só quando TODAS as pernas foram aceitas. Perna aceita com a outra
+    recusada NÃO é "nenhuma ordem foi para a plataforma": é envio parcial,
+    e quem lê precisa saber disso sem abrir o diário.
+    """
+    resultados = [r for r in (resultados or []) if isinstance(r, dict)]
+    if not resultados:
+        return {"ok": False, "incerto": False, "exposto": False,
+                "erro": "nenhuma perna enviada", "pernas_ok": 0,
+                "pernas_total": 0, "envio_parcial": False}
+    pernas_ok = sum(1 for r in resultados if r.get("ok"))
+    erro = next((r.get("erro") for r in resultados if not r.get("ok")), None)
+    return {
+        "ok": pernas_ok == len(resultados),
+        "incerto": any(bool(r.get("incerto")) for r in resultados),
+        "exposto": any(bool(r.get("exposto")) for r in resultados),
+        "erro": erro,
+        "pernas_ok": pernas_ok,
+        "pernas_total": len(resultados),
+        "envio_parcial": 0 < pernas_ok < len(resultados),
+        "ticks_stop": next((r.get("ticks_stop") for r in resultados
+                            if r.get("ticks_stop")), None),
+        "ticks_alvo": next((r.get("ticks_alvo") for r in resultados
+                            if r.get("ticks_alvo")), None),
+        "faltando": [f for r in resultados for f in (r.get("faltando") or [])],
+    }
+
+
 def avaliar_piso_de_qualidade(acao, entry, stop, tp1, tp2, rr_minimo,
-                              probabilidade, probabilidade_minima):
+                              probabilidade, probabilidade_minima,
+                              contratos=None):
     """O cenário passa no piso da casa? Função PURA — é ela que decide se uma
     leitura vira sugestão, então precisa ser testável fora da interface.
 
     Devolve dict com:
       ok           -> passou nos DOIS pisos (R:R e probabilidade)
-      rr           -> o R:R que vale para o piso
-      alvo_do_piso -> 1 ou 2: qual alvo pagou o piso (0 = não há alvo)
+      rr           -> o R:R COMBINADO da operação (parcial + runner)
+      alvo_do_piso -> 3 = parcial+runner, 2 = só TP2, 1 = só TP1, 0 = sem alvo
       rr_tp1/rr_tp2-> os dois R:R medidos, para o log e para o aviso de gestão
+      plano        -> o plano_de_parciais usado na conta
 
-    POR QUE O 2º ALVO ENTROU NA CONTA: no pregão de 10/08 saíram sete descartes
-    seguidos de MESU6 (1:0,55 · 1:0,66 · 1:1,00 · 1:1,19 · 1:1,74 · 1:1,91 ·
-    1:1,94) contra um piso de 1:2, e em parte deles o 2º alvo — o de liquidez
-    cheia — pagava o piso com folga. O cenário ia para o lixo por causa da
-    PARCIAL, não por causa da estrutura. Isso não afrouxa o piso: mede contra o
-    alvo que de fato paga, e obriga a sugestão a dizer que foi o segundo.
+    HISTÓRICO: em 10/08 o piso passou a medir contra o 2º alvo quando o 1º não
+    pagava, porque o cenário ia para o lixo por causa da PARCIAL. Em 16/12 o
+    trader apontou o outro lado da moeda: a parcial anunciada nunca era
+    enviada, a ordem ia inteira para um alvo só, e o R:R que aprovava (o do
+    TP2) não era o R:R da operação com parcial. Decisão dele: parcial no TP1
+    e runner no TP2 de verdade, e o gate pelo R:R COMBINADO mínimo do plano.
+    Operação cujo combinado não paga o piso não entra, mesmo que o TP2
+    sozinho pagasse.
     """
     entry = entry or 0
     stop = stop or 0
@@ -4004,17 +4110,22 @@ def avaliar_piso_de_qualidade(acao, entry, stop, tp1, tp2, rr_minimo,
             "alvo_do_piso": 1,
             "rr_tp1": 0.0,
             "rr_tp2": rr_tp2,
+            "plano": plano_de_parciais(acao, entry, stop, 0, tp2, contratos or 2),
         }
 
-    alvo_do_piso = 1 if tp1 else (2 if tp2 else 0)
-    rr = rr_tp1 if tp1 else rr_tp2
-
-    if rr < rr_minimo and tp2 and risco and acao in ("BUY", "SELL"):
-        # Alvo do lado ERRADO da entrada não é alvo — é preço atrás das costas.
-        lado_ok = (tp2 > entry) if acao == "BUY" else (tp2 < entry)
-        if lado_ok and rr_tp2 >= rr_minimo:
-            rr = rr_tp2
-            alvo_do_piso = 2
+    # Sem tamanho conhecido, assume a divisão mais conservadora (1 + 1):
+    # quem chama com o dimensionamento na mão passa os contratos exatos.
+    plano = plano_de_parciais(acao, entry, stop, tp1, tp2,
+                              contratos if contratos else 2)
+    rr = plano["rr_combinado"]
+    if plano["tem_parcial"]:
+        alvo_do_piso = 3
+    elif plano["alvo_unico"] and plano["alvo_unico"] == tp2:
+        alvo_do_piso = 2
+    elif plano["alvo_unico"]:
+        alvo_do_piso = 1
+    else:
+        alvo_do_piso = 0
 
     return {
         "ok": bool(rr >= rr_minimo and probabilidade >= probabilidade_minima),
@@ -4022,6 +4133,7 @@ def avaliar_piso_de_qualidade(acao, entry, stop, tp1, tp2, rr_minimo,
         "alvo_do_piso": alvo_do_piso,
         "rr_tp1": rr_tp1,
         "rr_tp2": rr_tp2,
+        "plano": plano,
     }
 
 def dimensionar_pelo_plano(entry, stop, ativo, plano=None, restante_dia=None,
@@ -23688,16 +23800,19 @@ class SmcQuantApp(ctk.CTk):
             return False, f"News Trading: falha no gate macro: {e}"
 
     def _tv_enviar_bracket(self, direcao, entry, stop, alvo, qtd, ativo=None,
-                           sinal_id=None, probabilidade=None):
+                           sinal_id=None, probabilidade=None,
+                           qtd_parcial=None, alvo_runner=None):
         """Dispara o envio em thread separada (não trava a GUI). Usa dry-run
         conforme o interruptor. direcao: 'BUY'/'SELL'.
 
-        CAMINHO PREFERIDO: uma ordem só, com o bracket anexado pela estratégia
-        ATM da própria Tradovate (stop e alvo em ticks, OCO nativo). O caminho
-        das três ordens separadas continua existindo como reserva — para o
-        ativo cujo tick eu não conheço, ou quando o painel de ATMs não está na
-        tela — mas ele é a exceção, e não o normal, porque é ele que tem a
-        janela de 'entrada enviada, proteção não'."""
+        CAMINHO PREFERIDO: bracket anexado pela estratégia ATM da própria
+        Tradovate (stop e alvo em ticks, OCO nativo). Com parcial (16/12),
+        são duas pernas sequenciais na mesma thread: qtd_parcial contratos
+        com alvo no TP1 e o restante runner com alvo no TP2, mesma entrada
+        e mesmo stop. Se a primeira perna não for aceita, a segunda NÃO
+        sai. Perna aceita com a outra recusada é envio parcial e é
+        anunciado como tal, nunca como "nenhuma ordem foi".
+        """
         if not TRADOVATE_DISPONIVEL:
             return
         modo_avancado = getattr(self, "advanced_mode", None)
@@ -23794,70 +23909,114 @@ class SmcQuantApp(ctk.CTk):
                         return
                 # ws pode ter caído entre um uso e outro — força reconferir
                 rotulo_ativo = f" {ativo}" if ativo else ""
-                registrar_evento(
-                    "ordem_tentativa_envio", ativo=ativo, direcao=direcao,
-                    entry=entry, stop=stop, alvo=alvo, contratos=qtd,
-                    teste=bool(dry), probabilidade=probabilidade,
-                    sinal_id=sinal_id, drawdown_restante=_dd_resta, rr=_rr,
-                    ambiente=ambiente_da_decisao(dry_run=bool(dry)),
-                    versao_app=VERSAO_ATUAL,
-                    snapshot_parametros=snapshot_parametros_plano(
-                        plano_da_conta_ativa()))
-                self.log(f"🎯 Tradovate: enviando bracket {direcao}{rotulo_ativo} "
-                         f"(entrada {entry} · stop {stop} · alvo {alvo} · {qtd} ctr)"
-                         + (" [TESTE]" if dry else ""))
-                res = None
-                if tick:
-                    # RUÍDO DO ATIVO DESTA ORDEM — não "o último ATR que passou
-                    # por aqui". Ver `ruido_ticks_do_atr`: sem medição fresca
-                    # DESTE contrato, volta None e o trailing sai pela regra de
-                    # sempre, que é o comportamento que já funcionava.
-                    _atr_ticks = self._ruido_ticks_do_ativo(
-                        ativo or getattr(self, "_ultimo_ativo_lido", None), tick)
-                    trailing = tradovate_auto.plano_trailing_inteligente(
-                        tradovate_auto.ticks_entre(entry, stop, tick),
-                        rr=_rr, probabilidade=probabilidade,
-                        contratos=qtd, valor_do_tick=_vt,
-                        drawdown_restante=_dd_resta, ligado=usar_trail,
-                        modo_r=getattr(self, "tv_trail_modo_var", None).get() if getattr(self, "tv_trail_modo_var", None) else "auto",
-                        ruido_ticks=_atr_ticks,
-                        ativo=ativo or getattr(self, "_ultimo_ativo_lido", None))
-                    if trailing:
-                        # UM STOP QUE SE MOVE SOZINHO SEM EXPLICAÇÃO É A
-                        # RECEITA PARA ELE DESCONFIAR DA FERRAMENTA NO MEIO DO
-                        # PREGÃO. O porquê sai junto com o quê.
-                        self.log(f"🪜 TRAIL: arma em {trailing['acionar']} ticks "
-                                 f"e segue a {trailing['stop']} ticks — "
-                                 f"{trailing['motivo']}.")
-                        # O painel passa a mostrar ESTE número, o mesmo que foi
-                        # para a plataforma — e não mais a constante de vitrine.
-                        self._ultimo_trail_txt = (
-                            f"Auto Trail: arma {trailing['acionar']} ticks · "
-                            f"segue {trailing['stop']} ticks")
-                        if trailing.get("aperto_pela_mesa"):
-                            self._chat_feed(
-                                "⚠️ ATENÇÃO AO TAMANHO DA POSIÇÃO: "
-                                + trailing["motivo"].split(" · ")[-1] + ".")
-                    res = bot.enviar_ordem_com_atm(
-                        direcao, entry, stop, alvo, tick, qtd=qtd,
-                        enviar=not dry, trailing=trailing,
-                        # O ATIVO VAI JUNTO — sem ele o ticket pode estar em
-                        # outro contrato e a ordem cair no instrumento errado,
-                        # que foi o prejuizo de 20/08 (MNQU6 virou MESU6).
-                        ativo=ativo or getattr(self, "_ultimo_ativo_lido", None))
-                    if not res.get("ok"):
-                        self.log(f"⛔ ORDEM RECUSADA POR SEGURANÇA: {res.get('erro') or 'Falha ao vincular ATM/OCO'}. "
-                                 "Não envio ordens avulsas ou separadas na pedra para evitar abertura involuntária a descoberto.")
+                # AS PERNAS DA OPERAÇÃO. Sem parcial, uma perna só, como
+                # sempre. Com parcial, TP1 primeiro e runner depois, na
+                # mesma thread e no mesmo ticket: duas chamadas paralelas
+                # disputariam a tela e a trava anti-empilhar barraria a
+                # segunda perna pela primeira.
+                if qtd_parcial and alvo_runner and 0 < int(qtd_parcial) < int(qtd):
+                    pernas = [("PARCIAL_TP1", int(qtd_parcial), alvo),
+                              ("RUNNER_TP2", int(qtd) - int(qtd_parcial),
+                               alvo_runner)]
                 else:
-                    self.log(f"⛔ ORDEM RECUSADA POR SEGURANÇA: Não conheço o tick de '{ativo or '?'}' — sem "
-                             "ele não dá para converter stop e alvo em ticks no modelo ATM nativo.")
-                    res = {"ok": False, "erro": "Tick desconhecido para ATM"}
+                    pernas = [("UNICA", int(qtd), alvo)]
+                resultados = []
+                for perna, qtd_perna, alvo_perna in pernas:
+                    _rr_perna = None
+                    try:
+                        _risco_p = abs(float(entry) - float(stop))
+                        if _risco_p > 0:
+                            _rr_perna = abs(float(alvo_perna) - float(entry)) / _risco_p
+                    except (TypeError, ValueError, ZeroDivisionError):
+                        _rr_perna = None
+                    registrar_evento(
+                        "ordem_tentativa_envio", ativo=ativo, direcao=direcao,
+                        entry=entry, stop=stop, alvo=alvo_perna,
+                        contratos=qtd_perna, perna=perna,
+                        teste=bool(dry), probabilidade=probabilidade,
+                        sinal_id=sinal_id, drawdown_restante=_dd_resta,
+                        rr=_rr_perna,
+                        ambiente=ambiente_da_decisao(dry_run=bool(dry)),
+                        versao_app=VERSAO_ATUAL,
+                        snapshot_parametros=snapshot_parametros_plano(
+                            plano_da_conta_ativa()))
+                    self.log(f"🎯 Tradovate: enviando bracket {direcao}{rotulo_ativo} "
+                             f"[{perna}] (entrada {entry} · stop {stop} · alvo "
+                             f"{alvo_perna} · {qtd_perna} ctr)"
+                             + (" [TESTE]" if dry else ""))
+                    res_perna = None
+                    if tick:
+                        _atr_ticks = self._ruido_ticks_do_ativo(
+                            ativo or getattr(self, "_ultimo_ativo_lido", None), tick)
+                        # Trail só no runner (ou na perna única): a parcial
+                        # tem alvo fixo no TP1, trail nela moveria o stop
+                        # antes da realização que ela existe para fazer.
+                        trailing = None
+                        if perna != "PARCIAL_TP1":
+                            trailing = tradovate_auto.plano_trailing_inteligente(
+                                tradovate_auto.ticks_entre(entry, stop, tick),
+                                rr=_rr_perna, probabilidade=probabilidade,
+                                contratos=qtd_perna, valor_do_tick=_vt,
+                                drawdown_restante=_dd_resta, ligado=usar_trail,
+                                modo_r=getattr(self, "tv_trail_modo_var", None).get() if getattr(self, "tv_trail_modo_var", None) else "auto",
+                                ruido_ticks=_atr_ticks,
+                                ativo=ativo or getattr(self, "_ultimo_ativo_lido", None))
+                        if trailing:
+                            self.log(f"🪜 TRAIL: arma em {trailing['acionar']} ticks "
+                                     f"e segue a {trailing['stop']} ticks — "
+                                     f"{trailing['motivo']}.")
+                            self._ultimo_trail_txt = (
+                                f"Auto Trail: arma {trailing['acionar']} ticks · "
+                                f"segue {trailing['stop']} ticks")
+                            if trailing.get("aperto_pela_mesa"):
+                                self._chat_feed(
+                                    "⚠️ ATENÇÃO AO TAMANHO DA POSIÇÃO: "
+                                    + trailing["motivo"].split(" · ")[-1] + ".")
+                        res_perna = bot.enviar_ordem_com_atm(
+                            direcao, entry, stop, alvo_perna, tick,
+                            qtd=qtd_perna, enviar=not dry, trailing=trailing,
+                            ativo=ativo or getattr(self, "_ultimo_ativo_lido", None))
+                        if not res_perna.get("ok"):
+                            self.log(f"⛔ ORDEM RECUSADA POR SEGURANÇA [{perna}]: "
+                                     f"{res_perna.get('erro') or 'Falha ao vincular ATM/OCO'}. "
+                                     "Não envio ordens avulsas ou separadas na pedra "
+                                     "para evitar abertura involuntária a descoberto.")
+                    else:
+                        self.log(f"⛔ ORDEM RECUSADA POR SEGURANÇA: Não conheço o tick de "
+                                 f"'{ativo or '?'}' — sem ele não dá para converter stop "
+                                 "e alvo em ticks no modelo ATM nativo.")
+                        res_perna = {"ok": False, "erro": "Tick desconhecido para ATM"}
+                    registrar_evento(
+                        "ordem_resultado_envio", ativo=ativo, direcao=direcao,
+                        contratos=qtd_perna, entry=entry, stop=stop,
+                        alvo=alvo_perna, perna=perna,
+                        ok=bool(res_perna.get("ok")),
+                        incerto=bool(res_perna.get("incerto")),
+                        exposto=bool(res_perna.get("exposto")),
+                        teste=bool(dry), erro=res_perna.get("erro"),
+                        probabilidade=probabilidade, sinal_id=sinal_id,
+                        rr=_rr_perna)
+                    if res_perna.get("ok") and not dry:
+                        registrar_evento(
+                            "ordem_enviada", ativo=ativo, direcao=direcao,
+                            contratos=qtd_perna, entry=entry, stop=stop,
+                            alvo=alvo_perna, perna=perna,
+                            probabilidade=probabilidade, sinal_id=sinal_id,
+                            rr=_rr_perna, confirmada=True)
+                    resultados.append(res_perna)
+                    if not res_perna.get("ok"):
+                        # Primeira perna recusada ou incerta: a segunda não
+                        # sai. Runner sem parcial, ou ordem duplicada sobre
+                        # incerteza, é pior que não operar.
+                        break
+                res = agregar_resultados_pernas(resultados)
                 # O CARIMBO JÁ FOI POSTO ANTES DO CLIQUE. Aqui só se DESFAZ, e
                 # só quando a falha é provada: voltou sem exceção, dizendo que
                 # não enviou, sem `incerto` e sem `exposto`. `exposto` é o caso
                 # em que a ENTRADA saiu e a proteção não — ordem na corretora,
                 # carimbo fica.
                 if (not dry and not res.get("ok")
+                        and not res.get("envio_parcial")
                         and not res.get("incerto") and not res.get("exposto")):
                     self.after(0, lambda: self._desmarcar_ordem_na_corretora(sinal_id))
 
@@ -23874,12 +24033,27 @@ class SmcQuantApp(ctk.CTk):
                     aviso = (f"⚠️ {rotulo}: a ligação com o Chrome caiu no "
                              "momento do clique de Enviar. NÃO SEI dizer se a "
                              "ordem saiu. CONFIRA A PLATAFORMA AGORA.")
+                elif res.get("ok") and len(pernas) > 1:
+                    aviso = (f"✅ ORDENS ENVIADAS: {rotulo} · stop {stop} · "
+                             f"parcial {pernas[0][1]} ctr no TP1 {pernas[0][2]} + "
+                             f"runner {pernas[1][1]} ctr no TP2 {pernas[1][2]}. "
+                             "Stop e alvos foram anexados pela Tradovate, "
+                             "cada perna com seu OCO.")
                 elif res.get("ok"):
                     aviso = (f"✅ ORDEM ENVIADA: {rotulo} · stop {stop} · alvo "
                              f"{alvo}"
                              + (f" ({res['ticks_stop']}/{res['ticks_alvo']} ticks)"
                                 if res.get("ticks_stop") else "")
                              + ". Stop e alvo foram anexados pela Tradovate.")
+                elif res.get("envio_parcial"):
+                    aviso = (f"⚠️ ENVIO PARCIAL: {rotulo} · a perna "
+                             f"{pernas[0][0]} ({pernas[0][1]} ctr, alvo "
+                             f"{pernas[0][2]}) FOI para a plataforma, mas a "
+                             f"perna {pernas[1][0]} ({pernas[1][1]} ctr, alvo "
+                             f"{pernas[1][2]}) NÃO foi: "
+                             f"{res.get('erro') or 'motivo não informado'}. "
+                             "CONFIRA A PLATAFORMA AGORA — existe ordem viva "
+                             "com tamanho menor que o dimensionado.")
                 else:
                     aviso = (f"❌ NÃO ENVIEI {rotulo}: {res.get('erro') or 'motivo não informado'}. "
                              "NENHUMA ordem foi para a plataforma — a sugestão "
@@ -23891,23 +24065,12 @@ class SmcQuantApp(ctk.CTk):
                 except Exception:
                     pass
                 if isinstance(res, dict):
-                    registrar_evento(
-                        "ordem_resultado_envio", ativo=ativo, direcao=direcao,
-                        contratos=qtd, entry=entry, stop=stop, alvo=alvo,
-                        ok=bool(res.get("ok")), incerto=bool(res.get("incerto")),
-                        exposto=bool(res.get("exposto")), teste=bool(dry),
-                        erro=res.get("erro"), probabilidade=probabilidade,
-                        sinal_id=sinal_id, rr=_rr)
-                    if res.get("ok") and not dry:
-                        registrar_evento(
-                            "ordem_enviada", ativo=ativo, direcao=direcao,
-                            contratos=qtd, entry=entry, stop=stop, alvo=alvo,
-                            probabilidade=probabilidade, sinal_id=sinal_id,
-                            rr=_rr, confirmada=True)
-                    if res.get("incerto") or res.get("exposto"):
+                    # Resultado e confirmação já foram registrados POR PERNA
+                    # no loop de envio; aqui só a marca de incerteza.
+                    if res.get("incerto") or res.get("exposto") or res.get("envio_parcial"):
                         self._marcar_execucao_incerta(
                             sinal_id,
-                            str(res.get("erro") or "resultado incerto/exposto")[:120])
+                            str(res.get("erro") or "resultado incerto/exposto/parcial")[:120])
                 # Compatível com versões que devolviam só True/False.
                 if not isinstance(res, dict):
                     return
@@ -23922,15 +24085,21 @@ class SmcQuantApp(ctk.CTk):
                             self._tv_replicar_bracket_multicontas(
                                 bot, direcao, entry, stop, alvo, tick, ativo,
                                 sinal_id=sinal_id, probabilidade=probabilidade,
-                                usar_trail=usar_trail)
+                                usar_trail=usar_trail,
+                                alvo_runner=alvo_runner if len(pernas) > 1 else None)
                         except Exception as _e_mc:
                             self.log(f"⚠️ Multi-Contas: falha ao replicar ordem ({_e_mc}).")
                     try:
                         extrato = bot.ler_execucoes() or {}
                         if extrato.get("ok") and extrato.get("ordens"):
-                            bate, avisos = divergencia_do_bracket(
-                                extrato["ordens"], direcao, stop, alvo,
-                                ativo=ativo, tick=tick)
+                            bate, avisos = True, []
+                            for _perna_nome, _qtd_p, _alvo_p in pernas:
+                                _bate_p, _avisos_p = divergencia_do_bracket(
+                                    extrato["ordens"], direcao, stop, _alvo_p,
+                                    ativo=ativo, tick=tick)
+                                bate = bate and _bate_p
+                                avisos.extend(
+                                    f"[{_perna_nome}] {a}" for a in _avisos_p)
                             if not bate:
                                 alerta = (
                                     f"🚨 BRACKET DIFERENTE DO QUE EU DECIDI — "
@@ -23951,8 +24120,10 @@ class SmcQuantApp(ctk.CTk):
                                 except Exception:
                                     pass
                             else:
+                                _alvos_txt = " e ".join(
+                                    f"alvo {a}" for _, _, a in pernas)
                                 self.log("🔎 Bracket conferido no extrato: stop "
-                                         f"{stop} e alvo {alvo} são os que estão "
+                                         f"{stop} e {_alvos_txt} são os que estão "
                                          "na plataforma.")
                     except Exception as e:
                         # Não conseguir conferir NÃO é o mesmo que conferir e
@@ -24020,7 +24191,7 @@ class SmcQuantApp(ctk.CTk):
     def _tv_replicar_bracket_multicontas(self, bot_primario, direcao, entry,
                                          stop, alvo, tick, ativo,
                                          sinal_id=None, probabilidade=None,
-                                         usar_trail=False):
+                                         usar_trail=False, alvo_runner=None):
         """Replica a ordem aprovada nas DEMAIS abas/contas da Tradovate quando
         o interruptor 'Operar Múltiplas Contas / Abas Tradovate Simultaneamente'
         está ligado.
@@ -24049,6 +24220,17 @@ class SmcQuantApp(ctk.CTk):
                    if getattr(self, "tv_trail_modo_var", None) else "auto")
         _atr_ticks = self._ruido_ticks_do_ativo(ativo_alvo, tick)
         _fn_trail = getattr(tradovate_auto, "plano_trailing_inteligente")
+
+        def _pernas_mc(qtd_total):
+            """Mesma divisão da conta principal, no tamanho DESTA conta."""
+            if alvo_runner:
+                _pl = plano_de_parciais(direcao, entry, stop, alvo,
+                                        alvo_runner, qtd_total)
+                if _pl["tem_parcial"]:
+                    return [("PARCIAL_TP1", _pl["contratos_tp1"], alvo),
+                            ("RUNNER_TP2", _pl["contratos_runner"],
+                             alvo_runner)]
+            return [("UNICA", int(qtd_total), alvo)]
 
         # 1) Múltiplas abas abertas no Chrome de depuração
         try:
@@ -24097,22 +24279,32 @@ class SmcQuantApp(ctk.CTk):
                     valor_do_tick=_vt, drawdown_restante=drawdown_restante_hoje(plano_aba),
                     ligado=usar_trail, modo_r=_modo_r, ruido_ticks=_atr_ticks,
                     ativo=ativo_alvo)
-                registrar_evento(
-                    "ordem_tentativa_envio", ativo=ativo_alvo, direcao=direcao,
-                    contratos=qtd_aba, entry=entry, stop=stop, alvo=alvo,
-                    conta=titulo_aba, sinal_id=sinal_id,
-                    probabilidade=probabilidade)
-                res_aba = bot_extra.enviar_ordem_com_atm(
-                    direcao, entry, stop, alvo, tick, qtd=qtd_aba,
-                    enviar=True, trailing=trail_aba, ativo=ativo_alvo)
-                registrar_evento(
-                    "ordem_resultado_envio", ativo=ativo_alvo, direcao=direcao,
-                    contratos=qtd_aba, entry=entry, stop=stop, alvo=alvo,
-                    ok=bool(res_aba.get("ok")),
-                    incerto=bool(res_aba.get("incerto")),
-                    exposto=bool(res_aba.get("exposto")),
-                    erro=res_aba.get("erro"), conta=titulo_aba,
-                    sinal_id=sinal_id, probabilidade=probabilidade)
+                _resultados_aba = []
+                for _perna, _qtd_p, _alvo_p in _pernas_mc(qtd_aba):
+                    registrar_evento(
+                        "ordem_tentativa_envio", ativo=ativo_alvo,
+                        direcao=direcao, contratos=_qtd_p, entry=entry,
+                        stop=stop, alvo=_alvo_p, perna=_perna,
+                        conta=titulo_aba, sinal_id=sinal_id,
+                        probabilidade=probabilidade)
+                    _res_p = bot_extra.enviar_ordem_com_atm(
+                        direcao, entry, stop, _alvo_p, tick, qtd=_qtd_p,
+                        enviar=True,
+                        trailing=None if _perna == "PARCIAL_TP1" else trail_aba,
+                        ativo=ativo_alvo)
+                    registrar_evento(
+                        "ordem_resultado_envio", ativo=ativo_alvo,
+                        direcao=direcao, contratos=_qtd_p, entry=entry,
+                        stop=stop, alvo=_alvo_p, perna=_perna,
+                        ok=bool(_res_p.get("ok")),
+                        incerto=bool(_res_p.get("incerto")),
+                        exposto=bool(_res_p.get("exposto")),
+                        erro=_res_p.get("erro"), conta=titulo_aba,
+                        sinal_id=sinal_id, probabilidade=probabilidade)
+                    _resultados_aba.append(_res_p)
+                    if not _res_p.get("ok"):
+                        break
+                res_aba = agregar_resultados_pernas(_resultados_aba)
                 if res_aba.get("ok"):
                     self.log(f"✅ MULTI-CONTAS ({titulo_aba}): {direcao} {ativo_alvo} "
                              f"{qtd_aba} ctr @ {entry} enviada com ATM.")
@@ -24167,22 +24359,34 @@ class SmcQuantApp(ctk.CTk):
                     valor_do_tick=_vt, drawdown_restante=drawdown_restante_hoje(plano_c),
                     ligado=usar_trail, modo_r=_modo_r, ruido_ticks=_atr_ticks,
                     ativo=ativo_alvo)
-                registrar_evento(
-                    "ordem_tentativa_envio", ativo=ativo_alvo, direcao=direcao,
-                    contratos=qtd_c, entry=entry, stop=stop, alvo=alvo,
-                    conta=nome_c, conta_id=id_c, sinal_id=sinal_id,
-                    probabilidade=probabilidade,
-                    snapshot_parametros=snapshot_parametros_plano(plano_c))
-                res_c = bot_primario.enviar_ordem_com_atm(
-                    direcao, entry, stop, alvo, tick, qtd=qtd_c,
-                    enviar=True, trailing=trail_c, ativo=ativo_alvo)
-                registrar_evento(
-                    "ordem_resultado_envio", ativo=ativo_alvo, direcao=direcao,
-                    contratos=qtd_c, entry=entry, stop=stop, alvo=alvo,
-                    ok=bool(res_c.get("ok")), incerto=bool(res_c.get("incerto")),
-                    exposto=bool(res_c.get("exposto")), erro=res_c.get("erro"),
-                    conta=nome_c, conta_id=id_c, sinal_id=sinal_id,
-                    probabilidade=probabilidade)
+                _resultados_c = []
+                for _perna, _qtd_p, _alvo_p in _pernas_mc(qtd_c):
+                    registrar_evento(
+                        "ordem_tentativa_envio", ativo=ativo_alvo,
+                        direcao=direcao, contratos=_qtd_p, entry=entry,
+                        stop=stop, alvo=_alvo_p, perna=_perna,
+                        conta=nome_c, conta_id=id_c, sinal_id=sinal_id,
+                        probabilidade=probabilidade,
+                        snapshot_parametros=snapshot_parametros_plano(plano_c))
+                    _res_p = bot_primario.enviar_ordem_com_atm(
+                        direcao, entry, stop, _alvo_p, tick, qtd=_qtd_p,
+                        enviar=True,
+                        trailing=None if _perna == "PARCIAL_TP1" else trail_c,
+                        ativo=ativo_alvo)
+                    registrar_evento(
+                        "ordem_resultado_envio", ativo=ativo_alvo,
+                        direcao=direcao, contratos=_qtd_p, entry=entry,
+                        stop=stop, alvo=_alvo_p, perna=_perna,
+                        ok=bool(_res_p.get("ok")),
+                        incerto=bool(_res_p.get("incerto")),
+                        exposto=bool(_res_p.get("exposto")),
+                        erro=_res_p.get("erro"), conta=nome_c,
+                        conta_id=id_c, sinal_id=sinal_id,
+                        probabilidade=probabilidade)
+                    _resultados_c.append(_res_p)
+                    if not _res_p.get("ok"):
+                        break
+                res_c = agregar_resultados_pernas(_resultados_c)
                 # Registro próprio por conta cadastrada (não só evento).
                 try:
                     pos_mc = abrir_posicao(
@@ -24194,7 +24398,8 @@ class SmcQuantApp(ctk.CTk):
                         conta_id=id_c)
                     pos_mc["sinal_id"] = sinal_id
                     pos_mc["enviada_plataforma"] = bool(res_c.get("ok"))
-                    if res_c.get("incerto") or res_c.get("exposto"):
+                    if (res_c.get("incerto") or res_c.get("exposto")
+                            or res_c.get("envio_parcial")):
                         pos_mc["execucao_incerta"] = True
                         pos_mc["desfecho_incerto"] = True
                         pos_mc["pnl_final"] = None
@@ -28712,6 +28917,40 @@ class SmcQuantApp(ctk.CTk):
                             f"{motivo}. Nenhuma ordem foi para a plataforma — "
                             "a sugestão fica no diário.")
                         return
+                    # GATE DO R:R COMBINADO (16/12): a parcial no TP1 e o
+                    # runner no TP2 são a operação real; se o combinado com
+                    # o tamanho final não paga o piso do plano, não abre.
+                    # O tamanho pode ter mudado desde a sugestão (drawdown,
+                    # Kelly), então a conferência se repete aqui, na porta
+                    # do envio, com os contratos exatos.
+                    _plano_parc = plano_de_parciais(
+                        direcao, sinal["entry"], sinal["stop"],
+                        sinal.get("tp1"), sinal.get("tp2"),
+                        sizing["contratos"])
+                    try:
+                        _rr_min_acatar = float(
+                            plano_da_conta_ativa().get("rr_minimo", 2.0))
+                    except (TypeError, ValueError):
+                        _rr_min_acatar = 2.0
+                    if _plano_parc["rr_combinado"] < _rr_min_acatar:
+                        _motivo_rr = (
+                            f"R:R combinado parcial+runner "
+                            f"1:{_plano_parc['rr_combinado']:.2f} abaixo do "
+                            f"piso 1:{_rr_min_acatar:g} do plano "
+                            f"(TP1 1:{_plano_parc['rr_tp1']:.2f} · "
+                            f"TP2 1:{_plano_parc['rr_tp2']:.2f})")
+                        registrar_evento(
+                            "cenario_sem_rr_combinado",
+                            ativo=sinal.get("ativo"), direcao=direcao,
+                            entry=sinal.get("entry"), stop=sinal.get("stop"),
+                            contratos=sizing["contratos"],
+                            rr_combinado=_plano_parc["rr_combinado"],
+                            motivo=_motivo_rr, sinal_id=sinal_id)
+                        self.log(f"🚫 NÃO ABRI a posição: {_motivo_rr}")
+                        self._chat_feed(
+                            f"🚫 Não abri {direcao} {sinal.get('ativo', '')}: "
+                            f"{_motivo_rr}. Nenhuma ordem foi para a plataforma.")
+                        return
                     pos = abrir_posicao(
                         "ROBO", direcao, sinal.get("ativo", "DESCONHECIDO"),
                         sinal["entry"], sinal["stop"], sinal.get("tp1"), sinal.get("tp2"),
@@ -28727,7 +28966,10 @@ class SmcQuantApp(ctk.CTk):
                             "snapshot_parametros": (
                                 sinal.get("snapshot_parametros")
                                 or snapshot_parametros_plano(plano_da_conta_ativa())),
-                            "rr": sinal.get("rr"),
+                            "rr": _plano_parc["rr_combinado"],
+                            "contratos_tp1": _plano_parc["contratos_tp1"],
+                            "contratos_runner": _plano_parc["contratos_runner"],
+                            "rr_combinado": _plano_parc["rr_combinado"],
                         },
                     )
                     # vincula ao sinal para não duplicar
@@ -28739,26 +28981,21 @@ class SmcQuantApp(ctk.CTk):
                     self.log(f"⏳ Ordem PENDENTE registrada: {direcao} {pos['ativo']} @ {pos['entry']} "
                               f"({pos['contratos']} ctr) — aguardando o preço tocar a entrada.")
 
-                    # AUTOMAÇÃO TRADOVATE (opcional): se ligada, envia a estrutura
-                    # entrada/stop/alvo com o preço EXATO do SMC. Quando `tp1` é curto
-                    # (não paga o `rr_minimo` do plano) e quem aprovou o cenário foi `tp2`,
-                    # envia `tp2` como alvo da ATM para não mandar bracket negativo de R:R.
+                    # AUTOMAÇÃO TRADOVATE (opcional): se ligada, envia a
+                    # estrutura com o preço EXATO do SMC. Desde 16/12 são
+                    # DUAS pernas quando há parcial: metade para baixo no
+                    # TP1 e o runner no TP2, mesma entrada e mesmo stop,
+                    # cada perna com seu bracket ATM/OCO. Um contrato, ou
+                    # alvo único, segue como ordem única.
                     if getattr(self, "tv_auto_var", None) and self.tv_auto_var.get():
-                        # RR_MINIMO é lido do Plano da conta ativa (mesma fonte
-                        # e mesmo padrão 2.0 do _loop_robo_quant): aqui ele não
-                        # existe como variável — sem isto, acatar com Tradovate
-                        # ligada morre com NameError antes de enviar o bracket.
-                        try:
-                            RR_MINIMO = float(plano_da_conta_ativa().get("rr_minimo", 2.0))
-                        except (TypeError, ValueError):
-                            RR_MINIMO = 2.0
-                        _tp1_ev = sinal.get("tp1")
-                        _tp2_ev = sinal.get("tp2")
-                        _piso_ev = avaliar_piso_de_qualidade(
-                            direcao, sinal["entry"], sinal["stop"],
-                            _tp1_ev, _tp2_ev, RR_MINIMO, 100.0, 0.0)
-                        alvo = (_tp2_ev if (_piso_ev.get("alvo_do_piso") == 2 and _tp2_ev)
-                                else (_tp1_ev or _tp2_ev))
+                        if _plano_parc["tem_parcial"]:
+                            alvo = _plano_parc["alvo_tp1"]
+                            _qtd_parcial = _plano_parc["contratos_tp1"]
+                            _alvo_runner = _plano_parc["alvo_runner"]
+                        else:
+                            alvo = _plano_parc["alvo_unico"]
+                            _qtd_parcial = None
+                            _alvo_runner = None
                         # Sem `or 1` tambem aqui: acima ja se garantiu que
                         # `contratos` e maior que zero, e este e o ponto que
                         # manda ordem DE VERDADE para a Tradovate. Um numero
@@ -28771,7 +29008,9 @@ class SmcQuantApp(ctk.CTk):
                             # O trail inteligente usa a probabilidade para
                             # decidir se dá corda ou aperta: cenário fraco não
                             # merece corda comprida.
-                            probabilidade=sinal.get("probabilidade")
+                            probabilidade=sinal.get("probabilidade"),
+                            qtd_parcial=_qtd_parcial,
+                            alvo_runner=_alvo_runner
                         )
         self._atualizar_dashboard()
 
@@ -31737,10 +31976,22 @@ class SmcQuantApp(ctk.CTk):
                                     "recém-publicado). " + " · ".join(_pmac))
 
                         # PISO DE QUALIDADE — decisão de código, em função pura e
-                        # testada (ver tests/test_piso_qualidade.py).
+                        # testada (ver tests/test_piso_qualidade.py). Desde
+                        # 16/12 o R:R do piso é o COMBINADO parcial+runner, que
+                        # depende da divisão dos contratos: dimensiona antes
+                        # para medir com o tamanho exato, não com chute.
+                        _contratos_prev = 0
+                        if acao in ("BUY", "SELL") and _ep > 0 and _sl > 0:
+                            try:
+                                _contratos_prev = int(dimensionar_pelo_plano(
+                                    _ep, _sl, ativo,
+                                    plano_da_conta_ativa()).get("contratos") or 0)
+                            except Exception:
+                                _contratos_prev = 0
                         _piso = avaliar_piso_de_qualidade(
                             acao, _ep, _sl, _tp1, _tp2, RR_MINIMO,
-                            probabilidade, PROBABILIDADE_MINIMA)
+                            probabilidade, PROBABILIDADE_MINIMA,
+                            contratos=_contratos_prev or None)
                         qualidade_ok = _piso["ok"]
                         rr_sinal = _piso["rr"]
                         rr_tp1, rr_tp2 = _piso["rr_tp1"], _piso["rr_tp2"]
@@ -32192,12 +32443,10 @@ class SmcQuantApp(ctk.CTk):
                             # Painel que mostra um número e decide por outro é a mesma
                             # família do bracket que chegou diferente do decidido: não
                             # muda o trade, mas apaga a capacidade de conferir o trade.
-                            rr1 = None
-                            _alvo_rr_disp = (sinal_ativo["tp2"] if alvo_do_piso == 2
-                                             else sinal_ativo["tp1"]) or sinal_ativo["tp2"]
-                            if _alvo_rr_disp and sinal_ativo["entry"] != sinal_ativo["stop"]:
-                                rr1 = round(abs((_alvo_rr_disp - sinal_ativo["entry"]) /
-                                                (sinal_ativo["entry"] - sinal_ativo["stop"])), 2)
+                            # Desde 16/12 quem aprova é o R:R COMBINADO
+                            # parcial+runner (alvo_do_piso == 3); o número
+                            # exibido é esse, o mesmo que passou no piso.
+                            rr1 = round(rr_sinal, 2) if rr_sinal else None
 
                             linha_contratos = ""
                             if sizing["contratos"] > 0:
@@ -32226,12 +32475,17 @@ class SmcQuantApp(ctk.CTk):
                                                 sizing["contratos"] = _novo_c
                                                 sizing["risco_real_usd"] = round(_novo_c * float(sizing.get("risco_por_contrato") or 0), 2)
                                                 _nota_kelly = f"\n🛡️ {_k_info.get('motivo')}"
-                                    if calcular_plano_parciais_e_runner is not None and sizing["contratos"] >= 2:
-                                        _pl_run = calcular_plano_parciais_e_runner(
-                                            sizing["contratos"], sinal_ativo["entry"],
-                                            sinal_ativo["stop"], sinal_ativo["tp1"], sinal_ativo.get("tp2"))
-                                        if _pl_run.get("tem_runner"):
-                                            _nota_runner = f"\n🚀 {_pl_run.get('descricao')}"
+                                    _pl_run = plano_de_parciais(
+                                        acao, sinal_ativo["entry"], sinal_ativo["stop"],
+                                        sinal_ativo["tp1"], sinal_ativo.get("tp2"),
+                                        sizing["contratos"])
+                                    if _pl_run.get("tem_parcial"):
+                                        _nota_runner = (
+                                            f"\n🚀 Parcial + runner: {_pl_run['contratos_tp1']} ctr "
+                                            f"no TP1 ({_pl_run['alvo_tp1']:g}) + "
+                                            f"{_pl_run['contratos_runner']} ctr runner no TP2 "
+                                            f"({_pl_run['alvo_runner']:g}) · R:R combinado "
+                                            f"1:{_pl_run['rr_combinado']:.2f}")
                                 except Exception:
                                     pass
                                 linha_contratos = (
@@ -32299,18 +32553,17 @@ class SmcQuantApp(ctk.CTk):
                                     f"que o preço passar do Objetivo 1."
                                 )
 
-                            # QUEM PAGOU O PISO FOI O 2º ALVO? Então a parcial no 1º
-                            # alvo cobra um preço, e o trader tem de saber disso ANTES
-                            # de entrar — senão ele realiza metade num alvo que não
-                            # paga 1:2 e depois pergunta por que o resultado não fecha.
-                            if alvo_do_piso == 2 and rr_tp1:
+                            # O TP1 sozinho pode pagar menos que o piso; quem
+                            # paga é o COMBINADO parcial+runner (gate de
+                            # 16/12). O trader lê os três números antes de
+                            # entrar, sem surpresa depois.
+                            if alvo_do_piso == 3 and rr_tp1 and rr_tp1 < RR_MINIMO:
                                 bloco_gestao += (
-                                    f"\n• ⚠️ ATENÇÃO: quem paga o seu piso de "
-                                    f"1:{RR_MINIMO:g} aqui é o Objetivo 2 "
-                                    f"(1:{rr_tp2:.2f}). O Objetivo 1 paga só "
-                                    f"1:{rr_tp1:.2f} — realizar metade nele derruba o "
-                                    "R:R do trade inteiro. Se você quer o 1:2 cheio, "
-                                    "leve tudo até o Objetivo 2.")
+                                    f"\n• O Objetivo 1 paga 1:{rr_tp1:.2f} e o "
+                                    f"Objetivo 2 paga 1:{rr_tp2:.2f}; o R:R "
+                                    f"combinado da parcial + runner é "
+                                    f"1:{rr_sinal:.2f}, acima do seu piso de "
+                                    f"1:{RR_MINIMO:g}.")
 
                             # `_autonomo` diz se a ordem VAI sair sozinha.
                             # Aumento de posição não sai sozinho nem com o

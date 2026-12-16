@@ -13,7 +13,7 @@ from harness import carregar
 
 
 def _ns():
-    return carregar(["avaliar_piso_de_qualidade"])
+    return carregar(["plano_de_parciais", "avaliar_piso_de_qualidade"])
 
 
 class TestRRPeloPrimeiroAlvo(unittest.TestCase):
@@ -23,8 +23,8 @@ class TestRRPeloPrimeiroAlvo(unittest.TestCase):
             "BUY", entry=7770, stop=7765, tp1=7782, tp2=7790,
             rr_minimo=2.0, probabilidade=70, probabilidade_minima=55)
         self.assertTrue(r["ok"])
-        self.assertEqual(r["alvo_do_piso"], 1)
-        self.assertAlmostEqual(r["rr"], 2.4)
+        self.assertEqual(r["alvo_do_piso"], 3)  # parcial + runner
+        self.assertAlmostEqual(r["rr"], 3.2)    # combinado (2,4 + 4,0) / 2
 
     def test_probabilidade_abaixo_do_piso_reprova_mesmo_com_rr_bom(self):
         ns = _ns()
@@ -34,25 +34,39 @@ class TestRRPeloPrimeiroAlvo(unittest.TestCase):
         self.assertGreater(r["rr"], 2.0)   # o R:R passou; a convicção não
 
 
-class TestSegundoAlvoSalvaOCenario(unittest.TestCase):
-    def test_o_caso_do_1_para_1_19(self):
-        """1º alvo paga 1:1,19 (descartado antes); 2º paga 1:2,60."""
+class TestGatePeloRRCombinado(unittest.TestCase):
+    """16/12: parcial de verdade no TP1 + runner no TP2, gate pelo combinado."""
+
+    def test_o_caso_do_1_para_1_19_nao_entra_mais(self):
+        """TP1 1:1,19 e TP2 1:2,60: combinado 1:1,90 reprova no piso 1:2,
+        mesmo o TP2 sozinho pagando. Era exatamente a operação que entrava
+        inteira no TP2 fingindo ser parcial."""
         ns = _ns()
         r = ns["avaliar_piso_de_qualidade"](
             "BUY", entry=7770, stop=7765, tp1=7775.95, tp2=7783,
             rr_minimo=2.0, probabilidade=75, probabilidade_minima=55)
-        self.assertTrue(r["ok"])
-        self.assertEqual(r["alvo_do_piso"], 2)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["alvo_do_piso"], 3)
         self.assertAlmostEqual(r["rr_tp1"], 1.19)
-        self.assertAlmostEqual(r["rr"], 2.6)
+        self.assertAlmostEqual(r["rr"], 1.895)
+
+    def test_combinado_com_tamanho_exato_pode_aprovar(self):
+        """3 contratos = 1 no TP1 + 2 runner: combinado 1:2,13 aprova."""
+        ns = _ns()
+        r = ns["avaliar_piso_de_qualidade"](
+            "BUY", entry=7770, stop=7765, tp1=7775.95, tp2=7783,
+            rr_minimo=2.0, probabilidade=75, probabilidade_minima=55,
+            contratos=3)
+        self.assertTrue(r["ok"])
+        self.assertAlmostEqual(r["rr"], 2.13)
 
     def test_vale_para_venda_tambem(self):
         ns = _ns()
         r = ns["avaliar_piso_de_qualidade"](
             "SELL", entry=7770, stop=7775, tp1=7764.05, tp2=7757,
             rr_minimo=2.0, probabilidade=75, probabilidade_minima=55)
-        self.assertTrue(r["ok"])
-        self.assertEqual(r["alvo_do_piso"], 2)
+        self.assertFalse(r["ok"])  # combinado 1:1,90, igual à compra
+        self.assertEqual(r["alvo_do_piso"], 3)
 
     def test_segundo_alvo_do_lado_errado_nao_salva_nada(self):
         """Alvo ABAIXO da entrada numa COMPRA não é alvo. Se isto regredir, um
@@ -79,8 +93,8 @@ class TestSegundoAlvoSalvaOCenario(unittest.TestCase):
         for rr_min in (1.5, 2.0, 3.0):
             r = ns["avaliar_piso_de_qualidade"](
                 "BUY", 7770, 7765, 7775, 7780, rr_min, 90, 55)
-            # tp1 = 1:1 · tp2 = 1:2
-            self.assertEqual(r["ok"], rr_min <= 2.0, rr_min)
+            # tp1 = 1:1 · tp2 = 1:2 · combinado = 1:1,5
+            self.assertEqual(r["ok"], rr_min <= 1.5, rr_min)
 
 
 class TestBordas(unittest.TestCase):
@@ -110,7 +124,7 @@ class TestBordas(unittest.TestCase):
         ns = _ns()
         r = ns["avaliar_piso_de_qualidade"](
             "HOLD", 7770, 7765, 7775.95, 7783, 2.0, 90, 55)
-        self.assertEqual(r["alvo_do_piso"], 1)
+        self.assertEqual(r["alvo_do_piso"], 0)
         self.assertFalse(r["ok"])
 
 

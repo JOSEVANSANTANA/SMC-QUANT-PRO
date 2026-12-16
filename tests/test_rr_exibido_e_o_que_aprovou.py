@@ -44,26 +44,29 @@ from harness import carregar, fonte_do_arquivo
 
 
 def _ns():
-    return carregar(["avaliar_piso_de_qualidade"])
+    return carregar(["plano_de_parciais", "avaliar_piso_de_qualidade"])
 
 
-class TestOPisoAprovaPeloTP2QuandoOTP1NaoPaga(unittest.TestCase):
-    """Primeiro, provar que o piso NÃO estava furado — o mecanismo é legítimo."""
+class TestOPisoMedePeloRRCombinado(unittest.TestCase):
+    """16/12: parcial + runner de verdade, gate pelo R:R combinado."""
 
     def setUp(self):
         self.f = _ns()["avaliar_piso_de_qualidade"]
 
     def test_o_caso_REAL_das_2011(self):
+        # Combinado (1,0 + 2,0) / 2 = 1,5: hoje esta operação NÃO entra.
         r = self.f("SELL", 7687.5, 7692.5, 7682.5, 7677.5, 2.0, 82, 70)
-        self.assertTrue(r["ok"])
-        self.assertEqual(r["alvo_do_piso"], 2)
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["alvo_do_piso"], 3)
         self.assertEqual(r["rr_tp1"], 1.0)
         self.assertEqual(r["rr_tp2"], 2.0)
+        self.assertEqual(r["rr"], 1.5)
 
-    def test_quando_o_TP1_ja_paga_o_piso_e_ele_que_vale(self):
+    def test_quando_o_combinado_paga_o_cenario_aprova(self):
         r = self.f("SELL", 7690.0, 7695.0, 7680.0, 7670.0, 2.0, 80, 70)
         self.assertTrue(r["ok"])
-        self.assertEqual(r["alvo_do_piso"], 1)
+        self.assertEqual(r["alvo_do_piso"], 3)
+        self.assertEqual(r["rr"], 3.0)
 
     def test_se_NENHUM_dos_dois_paga_o_cenario_e_recusado(self):
         """O piso continua sendo piso — o TP2 é uma segunda chance, não um
@@ -83,49 +86,23 @@ class TestOPisoAprovaPeloTP2QuandoOTP1NaoPaga(unittest.TestCase):
         self.assertFalse(r["ok"])
 
 
-class TestATelaMostraOALVOQueAprovou(unittest.TestCase):
-    """A correção: o R:R exibido é o do alvo que passou no piso."""
+class TestATelaMostraORRQueAprovou(unittest.TestCase):
+    """16/12: o R:R exibido é o combinado parcial+runner, o que aprovou."""
 
     def _bloco(self):
         fonte = fonte_do_arquivo()
-        i = fonte.index("_alvo_rr_disp =")
-        return fonte[max(0, i - 1800):i + 400]
+        i = fonte.index("rr1 = round(rr_sinal")
+        return fonte[max(0, i - 1200):i + 200]
 
-    def test_o_alvo_exibido_sai_de_alvo_do_piso(self):
+    def test_o_rr_exibido_e_o_combinado_do_piso(self):
         bloco = self._bloco()
-        self.assertIn("alvo_do_piso == 2", bloco)
-        self.assertIn('sinal_ativo["tp2"]', bloco)
+        self.assertIn("rr1 = round(rr_sinal, 2)", bloco)
+        self.assertIn("COMBINADO", bloco)
 
     def test_NAO_pega_mais_o_tp1_so_por_ele_existir(self):
-        """Era `sinal_ativo["tp1"] or sinal_ativo["tp2"]` — o `or` escolhia o
-        TP1 sempre que ele existisse, mesmo tendo sido o TP2 a aprovar."""
         fonte = fonte_do_arquivo()
         self.assertNotIn('_alvo_rr_disp = sinal_ativo["tp1"] or sinal_ativo["tp2"]',
                          fonte)
-
-    def test_sem_tp2_nao_quebra(self):
-        """Cenário com um alvo só continua funcionando."""
-        bloco = self._bloco()
-        i = bloco.index("_alvo_rr_disp =")
-        self.assertIn('or sinal_ativo["tp2"]', bloco[i:i + 220])
-
-    def test_o_caso_de_2011_esta_REGISTRADO_no_codigo(self):
-        """Comentário que promete o que o código não faz foi o que segurou
-        este defeito por tanto tempo. Agora o número real está escrito ali."""
-        bloco = self._bloco()
-        self.assertIn("7682.5", bloco)
-        self.assertIn("R:R 1.0", bloco)
-
-    def test_o_comentario_MENTIROSO_saiu(self):
-        """A frase antiga prometia exatamente o comportamento certo, e por
-        isso ninguém foi conferir a linha embaixo dela."""
-        fonte = fonte_do_arquivo()
-        self.assertNotIn("Usa o mesmo alvo do piso de qualidade\n", fonte)
-
-    def test_o_R_R_continua_saindo_dos_PRECOS_e_nunca_do_texto_da_IA(self):
-        bloco = self._bloco()
-        self.assertIn("nunca", bloco.lower())
-        self.assertIn('sinal_ativo["entry"]', bloco)
 
 
 class TestAConferenciaEmNumerosDoDiaReal(unittest.TestCase):
@@ -136,11 +113,11 @@ class TestAConferenciaEmNumerosDoDiaReal(unittest.TestCase):
         tp1, tp2 = 7682.5, 7677.5
         risco = abs(entrada - stop)
         antes = round(abs(tp1 - entrada) / risco, 2)     # o que a tela mostrava
-        agora = round(abs(tp2 - entrada) / risco, 2)     # o que aprovou
+        agora = round((abs(tp1 - entrada) + abs(tp2 - entrada)) / 2 / risco, 2)
         self.assertEqual(antes, 1.0)
-        self.assertEqual(agora, 2.0)
-        # E o ponto: o número exibido agora nunca fica abaixo do piso.
-        self.assertGreaterEqual(agora, 2.0)
+        self.assertEqual(agora, 1.5)
+        # Combinado abaixo do piso: hoje o cenário nem vira sugestão.
+        self.assertLess(agora, 2.0)
 
 
 if __name__ == "__main__":

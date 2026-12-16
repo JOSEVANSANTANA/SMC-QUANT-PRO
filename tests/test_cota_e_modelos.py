@@ -317,7 +317,7 @@ class TestCorrecoes25NovExecucaoStopRejeicao(unittest.TestCase):
         self.assertEqual(res_fomo["stop"], 25500.0)
 
     def test_piso_qualidade_rejeita_tp1_invertido_atras_da_entrada(self):
-        ns = carregar(["avaliar_piso_de_qualidade"])
+        ns = carregar(["plano_de_parciais", "avaliar_piso_de_qualidade"])
         f = ns["avaliar_piso_de_qualidade"]
         # Caso real de 25/11 12:25: SELL @ 25125.5, SL 25145.5, TP1 25250.0 (ACIMA da entrada!)
         r = f("SELL", entry=25125.5, stop=25145.5, tp1=25250.0, tp2=25080.0,
