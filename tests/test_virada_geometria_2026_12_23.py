@@ -99,5 +99,11 @@ class TestPainelNaoVistoNaoEZeroProvado(unittest.TestCase):
         self.assertIn('posicoes_ids=[p.get("id") for p in lista]', trecho)
 
 
+class TestKellyLigadoNoEnvio(unittest.TestCase):
+    def test_import_no_main(self):
+        fonte = open("main_app.py", encoding="utf-8").read()
+        self.assertIn("contratos_finais_envio)", fonte[:4000])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

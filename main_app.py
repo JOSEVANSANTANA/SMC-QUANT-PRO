@@ -60,7 +60,8 @@ try:
         faixa_stop_simetrica, multiplo_atr_ok, fator_volatilidade,
         atr_do_gatilho, virada_pode_liquidar, virada_cancela_pendente,
         selo_qualidade_contexto,
-        reconciliar_por_ids, performance_sem_fantasma)
+        reconciliar_por_ids, performance_sem_fantasma,
+        contratos_finais_envio)
 except Exception:
     _pacote = None
 try:
