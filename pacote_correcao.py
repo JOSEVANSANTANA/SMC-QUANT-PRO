@@ -263,6 +263,18 @@ def virada_pode_liquidar(probabilidade, prob_minima, margem,
 # ----------------------------------------------------------------------
 # 8) Selo de qualidade de contexto
 # ----------------------------------------------------------------------
+def virada_cancela_pendente(confirmacoes):
+    """Cancelar ordem PENDENTE viva por virada exige 2 leituras contrarias
+    seguidas com qualidade. 23/12 13:21: uma unica leitura SELL de 72%
+    cancelou a pendente BUY enviada 2 min antes, enquanto liquidar posicao
+    ja exigia 2 confirmacoes. Invalidar cenario armado e cancelar ordem
+    viva sao decisoes diferentes; a segunda e a cara."""
+    try:
+        return int(confirmacoes or 0) >= 2
+    except (TypeError, ValueError):
+        return False
+
+
 def selo_qualidade_contexto(timeframe_confirmado=True, obstrucao=False,
                             janela_minimizada=False, modelo_local=False,
                             modelo_degradado=False, probabilidade=None,

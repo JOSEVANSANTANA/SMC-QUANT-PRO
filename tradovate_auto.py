@@ -2590,9 +2590,13 @@ class TradovateAuto:
         if(!titulo) return JSON.stringify({ok:false, vivas:null,
           motivo:'nao achei o painel de ordens na tela — nao da para dizer se ha ordem viva'});
       }
+      // 23/12 13:21: sem nenhuma linha de ordem no DOM (painel de ordens
+      // fora do workspace), o contador devolvia ok:true e vivas:0 pelo
+      // titulo do ticket. Zero sem painel visto NAO e prova de zero.
       return JSON.stringify({ok:true, vivas:Object.keys(vivas).length,
                              ids:Object.keys(vivas), amostras:amostras,
                              por_ativo:porAtivo,
+                             painel_ordens_visto:viuPainel,
                              mortas:Object.keys(mortas).length});
     })()
     """
@@ -3020,6 +3024,7 @@ class TradovateAuto:
         antes = self.contar_ordens_vivas()
         r["vivas_antes"] = antes.get("vivas")
         r["alvo_antes"] = self._vivas_do_ativo(antes, ativo)
+        r["painel_ordens_visto"] = bool(antes.get("painel_ordens_visto"))
 
         # 3) O BOTÃO, E O QUE A LEGENDA DELE DIZ QUE ELE FAZ.
         try:
@@ -3182,7 +3187,15 @@ class TradovateAuto:
         # existiu. No dia em que a leitura falhar e devolver zero por engano,
         # essa frase vai dizer "cancelei" com três ordens vivas na tela.
         havia = r["alvo_antes"] if r["alvo_antes"] is not None else r.get("vivas_antes")
-        if not havia:
+        if not havia and not r.get("painel_ordens_visto"):
+            # Clique executado e posicao zerada lida, mas o painel de ordens
+            # nao estava no DOM: nao afirmo "nada a cancelar" nem conto
+            # zero provado. O writeback reconcilia pelos IDs explicitos.
+            r["motivo"] = (f"cliquei em '{btn.get('rotulo')}' para cancelar "
+                           f"{rotulo_alvo}e a posicao esta zerada; o painel "
+                           "de ordens nao estava na tela, entao a contagem "
+                           "de ordens vivas nao foi provada." + texto_colateral)
+        elif not havia:
             # BANDEIRA, NÃO FRASE. Quem escolhe o título da mensagem lá no app
             # procurava o texto "não havia ordem viva" dentro do motivo — e o
             # motivo agora traz o ticker no meio ("não havia ordem de MGCV6

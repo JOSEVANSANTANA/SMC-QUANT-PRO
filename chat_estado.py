@@ -190,11 +190,17 @@ def geometria_identica_recente(nova, anteriores, agora=None, janela_h=12):
         ts = _f(p.get("ts_criacao"))
         if ts is None or agora - ts > janela_h * 3600:
             continue
+        # 23/12 13:19: TP1 mudou 1 tick (7398.25 para 7398.5) e a igualdade
+        # exata deixou a MESMA geometria executada rearmar. Tolerancia de
+        # 2 ticks em cada nivel: e o mesmo setup com ruido de leitura.
+        def _perto(a, b, tol=0.5):
+            a, b = _f(a), _f(b)
+            return a is not None and b is not None and abs(a - b) <= tol
         if (str(p.get("direcao")).upper() == str(nova.get("direcao")).upper()
                 and str(p.get("ativo", "")).upper() == str(nova.get("ativo", "")).upper()
-                and _f(p.get("entry")) == _f(nova.get("entry"))
-                and _f(p.get("stop")) == _f(nova.get("stop"))
-                and _f(p.get("tp1")) == _f(nova.get("tp1"))):
+                and _perto(p.get("entry"), nova.get("entry"))
+                and _perto(p.get("stop"), nova.get("stop"))
+                and _perto(p.get("tp1"), nova.get("tp1"))):
             return p
     return None
 
@@ -207,11 +213,30 @@ def pode_rearmar_geometria(nova, anteriores, preco_atual, gatilho_novo=False,
     anterior = geometria_identica_recente(nova, anteriores, agora=agora)
     if anterior is None:
         return True, ""
-    if gatilho_novo:
-        return True, "geometria repetida com gatilho novo de fita/CVD"
     entrada, stop, preco = _f(nova.get("entry")), _f(nova.get("stop")), _f(preco_atual)
     risco = abs(entrada - stop) if entrada is not None and stop is not None else None
-    if preco is not None and risco and abs(preco - entrada) <= risco * 0.5:
+    na_zona = bool(preco is not None and risco
+                   and abs(preco - entrada) <= risco * 0.5)
+    # 23/12: setup que JA EXECUTOU E FECHOU (BUY 7385, +US$368.60 as 13:03)
+    # rearmou as 13:19 so porque a anti-repeticao de 20 min venceu e o preco
+    # estava a 2.75 pts da entrada. Executada e fechada exige as DUAS
+    # coisas: retorno a zona E gatilho novo de fita/CVD. Uma so nao basta.
+    executada = (str(anterior.get("status") or "").upper() == "FECHADA"
+                 or str(anterior.get("execucao") or "").upper() == "CONFIRMADA"
+                 or bool(anterior.get("data_abertura")))
+    if executada:
+        if gatilho_novo and na_zona:
+            return True, ("geometria ja executada rearmando com retorno a "
+                          "zona e gatilho novo de fita/CVD")
+        return False, (f"geometria de {anterior.get('data_criacao') or 'antes'} "
+                       f"ja executou e fechou ({nova.get('direcao')} "
+                       f"{nova.get('ativo')} entrada {nova.get('entry')}, stop "
+                       f"{nova.get('stop')}, alvo {nova.get('tp1')}); sem retorno "
+                       "a zona com gatilho novo de fita/CVD nao rearma, "
+                       "cenario reciclado")
+    if gatilho_novo:
+        return True, "geometria repetida com gatilho novo de fita/CVD"
+    if na_zona:
         return True, "preco de volta a zona da entrada com leitura fresca"
     return False, (f"geometria identica a de {anterior.get('data_criacao') or 'antes'} "
                    f"({nova.get('direcao')} {nova.get('ativo')} entrada "

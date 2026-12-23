@@ -58,7 +58,8 @@ try:
     import pacote_correcao as _pacote
     from pacote_correcao import (tetos_do_perfil, folego_real,
         faixa_stop_simetrica, multiplo_atr_ok, fator_volatilidade,
-        atr_do_gatilho, virada_pode_liquidar, selo_qualidade_contexto,
+        atr_do_gatilho, virada_pode_liquidar, virada_cancela_pendente,
+        selo_qualidade_contexto,
         reconciliar_por_ids, performance_sem_fantasma)
 except Exception:
     _pacote = None
@@ -32576,6 +32577,8 @@ class SmcQuantApp(ctk.CTk):
                                 acao = "HOLD"
                                 sinal["action"] = "HOLD"
                             else:
+                                self._gatilho_novo_confirmado = (
+                                    str(ativo or "").upper(), acao, time.time())
                                 self.log("⚡ EVENTO HÍBRIDO confirmado pelo Gemini "
                                          f"({modelo_vencedor}) dentro da validade; "
                                          "segue para as travas do motor.")
@@ -33345,13 +33348,47 @@ class SmcQuantApp(ctk.CTk):
                         # exige 80%). O robô pagou o preço da virada sem fazer
                         # a virada. Só se desmonta um cenário por outro que eu
                         # de fato tomaria.
-                        if (sinal_ativo.get("estado") == "PENDENTE"
-                                and acao in ("BUY", "SELL")
-                                and acao != sinal_ativo.get("direcao")
-                                and qualidade_ok and _ep > 0 and _sl > 0
-                                and pode_derrubar_cenario_por_virada(
-                                    probabilidade, PROBABILIDADE_MINIMA,
-                                    MARGEM_ANTI_CHICOTE)):
+                        # 23/12 13:21: UMA leitura SELL de 72% cancelou a
+                        # pendente BUY enviada as 13:19, enquanto liquidar
+                        # posicao ja exigia 2 confirmacoes. Invalidar cenario
+                        # armado e cancelar ordem viva sao decisoes
+                        # diferentes: a pendente so cai na 2a leitura
+                        # contraria seguida com qualidade. Leitura a favor
+                        # ou HOLD zera a contagem.
+                        _seq_v = getattr(self, "_virada_seq", None)
+                        if _seq_v is None:
+                            _seq_v = self._virada_seq = {}
+                        if sinal_ativo.get("estado") == "PENDENTE" and (
+                                acao == sinal_ativo.get("direcao")
+                                or acao not in ("BUY", "SELL")):
+                            for _k in [k for k in _seq_v
+                                       if k[0] == str(ativo or "").upper()]:
+                                _seq_v.pop(_k, None)
+                        _contraria_qualidade = (
+                            sinal_ativo.get("estado") == "PENDENTE"
+                            and acao in ("BUY", "SELL")
+                            and acao != sinal_ativo.get("direcao")
+                            and qualidade_ok and _ep > 0 and _sl > 0
+                            and pode_derrubar_cenario_por_virada(
+                                probabilidade, PROBABILIDADE_MINIMA,
+                                MARGEM_ANTI_CHICOTE))
+                        _conf_virada = 0
+                        if _contraria_qualidade:
+                            _chave_conf = (str(ativo or "").upper(), acao)
+                            _conf_virada = int(_seq_v.get(_chave_conf, 0)) + 1
+                            _seq_v[_chave_conf] = _conf_virada
+                            if not (_pacote is not None
+                                    and virada_cancela_pendente(_conf_virada)):
+                                self.log(
+                                    f"↩️ VIRADA {_conf_virada}/2: leitura {acao} "
+                                    f"{ativo} contraria a pendente "
+                                    f"{sinal_ativo.get('direcao')} @ "
+                                    f"{sinal_ativo.get('entry')}; uma leitura so "
+                                    "nao cancela ordem viva, pendente mantida "
+                                    "aguardando confirmacao.")
+                        if (_contraria_qualidade
+                                and _pacote is not None
+                                and virada_cancela_pendente(_conf_virada)):
                             sid_inv = sinal_ativo.get("sinal_id")
                             atualizar_decisao_sinal(sid_inv, "INVALIDADO")
                             self.sinais_dispensados.discard(sid_inv)
@@ -33369,14 +33406,9 @@ class SmcQuantApp(ctk.CTk):
                             # lá — com a automação ligada eu agora RESOLVO isso
                             # apertando o botão da Tradovate (inclusive zerando posição se
                             # o trader configurou virada de mão).
-                            _seq = getattr(self, "_virada_seq", None)
-                            if _seq is None:
-                                _seq = self._virada_seq = {}
-                            _chave_v = (ativo, acao)
-                            _seq[_chave_v] = int(_seq.get(_chave_v, 0)) + 1
                             _pode_liq, _mot_liq = (virada_pode_liquidar(
                                 probabilidade, PROBABILIDADE_MINIMA, MARGEM_ANTI_CHICOTE,
-                                confirmacoes=_seq[_chave_v], fechamento_candle=True)
+                                confirmacoes=_conf_virada, fechamento_candle=True)
                                 if _pacote is not None else (True, ""))
                             if not _pode_liq:
                                 self.log(f"↩️ VIRADA SEM LIQUIDAR: {_mot_liq}. "
@@ -33518,10 +33550,17 @@ class SmcQuantApp(ctk.CTk):
                                     break
                         if not repetido and acao in ("BUY", "SELL") and _intencao_estado:
                             try:
+                                _gat = getattr(
+                                    self, "_gatilho_novo_confirmado", None)
+                                _gat_novo = bool(
+                                    _gat and _gat[0] == str(ativo or "").upper()
+                                    and _gat[1] == acao
+                                    and time.time() - _gat[2] < 180)
                                 _pode_geo, _motivo_geo = _pode_rearmar(
                                     {"direcao": acao, "ativo": ativo, "entry": _ep,
                                      "stop": _sl, "tp1": _tp1},
-                                    carregar_posicoes(), preco_atual=preco)
+                                    carregar_posicoes(), preco_atual=preco,
+                                    gatilho_novo=_gat_novo)
                                 if not _pode_geo:
                                     repetido = True
                                     self.log(f"🔁 {acao} {ativo}: {_motivo_geo}.")
