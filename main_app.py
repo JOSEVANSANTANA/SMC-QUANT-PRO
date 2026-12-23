@@ -62,6 +62,17 @@ try:
         reconciliar_por_ids, performance_sem_fantasma)
 except Exception:
     _pacote = None
+try:
+    from chat_estado import (DedupeAvisos, intencao_estado as _intencao_estado,
+        interpretar_ordem_natural as _ordem_natural,
+        mensagem_cancelamento_simples as _msg_cancel_simples,
+        pode_rearmar_geometria as _pode_rearmar,
+        razao_curta_sugestao as _razao_curta,
+        responder_estado as _responder_estado,
+        texto_confirmacao_ordem as _txt_conf_ordem,
+        texto_probabilidade_componentes as _txt_prob_comp)
+except Exception:
+    _intencao_estado = None
 
 SISTEMA = plataforma.SISTEMA
 E_MACOS = plataforma.E_MACOS
@@ -2985,6 +2996,41 @@ def descrever_imagem_openrouter(
         imagem_pil, mensagens, chave=chave, modelos=modelos,
         timeout=timeout, url=url, extrair_json=False,
     )
+
+
+def responder_chat_local(pergunta, contexto_estado="", log=None, timeout=90):
+    """Chat de texto no Ollama local, modelo de TEXTO instalado (qwen3:8b
+    preferido, nunca o de visao). Snapshot real no prompt e instrucao dura
+    de nao inventar preco, posicao ou resultado. Devolve (texto, quem)."""
+    instalados = ia_local_no_ar(timeout=3) or []
+    candidatos = [m for m in ("qwen3:8b", "qwen2.5:7b", "llama3.1:8b",
+                              "gemma2:9b", "mistral:7b") if m in instalados]
+    if not candidatos:
+        return None, ""
+    modelo = candidatos[0]
+    sistema = ("Voce e a TIGER, IA da mesa SMC Quant Pro do Josevan. Responda "
+               "em portugues do Brasil, curto e direto. Use SOMENTE o estado "
+               "real abaixo para preco, posicao, ordem e resultado. Se o dado "
+               "nao estiver no estado, diga que nao tem, nunca invente numero. "
+               "Voce nao executa nada escrevendo: quem envia ordem, cancela ou "
+               "liga o motor e o programa, por comando dele.\n\n"
+               "ESTADO REAL DA MESA AGORA:\n" + (contexto_estado or "sem leitura"))
+    try:
+        r = requests.post("http://localhost:11434/api/chat", json={
+            "model": modelo, "stream": False, "keep_alive": KEEP_ALIVE_LOCAL,
+            "options": {"temperature": 0.2, "num_predict": TETO_SAIDA_LOCAL},
+            "messages": [{"role": "system", "content": sistema},
+                         {"role": "user", "content": str(pergunta)}]},
+            timeout=timeout)
+        if r.status_code != 200:
+            return None, ""
+        texto = limpar_raciocinio_ia(
+            ((r.json() or {}).get("message") or {}).get("content") or "")
+        return (texto or None), f"IA LOCAL ({modelo})"
+    except Exception as e:
+        if log:
+            log(f"(chat local {modelo} nao respondeu: {str(e)[:100]})")
+        return None, ""
 
 
 def ia_local_ligada(cfg=None):
@@ -15022,6 +15068,12 @@ def interpretar_intencao(texto):
     # "pode acatar essa" vira SIM (por causa do "pode") em vez de ACATAR.
     # E nada de gírias ambíguas no ACATAR: "topo" dispararia numa conversa
     # sobre "topo duplo" do gráfico.
+    if _intencao_estado is not None:
+        _ie = _intencao_estado(texto)
+        if _ie:
+            return _ie
+        if _ordem_natural(texto):
+            return "ORDEM_NATURAL"
     if re.search(r"\b(sai[ar]?|encerr\w*|fech\w*|zer\w*|liquid\w*)\b.{0,40}\b(todas?|opera[çc][õo]es?|posi[çc][õo]es?|tudo|ordens?|opera[çc][ãa]o|posi[çc][ãa]o|trade)\b", t) or \
             re.search(r"\b(sair em mkt|sair no mkt|sair em mercado|sair no mercado|sair em mkt\s*&\s*cxl|sair em mkt\s*&\s*cancelar)\b", t) or \
             re.search(r"\b(sai|saia|sair)\b.{0,20}\b(todas|tudo|da opera[çc][ãa]o|do trade)\b", t) or \
@@ -15459,7 +15511,8 @@ def processar_turno_chat(texto, confirmacao_pendente=None):
                     "LIGAR_MOTOR", "DESLIGAR_MOTOR", "ENVIAR_WHATSAPP",
                     "CONECTAR_WHATSAPP", "LISTAR_LICOES", "LISTAR_CONHECIMENTO",
                     "NOTICIAS", "COTACAO", "PESQUISAR", "VER_CONFIG",
-                    "POR_QUE_SEM_SUGESTAO", "VIRAR_DIA", "QUAL_PREGAO", "AMBIENTE_MERCADO",
+                    "POR_QUE_SEM_SUGESTAO", "ESTADO_MOTOR", "MANTEM_OU_ENCERRA",
+                    "ESTADO_POSICAO", "ORDEM_NATURAL", "VIRAR_DIA", "QUAL_PREGAO", "AMBIENTE_MERCADO",
                     "DIAG_MICROFONE",
                     "VOZ_RAPIDA", "VOZ_LENTA", "CALAR"):
         return ("EXECUTAR", intencao)
@@ -18462,6 +18515,9 @@ class SmcQuantApp(ctk.CTk):
         # trader tem um dono. Sem este bloco, o "sim" chegava solto ao modelo —
         # que estava sem cota — e virava a desculpa genérica. Uma IA que
         # pergunta e não entende a resposta não é uma IA, é um formulário.
+        if re.fullmatch(r"\s*confirma(r)?\s+ordem\s*[.!]?\s*", texto, re.IGNORECASE):
+            self._chat_confirmar_ordem_natural()
+            return
         pendente = getattr(self, "_topico_pendente", None)
         if pendente and interpretar_intencao(texto) == "SIM":
             self._topico_pendente = None
@@ -19720,6 +19776,69 @@ class SmcQuantApp(ctk.CTk):
             "este dia começa.\n\n"
             + texto_do_pregao_atual())
 
+    def _snapshot_estado(self):
+        abertas, vivas = [], []
+        try:
+            for p in posicoes_do_ciclo():
+                if p.get("status") == "ABERTA":
+                    abertas.append(p)
+                elif p.get("status") == "PENDENTE":
+                    vivas.append(p)
+        except Exception:
+            pass
+        res = None
+        try:
+            res = self._computar_stats_plano().get("resultado_hoje")
+        except Exception:
+            pass
+        return {"motor": bool(getattr(self, "motor_rodando", False)
+                              or getattr(self, "robo_ativo", False)),
+                "conta": nome_conta_ativa(), "posicoes_abertas": abertas,
+                "ordens_vivas": vivas,
+                "ultima_leitura": getattr(self, "_ultima_analise", None) or {},
+                "resultado_hoje": res}
+
+    def _chat_responder_estado(self, intencao):
+        # Pergunta simples de estado responde do diario e da ultima
+        # leitura, sem API nenhuma (23/12: caiu no fallback generico com
+        # a cota Gemini estourada).
+        if _intencao_estado is None:
+            self._chat_responder("Nao consegui ler o estado interno agora.")
+            return
+        self._chat_responder(_responder_estado(intencao, self._snapshot_estado()))
+
+    def _chat_ordem_natural(self, texto):
+        ua = getattr(self, "_ultima_analise", None) or {}
+        ordem = _ordem_natural(texto, preco_referencia=ua.get("preco"))
+        if not ordem:
+            self._chat_responder("Nao entendi a ordem. Diga lado, quantidade, "
+                                 "preco, stop e alvo.")
+            return
+        ordem["ativo"] = ua.get("ativo") or getattr(self, "_ultimo_ativo_lido", "") or "MESH7"
+        self._ordem_natural_pendente = ordem
+        self._chat_responder(_txt_conf_ordem(ordem, ordem["ativo"]))
+
+    def _chat_confirmar_ordem_natural(self):
+        ordem = getattr(self, "_ordem_natural_pendente", None)
+        if not ordem or ordem.get("stop") is None or ordem.get("alvo") is None:
+            self._chat_responder("Nao ha ordem manual completa aguardando "
+                                 "confirmacao. Nada foi enviado.")
+            return
+        self._ordem_natural_pendente = None
+        pos = abrir_posicao("MANUAL", ordem["direcao"], ordem["ativo"],
+                            ordem["preco"], ordem["stop"], ordem["alvo"], None,
+                            ordem["contratos"], status_inicial="PENDENTE",
+                            metadados={"origem_decisao": "ordem_natural_chat"})
+        self._chat_responder(
+            f"Confirmado por voce: enviando {ordem['direcao']} {ordem['ativo']} "
+            f"{ordem['contratos']} ctr a {ordem['preco']:g}, stop "
+            f"{ordem['stop']:g}, alvo {ordem['alvo']:g}, pelo caminho de "
+            "envio existente. Confirmo aqui se a plataforma aceitar.")
+        self._tv_enviar_bracket(ordem["direcao"], ordem["preco"], ordem["stop"],
+                                ordem["alvo"], ordem["contratos"],
+                                ativo=ordem["ativo"],
+                                sinal_id=(pos or {}).get("id"))
+
     def _chat_estado_do_freio(self):
         """'Por que você não está sugerindo nada?' — responde com os números
         reais do dia, lidos do diário. Quando o FREIO está segurando as
@@ -20003,6 +20122,12 @@ class SmcQuantApp(ctk.CTk):
             return
         if acao == "POR_QUE_SEM_SUGESTAO":
             self._chat_estado_do_freio()
+            return
+        if acao in ("ESTADO_MOTOR", "MANTEM_OU_ENCERRA", "ESTADO_POSICAO"):
+            self._chat_responder_estado(acao)
+            return
+        if acao == "ORDEM_NATURAL":
+            self._chat_ordem_natural(getattr(self, "_ultimo_pedido", ""))
             return
         if acao == "DIAG_MICROFONE":
             self._chat_responder(self.diagnostico_microfone(), falar_tb=False)
@@ -21574,6 +21699,27 @@ class SmcQuantApp(ctk.CTk):
             except Exception as e:
                 self.log(f"(provedor alternativo falhou: {str(e)[:120]})")
 
+        if not resposta and not anexo:
+            # RESERVA LOCAL DO CHAT (23/12): qwen3:8b de texto em D, com o
+            # snapshot real da mesa. A fila de provedores nao alcancava a
+            # local porque ia_local_ativa esta desligada na config e a lista
+            # de modelos nao tinha o qwen3:8b. Chat sem nuvem nao pode cair
+            # no textao generico tendo modelo local instalado.
+            try:
+                _snap = self._snapshot_estado()
+                _ctx_local = _responder_estado("ESTADO_POSICAO", _snap) \
+                    if _intencao_estado is not None else ""
+                _t0_local = time.time()
+                _txt_local, _quem_local = responder_chat_local(
+                    pergunta, _ctx_local, self.log)
+                if _txt_local:
+                    resposta = _txt_local
+                    self._provedor_da_resposta = _quem_local
+                    self.log(f"IA LOCAL de texto respondeu o chat em "
+                             f"{time.time() - _t0_local:.1f}s ({_quem_local}).")
+            except Exception as e:
+                self.log(f"(chat local falhou: {str(e)[:120]})")
+
         if not resposta and anexo and anexo_e_imagem(anexo):
             _mot_vis = []
             if carregar_chave_provedor("openrouter"):
@@ -22853,7 +22999,7 @@ class SmcQuantApp(ctk.CTk):
                 if frase is None:
                     continue                       # interrompida (🎤/pensando/TTS)
                 if frase == b"":
-                    if time.time() - getattr(self, "_tiger_aviso_mudo_ts", 0) >= 1800:
+                    if time.time() - getattr(self, "_tiger_aviso_mudo_ts", 0) >= 86400:
                         self._tiger_aviso_mudo_ts = time.time()
                         try:
                             dev = _sd.query_devices(kind="input")["name"]
@@ -22912,6 +23058,7 @@ class SmcQuantApp(ctk.CTk):
                     time.sleep(2)
                     continue
                 self._tiger_avisou_erro = False     # transcreveu: zera o aviso
+                self._tiger_aviso_mudo_ts = 0       # som chegou: aviso de mudo zera
 
                 # CANCELAMENTO DE ECO ACÚSTICO: se o microfone captou a própria voz da IA, descarta!
                 if self._tiger_eco(texto):
@@ -23680,7 +23827,12 @@ class SmcQuantApp(ctk.CTk):
                 "PEGUE O NÚMERO NO EXTRATO DA TRADOVATE e lance pelo diário, "
                 "porque enquanto isso o resultado do dia está incompleto.")
             self.log(aviso)
-            self._chat_feed(aviso)
+            _dd = getattr(self, "_dedupe_avisos", None)
+            if _dd is None and _intencao_estado:
+                _dd = self._dedupe_avisos = DedupeAvisos()
+            if not _dd or _dd.deve_avisar(f"cancelamento:{quais}", aviso,
+                                          cooldown_s=3600):
+                self._chat_feed(aviso)
             self._notificar_desktop(
                 f"⚠️ Desfecho incerto — {pos['direcao']} {pos['ativo']}",
                 [f"Entrada {pos['entry']} · stop {pos.get('stop')} · "
@@ -24143,12 +24295,9 @@ class SmcQuantApp(ctk.CTk):
                             "não havia ordem viva" in _motivo
                             or "nao havia ordem viva" in _motivo)
                         nada_a_cancelar = _nada
-                        _cabeca = ("ℹ️ NADA A CANCELAR NA PLATAFORMA"
-                                   if _nada else
-                                   "✅ ORDENS CANCELADAS NA PLATAFORMA")
-                        aviso = (f"{_cabeca}: {quais}"
-                                 + (f" ({contexto})" if contexto else "")
-                                 + f". {_motivo}")
+                        aviso = (_msg_cancel_simples(quais, contexto, _motivo, _nada)
+                                 if _intencao_estado is not None else
+                                 f"{'NADA A CANCELAR' if _nada else 'ORDENS CANCELADAS'}: {quais}. {_motivo}")
                     elif res.get("incerto"):
                         aviso = (f"⚠️ {quais}: {res.get('motivo')} NÃO SEI "
                                  "dizer se saíram. CONFIRA A PLATAFORMA AGORA.")
@@ -32447,7 +32596,14 @@ class SmcQuantApp(ctk.CTk):
                         leitura_congelada = (
                             ciclos_preco_igual + 1 >= CICLOS_PARA_PRECO_CONGELADO)
                         if leitura_congelada and acao in ("BUY", "SELL"):
-                            if not getattr(self, "_avisou_congelado", False):
+                            _dd = getattr(self, "_dedupe_avisos", None)
+                            if _dd is None and _intencao_estado:
+                                _dd = self._dedupe_avisos = DedupeAvisos()
+                            _avisar_cong = (_dd.deve_avisar(
+                                f"preco_parado:{ativo}", f"preco parado {preco}",
+                                cooldown_s=3600) if _dd else
+                                not getattr(self, "_avisou_congelado", False))
+                            if _avisar_cong:
                                 self._avisou_congelado = True
                                 self.log(
                                     f"🧊 SUGESTÕES SUSPENSAS: o preço de {ativo} está "
@@ -32917,9 +33073,16 @@ class SmcQuantApp(ctk.CTk):
                                 max(0.0, min(92.0, probabilidade + _delta_aplicado)), 1)
                             if acao in ("BUY", "SELL"):
                                 self.log(
-                                    f"🧠 APRENDIZADO: probabilidade {probabilidade_ia:.0f}% → "
-                                    f"{probabilidade:.0f}% ({_delta:+.1f} pts pelo seu "
-                                    f"histórico). " + " · ".join(_porques))
+                                    "🧠 APRENDIZADO: " + (
+                                        _txt_prob_comp(probabilidade_ia,
+                                                       _delta_aplicado,
+                                                       probabilidade, _porques)
+                                        if _intencao_estado else
+                                        f"probabilidade {probabilidade_ia:.0f}% → "
+                                        f"{probabilidade:.0f}%")
+                                    + (f" (delta bruto {_delta:+.1f} pts, teto "
+                                       "de bonus +3 aplicado)"
+                                       if _delta != _delta_aplicado else ""))
                         if acao in ("BUY", "SELL") and getattr(self, "memoria_evolutiva", None) is not None:
                             try:
                                 _cal_real = self.memoria_evolutiva.calibrar_probabilidade_real(
@@ -33209,6 +33372,17 @@ class SmcQuantApp(ctk.CTk):
                                     repetido = True
                                     repetido_por_semelhanca = True
                                     break
+                        if not repetido and acao in ("BUY", "SELL") and _intencao_estado:
+                            try:
+                                _pode_geo, _motivo_geo = _pode_rearmar(
+                                    {"direcao": acao, "ativo": ativo, "entry": _ep,
+                                     "stop": _sl, "tp1": _tp1},
+                                    carregar_posicoes(), preco_atual=preco)
+                                if not _pode_geo:
+                                    repetido = True
+                                    self.log(f"🔁 {acao} {ativo}: {_motivo_geo}.")
+                            except Exception:
+                                pass
                         if repetido_por_semelhanca:
                             self.log(f"🔁 {acao} {ativo} @ {_ep} é o MESMO setup já sugerido há pouco "
                                       f"— não vou repetir a sugestão de {ativo}. "
@@ -33320,12 +33494,23 @@ class SmcQuantApp(ctk.CTk):
                             pode, motivo_freio = freio_de_sugestoes()
                             if not pode:
                                 repetido = True
-                                if motivo_freio != getattr(self, "_ultimo_motivo_freio", None):
+                                _dedupe = getattr(self, "_dedupe_avisos", None)
+                                if _dedupe is None:
+                                    _dedupe = self._dedupe_avisos = \
+                                        DedupeAvisos() if _intencao_estado else None
+                                _avisar_freio = (_dedupe.deve_avisar(
+                                    "freio", motivo_freio, cooldown_s=3600)
+                                    if _dedupe else
+                                    motivo_freio != getattr(self, "_ultimo_motivo_freio", None))
+                                if _avisar_freio:
                                     self._ultimo_motivo_freio = motivo_freio
                                     self.log(f"🛑 FREIO: {motivo_freio}")
                                     self._chat_feed(f"🛑 Segurei a sugestão: {motivo_freio}")
                             else:
                                 self._ultimo_motivo_freio = None
+                                _dd = getattr(self, "_dedupe_avisos", None)
+                                if _dd:
+                                    _dd.limpar("freio")
 
                         # Loga a rejeição só quando havia um candidato REAL (BUY/SELL válido)
                         # com estado livre — pra você ver o filtro trabalhando.
@@ -33809,15 +33994,27 @@ class SmcQuantApp(ctk.CTk):
                                  f"{sinal_ativo['entry']}, stop {sinal_ativo['stop']}, "
                                  f"alvo {sinal_ativo['tp1']}"
                                  + (f", R:R {rr1}" if rr1 else "") +
-                                 f", probabilidade {probabilidade:.0f}%. Mandando a "
-                                 "ordem agora — confirmo aqui se ela foi aceita.")
+                                 f", probabilidade {probabilidade:.0f}%. "
+                                 + (_razao_curta(_tf_rotulo, confluencias,
+                                                 preco_atual=preco,
+                                                 entrada=sinal_ativo['entry'],
+                                                 stop=sinal_ativo['stop'],
+                                                 validade_min=TIMEOUT_ACATAR_SEG // 60)
+                                    if _intencao_estado else "")
+                                 + " Mandando a ordem agora — confirmo aqui se ela foi aceita.")
                                 if _autonomo else
                                 (f"📘 Nova sugestão: {acao} {ativo} — entrada "
                                  f"{sinal_ativo['entry']}, stop {sinal_ativo['stop']}, alvo "
                                  f"{sinal_ativo['tp1']}"
                                  + (f", R:R {rr1}" if rr1 else "") +
-                                 f", probabilidade {probabilidade:.0f}%. Quer conversar sobre "
-                                 "o cenário? Ou diga 'acatar' / 'dispensar'."))
+                                 f", probabilidade {probabilidade:.0f}%. "
+                                 + (_razao_curta(_tf_rotulo, confluencias,
+                                                 preco_atual=preco,
+                                                 entrada=sinal_ativo['entry'],
+                                                 stop=sinal_ativo['stop'],
+                                                 validade_min=TIMEOUT_ACATAR_SEG // 60)
+                                    if _intencao_estado else "")
+                                 + " Quer conversar sobre o cenário? Ou diga 'acatar' / 'dispensar'."))
                             self._notificar_desktop(
                                 (f"🤖 EXECUTANDO — {acao} {ativo}" if _autonomo
                                  else f"📘 Nova sugestão — {acao} {ativo}"),
