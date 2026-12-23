@@ -1,0 +1,576 @@
+"""Camada preditiva do SMC Quant Pro (21/12/2026).
+
+Desenho aprovado por Josevan apos o diagnostico de 21/12: prever onde o
+preco pode ir, armar o cenario antes e so executar quando o gatilho
+confirmar. Este modulo e PURO (sem GUI, sem rede, sem ordem): decide
+estado, distancia, probabilidade calibrada e gatilho tatico a partir de
+numeros que o motor ja tem. Quem envia continua sendo o caminho antigo,
+com os gates daqui na frente.
+
+Regras que este modulo impoe (todas nasceram de erro provado no log):
+1. Uma decisao por ativo: CONTEXTO e 5M alimentam o MESMO cenario.
+   Leitura contraria da outra janela vira contradicao registrada, nao
+   uma segunda ordem.
+2. Pullback longe nao vira ordem pendente: distancia maior que
+   2 ATR (piso 8 pontos, teto 12 pontos, solto em 22/12 a pedido do
+   Josevan) deixa o cenario ARMADO sem ordem. O teto antigo de 2-3
+   pontos matava a entrada normal do MES; limite longe nao arrisca
+   ate preencher e expira no prazo do plano.
+3. Validade por invalidacao (preco cruza o stop estrutural), com teto
+   de tempo de 45 min, nao por relogio de 7-10 min.
+4. Probabilidade calibrada: bonus de aprendizado teto +3 (era ~+10),
+   penalidade por distancia, contradicao e expiracoes recentes.
+   Expiracao sem preenchimento e falha e entra na conta.
+5. Ordem incerta congela novas entradas no ativo ate reconciliar.
+6. Gatilho tatico deterministico na fita/CVD: sweep+reclaim,
+   rompimento com CVD a favor, rejeicao na zona. Sem modelo de visao.
+"""
+import math
+import time
+
+try:
+    from timeframe_grafico import validade_cenario_segundos, escala_distancia
+except Exception:  # modulo puro irmao; fallback preserva o teto antigo
+    def validade_cenario_segundos(tf, **_k):
+        return VALIDADE_MAX_SEG
+    def escala_distancia(tf):
+        return 1.0
+
+ESTADOS = ("SEM_CENARIO", "DESENHADO", "ARMADO", "GATILHO_CONFIRMADO",
+           "ORDEM_ENVIADA", "POSICAO_ABERTA", "INVALIDADO",
+           "EXPIRADO_INVALIDACAO", "INCERTO")
+
+VALIDADE_MAX_SEG = 45 * 60
+BONUS_APRENDIZADO_MAX = 3.0
+PROBABILIDADE_TETO = 92.0
+
+
+def distancia_maxima_pullback(atr, timeframe_segundos=300):
+    """Distancia maxima (pontos) para a limite nascer pendente.
+
+    Normalizada pelo ATR do PROPRIO timeframe e pela raiz do tempo:
+    a regua de 5m (piso 8, teto 12, solta em 22/12) encolhe em 30s e
+    cresce em 15m, em vez de o grafico de 30s herdar distancia de
+    vela de 5 minutos.
+    """
+    escala = escala_distancia(timeframe_segundos)
+    try:
+        atr = float(atr or 0)
+    except (TypeError, ValueError):
+        atr = 0.0
+    if atr <= 0:
+        return round(8.0 * escala, 2)
+    return round(max(8.0 * escala, min(12.0 * escala, 2.0 * atr)), 2)
+
+
+def avaliar_distancia(acao, preco, entry, atr=None, timeframe_segundos=300):
+    """Classifica a entrada: perto (ordem pode nascer), longe (arma sem
+    ordem) ou preco ja passou da entrada (rompimento/reclaim)."""
+    try:
+        preco = float(preco); entry = float(entry)
+    except (TypeError, ValueError):
+        return {"modo": "invalido", "distancia": None, "pode_pendente": False,
+                "motivo": "preco/entrada nao numericos"}
+    if preco <= 0 or entry <= 0 or acao not in ("BUY", "SELL"):
+        return {"modo": "invalido", "distancia": None, "pode_pendente": False,
+                "motivo": "preco/entrada invalidos"}
+    # Distancia assinada: positiva = preco ainda nao chegou na entrada
+    # (pullback pendente), negativa = preco ja passou da entrada.
+    distancia = (preco - entry) if acao == "BUY" else (entry - preco)
+    teto = distancia_maxima_pullback(atr, timeframe_segundos)
+    if distancia < -teto:
+        return {"modo": "preco_passou", "distancia": round(distancia, 2),
+                "teto": teto, "pode_pendente": False,
+                "motivo": (f"preco ja passou {abs(distancia):.2f} pts da entrada; "
+                           "limite atras do preco nao persegue, redesenha a zona")}
+    if distancia <= teto:
+        return {"modo": "pullback_perto", "distancia": round(distancia, 2),
+                "teto": teto, "pode_pendente": True,
+                "motivo": f"entrada a {distancia:.2f} pts do preco (teto {teto:.2f})"}
+    return {"modo": "pullback_longe", "distancia": round(distancia, 2),
+            "teto": teto, "pode_pendente": False,
+            "motivo": (f"entrada a {distancia:.2f} pts do preco (teto {teto:.2f}); "
+                       "cenario fica ARMADO sem ordem ate o preco chegar na zona")}
+
+
+def calibrar_probabilidade(probabilidade, bonus_aprendizado=0.0,
+                           distancia=None, contradicao=False,
+                           expiradas_recentes=0, modelo_reserva=False):
+    """Probabilidade final honesta. Devolve (valor, detalhe)."""
+    try:
+        base = float(probabilidade or 0)
+    except (TypeError, ValueError):
+        base = 0.0
+    detalhe = []
+    bonus = max(0.0, min(BONUS_APRENDIZADO_MAX, float(bonus_aprendizado or 0)))
+    if bonus:
+        detalhe.append(f"aprendizado +{bonus:.1f} (teto {BONUS_APRENDIZADO_MAX:g})")
+    valor = base + bonus
+    if distancia is not None:
+        d = abs(float(distancia))
+        if d > 5:
+            valor -= 12; detalhe.append("distancia >5 pts -12")
+        elif d > 3:
+            valor -= 7; detalhe.append("distancia >3 pts -7")
+        elif d > 2:
+            valor -= 3; detalhe.append("distancia >2 pts -3")
+    if contradicao:
+        valor -= 10; detalhe.append("contradicao entre janelas -10")
+    if expiradas_recentes:
+        pen = min(10, 2 * int(expiradas_recentes))
+        valor -= pen; detalhe.append(f"{expiradas_recentes} expirada(s) recente(s) -{pen}")
+    if modelo_reserva:
+        valor -= 3; detalhe.append("modelo de reserva -3")
+    valor = max(0.0, min(PROBABILIDADE_TETO, valor))
+    return round(valor, 1), "; ".join(detalhe) or "sem ajuste"
+
+
+class MaquinaCenario:
+    """Um cenario ativo por ativo+conta. CONTEXTO = vies/invalidacao,
+    5M = gatilho/entrada. Leitura contraria nao abre segundo cenario."""
+
+    def __init__(self):
+        self.cenarios = {}   # (conta, ativo) -> dict
+        self.incertos = {}   # (conta, ativo) -> motivo
+
+    def marcar_incerto(self, conta, ativo, motivo):
+        self.incertos[(conta, ativo)] = motivo
+        c = self.cenarios.get((conta, ativo))
+        if c:
+            c["estado"] = "INCERTO"
+
+    def limpar_incerto(self, conta, ativo):
+        self.incertos.pop((conta, ativo), None)
+
+    def registrar_leitura(self, conta, ativo, acao, entry, stop, tp1, tp2,
+                          preco, janela="", probabilidade=0.0, agora=None,
+                          timeframe_segundos=None, papel=None,
+                          timeframe_confirmado=True):
+        """Funde a leitura no cenario unico. Devolve dict com estado e
+        se esta leitura pode virar ordem (decisao unica)."""
+        agora = time.time() if agora is None else agora
+        chave = (conta, ativo)
+        if chave in self.incertos:
+            return {"estado": "INCERTO", "pode_ordem": False,
+                    "motivo": f"ordem incerta congela entrada: {self.incertos[chave]}"}
+        atual = self.cenarios.get(chave)
+        if not timeframe_confirmado:
+            # Sem tempo de vela confirmado nao se arma ordem nova por
+            # esta leitura, e nunca se assume 5m (defeito de 21/12).
+            return {"estado": atual["estado"] if atual else "SEM_CENARIO",
+                    "pode_ordem": False, "timeframe_confirmado": False,
+                    "motivo": ("timeframe nao confirmado na aba do grafico; "
+                               "leitura nao arma ordem nova")}
+        # Papel pelo TEMPO relativo, nao pelo nome da janela. O nome so
+        # entra como compatibilidade de chamadas antigas sem timeframe.
+        if papel in ("contexto", "gatilho"):
+            eh_contexto = papel == "contexto"
+        else:
+            eh_contexto = "CONTEXTO" in str(janela).upper()
+        if atual and atual["estado"] in ("ARMADO", "DESENHADO", "GATILHO_CONFIRMADO"):
+            if acao in ("BUY", "SELL") and acao != atual["acao"]:
+                atual["contradicao"] = True
+                atual["ultima_contradicao"] = agora
+                return {"estado": atual["estado"], "pode_ordem": False,
+                        "contradicao": True,
+                        "motivo": (f"leitura {acao} de '{janela}' contradiz o cenario "
+                                   f"{atual['acao']} armado; uma decisao por ativo, "
+                                   "sem segunda ordem")}
+            if acao == atual["acao"]:
+                # Mesmo cenario: atualiza, nao redescobre. Contexto atualiza
+                # vies/invalidacao; 5M atualiza zona/gatilho.
+                if eh_contexto:
+                    atual["vies_contexto"] = acao
+                    if stop:
+                        atual["invalidacao"] = float(stop)
+                else:
+                    if entry:
+                        atual["entry"] = float(entry)
+                    if stop:
+                        atual["stop"] = float(stop)
+                        atual["invalidacao"] = float(stop)
+                    if tp1:
+                        atual["tp1"] = float(tp1)
+                    if tp2:
+                        atual["tp2"] = float(tp2)
+                atual["atualizado_em"] = agora
+                atual["leituras"] = atual.get("leituras", 1) + 1
+                return {"estado": atual["estado"], "pode_ordem": not eh_contexto,
+                        "repetido": True,
+                        "motivo": "mesmo cenario atualizado, sem nova chamada de decisao"}
+        if acao not in ("BUY", "SELL"):
+            return {"estado": atual["estado"] if atual else "SEM_CENARIO",
+                    "pode_ordem": False, "motivo": "HOLD nao arma cenario"}
+        cenario = {
+            "conta": conta, "ativo": ativo, "acao": acao,
+            "entry": float(entry or 0), "stop": float(stop or 0),
+            "invalidacao": float(stop or 0),
+            "tp1": float(tp1 or 0), "tp2": float(tp2 or 0),
+            "estado": "ARMADO", "criado_em": agora, "atualizado_em": agora,
+            "validade_ate": agora + validade_cenario_segundos(timeframe_segundos),
+            "probabilidade": float(probabilidade or 0),
+            "janela_origem": janela, "contradicao": False, "leituras": 1,
+            "timeframe_segundos": timeframe_segundos,
+            "papel": "contexto" if eh_contexto else "gatilho",
+            "vies_contexto": acao if eh_contexto else None,
+        }
+        self.cenarios[chave] = cenario
+        return {"estado": "ARMADO", "pode_ordem": not eh_contexto,
+                "novo": True,
+                "motivo": ("cenario armado pelo tempo maior (contexto); "
+                           "ordem so pelo gatilho do tempo menor/fita"
+                           if eh_contexto else "cenario armado")}
+
+    def verificar_validade(self, conta, ativo, preco, agora=None):
+        """Validade por invalidacao, nao por relogio curto."""
+        agora = time.time() if agora is None else agora
+        c = self.cenarios.get((conta, ativo))
+        if not c or c["estado"] not in ("ARMADO", "DESENHADO", "GATILHO_CONFIRMADO"):
+            return {"valido": False, "motivo": "sem cenario armado"}
+        inv = c.get("invalidacao") or 0
+        if preco and inv:
+            if c["acao"] == "BUY" and preco <= inv:
+                c["estado"] = "INVALIDADO"
+                return {"valido": False, "motivo": f"preco {preco} cruzou invalidacao {inv}"}
+            if c["acao"] == "SELL" and preco >= inv:
+                c["estado"] = "INVALIDADO"
+                return {"valido": False, "motivo": f"preco {preco} cruzou invalidacao {inv}"}
+        if agora > c.get("validade_ate", 0):
+            c["estado"] = "EXPIRADO_INVALIDACAO"
+            return {"valido": False, "motivo": "teto de validade do cenario (9 velas do gatilho, max 45 min)"}
+        return {"valido": True, "motivo": "cenario valido"}
+
+    def encerrar(self, conta, ativo, estado="INVALIDADO"):
+        c = self.cenarios.get((conta, ativo))
+        if c:
+            c["estado"] = estado
+        return c
+
+
+def gatilho_tatico(acao, preco, entry, invalidacao, cvd_delta=None,
+                   negocios=None, tick=0.25):
+    """Loop tatico deterministico (1-5s, sem modelo): o preco chegou na
+    zona e a fita confirma? negocios: lista de dicts com 'preco'/'price'
+    e 'lado'/'side' opcional, mais recentes por ultimo."""
+    try:
+        preco = float(preco); entry = float(entry)
+    except (TypeError, ValueError):
+        return {"confirmado": False, "motivo": "sem preco"}
+    if preco <= 0 or entry <= 0 or acao not in ("BUY", "SELL"):
+        return {"confirmado": False, "motivo": "sem preco/entrada"}
+    zona = max(2 * tick, 0.5)
+    na_zona = abs(preco - entry) <= zona
+    passou = (preco < entry - zona) if acao == "BUY" else (preco > entry + zona)
+    cvd = None
+    try:
+        cvd = float(cvd_delta) if cvd_delta is not None else None
+    except (TypeError, ValueError):
+        cvd = None
+    cvd_a_favor = None
+    if cvd is not None:
+        cvd_a_favor = cvd > 0 if acao == "BUY" else cvd < 0
+    # Sweep + reclaim: a fita recente cruzou a entrada contra e voltou.
+    reclaim = False
+    if negocios:
+        precos = []
+        for n in negocios[-60:]:
+            try:
+                precos.append(float(n.get("preco", n.get("price"))))
+            except (TypeError, ValueError, AttributeError):
+                pass
+        if precos:
+            if acao == "BUY":
+                reclaim = min(precos) < entry and preco >= entry
+            else:
+                reclaim = max(precos) > entry and preco <= entry
+    if invalidacao:
+        inv = float(invalidacao)
+        if (acao == "BUY" and preco <= inv) or (acao == "SELL" and preco >= inv):
+            return {"confirmado": False, "invalidado": True,
+                    "motivo": f"preco cruzou invalidacao {inv}"}
+    if reclaim and cvd_a_favor is not False:
+        return {"confirmado": True, "modo": "sweep_reclaim",
+                "motivo": "sweep da zona com reclaim e CVD nao contrario"}
+    if na_zona and cvd_a_favor:
+        return {"confirmado": True, "modo": "rejeicao_zona",
+                "motivo": "preco na zona com CVD a favor"}
+    if passou and cvd_a_favor:
+        return {"confirmado": False, "modo": "rompimento_sem_reteste",
+                "motivo": "preco passou da zona; espera reteste, nao persegue"}
+    return {"confirmado": False,
+            "motivo": ("fora da zona" if not na_zona else "na zona sem CVD a favor")}
+
+
+def tentativas_do_dia(posicoes, hoje_prefixo):
+    """Tentativa enviada conta no teto, inclusive expirada/cancelada.
+    Em 21/12 foram 34 envios em pernas e o freio so contou 6."""
+    n = 0
+    for p in posicoes or []:
+        if not isinstance(p, dict):
+            continue
+        if not str(p.get("data_criacao", "")).startswith(hoje_prefixo):
+            continue
+        if p.get("enviada_plataforma") or p.get("status") in (
+                "PENDENTE", "ABERTA", "FECHADA", "CANCELADA"):
+            # Historico importado, replay e registro retirado do relatorio
+            # nao sao tentativas novas do motor live e nao consomem o teto.
+            if (p.get("origem") == "EXTRATO"
+                    or str(p.get("ambiente") or "").lower() == "replay"
+                    or p.get("status") in ("EXCLUIDA", "SUBSTITUIDA")):
+                continue
+            n += 1
+    return n
+
+
+# ---------------------------------------------------------------------
+# HIBRIDO DETERMINISTICO (21/12/2026, ordem de Josevan: "faca valer")
+#
+# Vigia deterministico (fita/CVD, loop tatico) emite EVENTO CANDIDATO.
+# IA local classifica curto, Gemini confirma raro e fresco, motor valida
+# tudo e so ele dispara. Este trecho continua PURO: validade, fila de
+# tamanho um, debounce/cooldown, orcamento Gemini e leitura da resposta
+# curta da local. Quem chama modelo e quem envia ordem e o main_app.
+# ---------------------------------------------------------------------
+import hashlib
+import json as _json
+
+EVENTO_VALIDADE_SEG = 30.0
+EVENTO_MAX_DESLOCAMENTO_PTS = 1.0
+EVENTO_COOLDOWN_ZONA_SEG = 180.0
+GEMINI_EVENTO_MAX_HORA = 4
+GEMINI_EVENTO_MAX_DIA = 20
+LOCAL_EVENTO_CONFIANCA_MINIMA = 60.0
+
+
+def chave_evento(conta, ativo, acao, entry):
+    """Anti-duplicidade por conta, ativo, direcao e zona (entry arredondado
+    ao ponto: a mesma zona redesenhada a 0,25 nao vira evento novo)."""
+    try:
+        zona = round(float(entry or 0))
+    except (TypeError, ValueError):
+        zona = 0
+    return (str(conta or ""), str(ativo or "").upper(),
+            str(acao or "").upper(), zona)
+
+
+def criar_evento_candidato(conta, ativo, acao, entry, stop, tp1, tp2,
+                           preco, motivo="", modo="", cvd_delta=None,
+                           probabilidade=0.0, agora=None):
+    """Evento candidato com validade curta em tempo E preco. Devolve None
+    se a geometria minima nao existe: candidato sem zona nao nasce."""
+    agora = time.time() if agora is None else float(agora)
+    try:
+        entry = float(entry or 0); preco = float(preco or 0)
+        stop = float(stop or 0)
+    except (TypeError, ValueError):
+        return None
+    if acao not in ("BUY", "SELL") or entry <= 0 or preco <= 0 or stop <= 0:
+        return None
+    if acao == "BUY" and stop >= entry:
+        return None
+    if acao == "SELL" and stop <= entry:
+        return None
+    chave = chave_evento(conta, ativo, acao, entry)
+    bruto = f"{chave}|{agora:.3f}|{preco:g}"
+    return {
+        "id": hashlib.sha1(bruto.encode("utf-8")).hexdigest()[:12],
+        "chave": chave, "conta": conta, "ativo": str(ativo or "").upper(),
+        "acao": acao, "entry": entry, "stop": stop,
+        "tp1": float(tp1 or 0), "tp2": float(tp2 or 0),
+        "preco_evento": preco, "motivo": str(motivo or ""),
+        "modo": str(modo or ""), "cvd_delta": cvd_delta,
+        "probabilidade": float(probabilidade or 0),
+        "criado_em": agora, "valido_ate": agora + EVENTO_VALIDADE_SEG,
+        "estado": "CANDIDATO",
+    }
+
+
+def validar_evento(evento, preco_atual=None, agora=None):
+    """Validade do candidato: 30s, preco andou no maximo 1 ponto desde o
+    evento, nao saiu da zona (entry +- 1 ponto) e nao cruzou invalidacao.
+    O que vier primeiro mata o candidato. Nunca persegue."""
+    if not isinstance(evento, dict):
+        return {"valido": False, "motivo": "sem evento"}
+    agora = time.time() if agora is None else float(agora)
+    if agora > float(evento.get("valido_ate") or 0):
+        return {"valido": False,
+                "motivo": f"validade de {EVENTO_VALIDADE_SEG:g}s vencida "
+                          f"({agora - float(evento.get('criado_em') or agora):.0f}s)"}
+    if preco_atual is not None:
+        try:
+            preco = float(preco_atual)
+        except (TypeError, ValueError):
+            return {"valido": False, "motivo": "preco atual nao numerico"}
+        if preco <= 0:
+            return {"valido": False, "motivo": "sem preco atual"}
+        desloc = abs(preco - float(evento.get("preco_evento") or preco))
+        if desloc > EVENTO_MAX_DESLOCAMENTO_PTS:
+            return {"valido": False,
+                    "motivo": f"preco andou {desloc:.2f} pts desde o evento "
+                              f"(teto {EVENTO_MAX_DESLOCAMENTO_PTS:g}); nao persegue"}
+        if abs(preco - float(evento.get("entry") or preco)) > EVENTO_MAX_DESLOCAMENTO_PTS:
+            return {"valido": False,
+                    "motivo": "preco saiu da zona do evento"}
+        stop = float(evento.get("stop") or 0)
+        if stop and ((evento.get("acao") == "BUY" and preco <= stop) or
+                     (evento.get("acao") == "SELL" and preco >= stop)):
+            return {"valido": False, "motivo": "preco cruzou a invalidacao"}
+    return {"valido": True, "motivo": "evento dentro da validade"}
+
+
+class FilaEventoUnico:
+    """Fila de tamanho UM com debounce/cooldown por zona.
+
+    Candidato novo substitui o velho ainda nao processado (nunca enfileira
+    passado). Depois de processado, a mesma zona fica em cooldown: o vigia
+    nao chama a IA local de novo pelo mesmo gatilho a cada 2 segundos."""
+
+    def __init__(self, cooldown_seg=EVENTO_COOLDOWN_ZONA_SEG):
+        self.cooldown_seg = float(cooldown_seg)
+        self.pendente = None
+        self._ultimo_por_chave = {}
+
+    def oferecer(self, evento, agora=None):
+        agora = time.time() if agora is None else float(agora)
+        if not isinstance(evento, dict):
+            return {"aceito": False, "motivo": "evento invalido"}
+        chave = evento.get("chave") or chave_evento(
+            evento.get("conta"), evento.get("ativo"),
+            evento.get("acao"), evento.get("entry"))
+        ultimo = self._ultimo_por_chave.get(chave)
+        if ultimo is not None and agora - ultimo < self.cooldown_seg:
+            return {"aceito": False,
+                    "motivo": f"cooldown da zona ({self.cooldown_seg:g}s), "
+                              f"faltam {self.cooldown_seg - (agora - ultimo):.0f}s"}
+        substituido = self.pendente is not None
+        self.pendente = evento
+        return {"aceito": True, "substituido": substituido,
+                "motivo": "candidato na fila unica" +
+                          (" (substituiu o anterior)" if substituido else "")}
+
+    def retirar(self, agora=None):
+        agora = time.time() if agora is None else float(agora)
+        evento, self.pendente = self.pendente, None
+        if evento is not None:
+            chave = evento.get("chave") or chave_evento(
+                evento.get("conta"), evento.get("ativo"),
+                evento.get("acao"), evento.get("entry"))
+            self._ultimo_por_chave[chave] = agora
+        return evento
+
+
+class OrcamentoGeminiEvento:
+    """Orcamento duro de confirmacoes Gemini por evento: hora e dia.
+    Confirmacao por evento e rara por construcao; sem orcamento, o
+    candidato morre. Nunca dispara so com a IA local."""
+
+    def __init__(self, max_hora=GEMINI_EVENTO_MAX_HORA,
+                 max_dia=GEMINI_EVENTO_MAX_DIA):
+        self.max_hora = int(max_hora)
+        self.max_dia = int(max_dia)
+        self._carimbos = []
+
+    def _podar(self, agora):
+        self._carimbos = [t for t in self._carimbos if agora - t < 86400]
+
+    def pode(self, agora=None):
+        agora = time.time() if agora is None else float(agora)
+        self._podar(agora)
+        na_hora = sum(1 for t in self._carimbos if agora - t < 3600)
+        if na_hora >= self.max_hora:
+            return {"pode": False,
+                    "motivo": f"orcamento Gemini de evento: {na_hora}/"
+                              f"{self.max_hora} na ultima hora"}
+        if len(self._carimbos) >= self.max_dia:
+            return {"pode": False,
+                    "motivo": f"orcamento Gemini de evento: "
+                              f"{len(self._carimbos)}/{self.max_dia} em 24h"}
+        return {"pode": True,
+                "motivo": f"orcamento Gemini de evento livre "
+                          f"({na_hora}/{self.max_hora}h, "
+                          f"{len(self._carimbos)}/{self.max_dia}dia)"}
+
+    def reservar(self, agora=None):
+        agora = time.time() if agora is None else float(agora)
+        veredito = self.pode(agora)
+        if veredito["pode"]:
+            self._carimbos.append(agora)
+        return veredito
+
+
+def prompt_curto_evento(evento):
+    """Prompt curto de classificacao para a IA local: pergunta fechada,
+    saida curta. Nao e o prompt completo de decisao do ciclo."""
+    return (
+        "Voce e a observadora local do SMC Quant Pro. O vigia deterministico "
+        "de fita/CVD detectou um gatilho. Classifique SOMENTE se o grafico "
+        "confirma o cenario armado. Nao invente preco, nao sugira contratos "
+        "nem risco. Responda apenas JSON curto: "
+        '{"candidato": true|false, "direcao": "BUY"|"SELL"|"HOLD", '
+        '"confianca": 0-100, "motivo": "ate 12 palavras"}\n'
+        f"Ativo {evento.get('ativo')} | cenario {evento.get('acao')} | "
+        f"entrada {evento.get('entry'):g} | stop/invalidacao "
+        f"{evento.get('stop'):g} | alvos {evento.get('tp1'):g}/"
+        f"{evento.get('tp2'):g} | preco do evento "
+        f"{evento.get('preco_evento'):g} | gatilho {evento.get('modo')} | "
+        f"{evento.get('motivo')} | CVD delta {evento.get('cvd_delta')}"
+    )
+
+
+def interpretar_resposta_local_evento(texto, evento):
+    """Le a classificacao curta da local. Direcao contraria, HOLD,
+    confianca baixa ou JSON quebrado = candidato morto. A local sugere,
+    nunca dispara."""
+    try:
+        dados = _json.loads(str(texto or "").strip())
+    except Exception:
+        return {"aprovado": False, "motivo": "resposta local fora do JSON curto"}
+    if not isinstance(dados, dict):
+        return {"aprovado": False, "motivo": "resposta local nao e objeto"}
+    direcao = str(dados.get("direcao") or "").upper()
+    try:
+        confianca = float(dados.get("confianca") or 0)
+    except (TypeError, ValueError):
+        confianca = 0.0
+    motivo = str(dados.get("motivo") or "")[:120]
+    if not dados.get("candidato"):
+        return {"aprovado": False, "confianca": confianca,
+                "motivo": f"local recusou o candidato: {motivo}"}
+    if direcao != evento.get("acao"):
+        return {"aprovado": False, "confianca": confianca,
+                "motivo": f"local leu {direcao or 'nada'} contra o cenario "
+                          f"{evento.get('acao')}; candidato morto"}
+    if confianca < LOCAL_EVENTO_CONFIANCA_MINIMA:
+        return {"aprovado": False, "confianca": confianca,
+                "motivo": f"confianca local {confianca:g} abaixo de "
+                          f"{LOCAL_EVENTO_CONFIANCA_MINIMA:g}"}
+    return {"aprovado": True, "confianca": confianca,
+            "motivo": motivo or "local confirmou o cenario"}
+
+
+def incertos_que_congelam(posicoes, conta_id=None, ativo=None):
+    """Incertos LIVE da conta/ativo que podem congelar entrada nova.
+
+    Replay, extrato importado e registro excluido/substituido sao
+    historico: nao podem travar o motor live para sempre. Em 21/12,
+    13 incertos de replay somavam aos 34 live e o gate contava 47.
+    """
+    raiz = str(ativo or "").upper()
+    saida = []
+    for p in posicoes or []:
+        if not isinstance(p, dict):
+            continue
+        if not (p.get("execucao_incerta") or p.get("desfecho_incerto")):
+            continue
+        if conta_id is not None and p.get("conta_id") not in (None, conta_id):
+            continue
+        if str(p.get("ambiente") or "").lower() == "replay":
+            continue
+        if p.get("origem") == "EXTRATO":
+            continue
+        if p.get("status") in ("EXCLUIDA", "SUBSTITUIDA"):
+            continue
+        if raiz and str(p.get("ativo") or "").upper() != raiz:
+            continue
+        saida.append(p)
+    return saida

@@ -65,7 +65,7 @@ def _imagem_de_teste():
 class _Ollama(BaseHTTPRequestHandler):
     """O Ollama de mentira. Guarda o que recebeu, para o teste conferir."""
 
-    modelos = ["qwen2.5vl:7b"]
+    modelos = ["qwen3-vl:8b-instruct"]
     resposta = '{"asset_symbol": "MESU6"}'
     status_generate = 200
     recebido = {}
@@ -125,7 +125,7 @@ class BaseComOllamaFalso(unittest.TestCase):
         cls.servidor.server_close()
 
     def setUp(self):
-        _Ollama.modelos = ["qwen2.5vl:7b"]
+        _Ollama.modelos = ["qwen3-vl:8b-instruct"]
         _Ollama.resposta = json.dumps({
             "asset_symbol": "MESU6", "current_price": 7784.0,
             "market_analysis": "estrutura de alta", "confluence_factors": ["FVG"],
@@ -148,7 +148,10 @@ class BaseComOllamaFalso(unittest.TestCase):
              "_b64_da_imagem", "_MARCAS_DE_VISAO",
              "tem_modelo_de_visao", "modelo_de_visao_instalado",
              "CHAVES_DA_ANALISE", "_CONTRATO_JSON_LOCAL",
-             "prompt_para_visao_local", "analise_local_valida",
+             "prompt_para_visao_local", "remover_segredos_do_prompt",
+             "valores_vivos_ia_local", "_ler_json_para_prompt", "_compacto_prompt_local",
+             "selecao_memoria_ia_local", "montar_prompt_ia_local",
+             "analise_local_valida",
              "analisar_grafico_local", "_num_gb_de_ram", "ia_local_no_ar",
              "_keep_alive_do_ciclo"],
             stubs={"requests": requests, "base64": base64, "BytesIO": BytesIO,

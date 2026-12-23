@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Pacote de correção 22/12/2026 — funções puras.
+
+Nascido das auditorias de 18 a 22/12: regras Apex eram catálogo, o
+drawdown interno media o dia no diário e não a conta, o Auto Trail saía
+sem confirmação, a faixa de stop dinâmica nunca apertava, o trail
+Blindagem ignorava o ruído, stop curto virava lote grande, virada
+liquidava no pior ponto, contexto frágil era tratado como firme e o
+diário tinha fantasma.
+
+Regra de coerência de timeframe (Josevan, 22/12 22:35): análise, ATR,
+faixa de stop, distância de trail, validade e tamanho na escala do
+timeframe do gatilho. Contexto maior só filtra direção. Sem ATR fresco
+do timeframe do gatilho, não dimensionar com ATR de outro timeframe.
+
+Tudo aqui é puro e testável sem Chrome, sem corretora e sem mercado.
+Quem chama decide o que fazer com o veredito; este módulo não envia,
+não cancela e não toca em posição nenhuma.
+"""
+import math
+import re
+import time
+
+try:
+    from perfis_apex import obter_perfil_apex, risco_trade_usd
+except Exception:  # pragma: no cover
+    obter_perfil_apex = None
+    risco_trade_usd = None
+
+VALIDADE_FOLEGO_S = 600
+VALIDADE_ATR_S = 600
+
+
+def _f(v, padrao=None):
+    try:
+        if v is None or v == "":
+            return padrao
+        return float(v)
+    except (TypeError, ValueError):
+        return padrao
+
+
+# ----------------------------------------------------------------------
+# 2) Perfil Apex como TETO
+# ----------------------------------------------------------------------
+_RAIZES_MICRO = ("MES", "MNQ", "MYM", "M2K", "MGC", "MCL", "MBT")
+
+
+def eh_micro(ativo):
+    s = str(ativo or "").upper()
+    return any(s.startswith(r) for r in _RAIZES_MICRO)
+
+
+def tetos_do_perfil(plano, ativo=None):
+    """Tetos duros do perfil Apex do plano, ou None sem perfil.
+
+    Edição acima do teto não passa: quem dimensiona usa o MENOR entre
+    plano e perfil em risco, contratos e limite diário.
+    """
+    pid = (plano or {}).get("perfil_apex")
+    if not pid or obter_perfil_apex is None:
+        return None
+    perfil = obter_perfil_apex(pid)
+    if not perfil:
+        return None
+    cons = None
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*%", str(perfil.get("consistencia") or ""))
+    if m:
+        cons = float(m.group(1).replace(",", ".")) / 100.0
+    return {
+        "perfil_id": pid,
+        "risco_trade_usd": float(risco_trade_usd(perfil)),
+        "max_contratos": int(perfil["max_micro"] if eh_micro(ativo or "MES")
+                             else perfil["max_mini"]),
+        "limite_diario": _f(perfil.get("limite_diario")),
+        "drawdown": _f(perfil.get("drawdown")),
+        "capital": _f(perfil.get("capital")),
+        "piso_inicial": _f(perfil.get("piso_inicial")),
+        "consistencia_pct": cons,
+    }
+
+
+# ----------------------------------------------------------------------
+# 1) Fôlego real da conta
+# ----------------------------------------------------------------------
+def folego_real(plano, agora=None):
+    """Fôlego até o piso, de leitura confiável — ou (None, motivo).
+
+    Fontes aceitas, nesta ordem:
+    1. trailing_restante_plataforma (campo TR. REBAIXAMENTO lido da tela)
+    2. capital_plataforma - piso_plataforma (piso lido ou digitado)
+    3. capital_plataforma - (pico_plataforma - drawdown do perfil),
+       com piso travado em capital + 100 nas PA
+    Leitura com carimbo velho (>600s) não vale. Sem fonte, None:
+    dimensionar sobre drawdown interno do dia é o defeito auditado.
+    """
+    plano = plano or {}
+    agora = time.time() if agora is None else float(agora)
+    ts = _f(plano.get("folego_ts"))
+    if ts is not None and (agora - ts) > VALIDADE_FOLEGO_S:
+        return None, "leitura de fôlego vencida (mais de 10 min)"
+    trailing = _f(plano.get("trailing_restante_plataforma"))
+    if trailing is not None and trailing >= 0:
+        return trailing, "trailing restante lido da plataforma"
+    capital = _f(plano.get("capital_plataforma"))
+    piso = _f(plano.get("piso_plataforma"))
+    if capital is not None and piso is not None:
+        return max(0.0, capital - piso), "CAPITAL menos piso da plataforma"
+    pico = _f(plano.get("pico_plataforma"))
+    tetos = tetos_do_perfil(plano)
+    dd = (tetos or {}).get("drawdown") or _f(plano.get("drawdown_maximo"))
+    if capital is not None and pico is not None and dd:
+        piso_calc = pico - dd
+        cap = (tetos or {}).get("capital")
+        if cap:
+            piso_calc = min(piso_calc, cap + 100.0)
+        return max(0.0, capital - piso_calc), "CAPITAL menos piso trailing calculado do pico"
+    return None, ("sem leitura confiável de CAPITAL/piso/trailing da "
+                  "plataforma — não dimensiono sobre drawdown interno do dia")
+
+
+def limite_diario_restante(tetos, realizado_dia, aberto=0.0):
+    if not tetos or tetos.get("limite_diario") is None:
+        return None
+    perda = -min(0.0, (_f(realizado_dia, 0.0) or 0.0) + (_f(aberto, 0.0) or 0.0))
+    return max(0.0, tetos["limite_diario"] - perda)
+
+
+def consistencia_ok(lucros_por_dia, pct):
+    """Melhor dia não pode passar de pct do lucro do ciclo."""
+    if not pct:
+        return True, None
+    dias = [float(x) for x in (lucros_por_dia or [])]
+    total = sum(dias)
+    if total <= 0 or not dias:
+        return True, None
+    melhor = max(dias)
+    if melhor > pct * total:
+        return False, (f"consistência: melhor dia US${melhor:,.2f} é "
+                       f"{melhor/total:.0%} do lucro do ciclo "
+                       f"(US${total:,.2f}), acima dos {pct:.0%} do perfil")
+    return True, None
+
+
+# ----------------------------------------------------------------------
+# 5/6) Volatilidade: faixa simétrica, múltiplo no gate, fator de risco
+# ----------------------------------------------------------------------
+def faixa_stop_simetrica(fixa, atr_pts, tick):
+    """Faixa (mín,máx) em ticks adaptada dos DOIS lados ao ATR do gatilho.
+
+    Piso = máx(fixo, 0,8×ATR) com teto de 75% do máximo fixo.
+    Teto desce com ATR baixo: mín(máximo fixo, 2,5×ATR), nunca abaixo
+    de 30 ticks (ou do máximo fixo, se ele for menor). ATR alto pode
+    alargar o teto até 2× o fixo. Sem ATR, devolve a fixa.
+    """
+    if not fixa:
+        return None
+    lo_fix, hi_fix = int(fixa[0]), int(fixa[1])
+    atr = _f(atr_pts)
+    tick = _f(tick)
+    if not atr or atr <= 0 or not tick or tick <= 0:
+        return (lo_fix, hi_fix)
+    atr_ticks = atr / tick
+    if atr_ticks > hi_fix * 3.0:  # fita misturada, não mercado
+        return (lo_fix, hi_fix)
+    piso = max(lo_fix, min(int(math.ceil(0.8 * atr_ticks)),
+                           int(round(hi_fix * 0.75))))
+    teto_atr = int(math.floor(2.5 * atr_ticks))
+    if teto_atr <= hi_fix:
+        teto = max(min(30, hi_fix), teto_atr)
+    else:
+        teto = min(hi_fix * 2, teto_atr)
+    teto = max(teto, piso + 1)
+    return (piso, teto)
+
+
+def multiplo_atr_ok(stop_ticks, atr_pts, tick, minimo=0.8, maximo=2.5):
+    """Gate de múltiplo: stop entre 0,8 e 2,5× o ATR do gatilho."""
+    atr = _f(atr_pts)
+    tick = _f(tick)
+    stop = _f(stop_ticks)
+    if not atr or atr <= 0 or not tick or tick <= 0 or stop is None:
+        return None, None  # sem ATR do gatilho, quem chama decide (não chuta)
+    mult = stop / (atr / tick)
+    return (minimo <= mult <= maximo), round(mult, 2)
+
+
+def fator_volatilidade(atr_pts, atr_referencia_pts):
+    """ATR alto reduz risco em dólar: fator entre 0,5 e 1,0."""
+    atr, ref = _f(atr_pts), _f(atr_referencia_pts)
+    if not atr or atr <= 0 or not ref or ref <= 0:
+        return 1.0
+    return max(0.5, min(1.0, ref / atr))
+
+
+def atr_do_gatilho(atr_por_ativo_tf, chave, timeframe_segundos, agora=None):
+    """ATR fresco SÓ do timeframe do gatilho. Outro timeframe não serve."""
+    if not timeframe_segundos:
+        return None
+    reg = (atr_por_ativo_tf or {}).get((chave, timeframe_segundos))
+    if not isinstance(reg, dict):
+        return None
+    atr, ts = _f(reg.get("atr")), _f(reg.get("ts"))
+    agora = time.time() if agora is None else float(agora)
+    if not atr or atr <= 0 or not ts or (agora - ts) > VALIDADE_ATR_S:
+        return None
+    return atr
+
+
+# ----------------------------------------------------------------------
+# 4) Trail com piso de ruído
+# ----------------------------------------------------------------------
+def distancia_trail_com_ruido(distancia_ticks, ruido_ticks):
+    """Distância do trail nunca menor que 0,8× o ruído (ATR do gatilho)."""
+    dist = int(distancia_ticks or 0)
+    ruido = _f(ruido_ticks)
+    if ruido and ruido > 0:
+        dist = max(dist, int(math.ceil(0.8 * ruido)))
+    return dist
+
+
+# ----------------------------------------------------------------------
+# 7) Custo para virada liquidar posição
+# ----------------------------------------------------------------------
+def virada_pode_liquidar(probabilidade, prob_minima, margem,
+                         confirmacoes=0, fechamento_candle=False,
+                         pnl_aberto_r=None):
+    """Liquidar posição por virada exige mais que trocar sugestão.
+
+    Probabilidade pelo menos piso+margem+10, fechamento de candle do
+    timeframe do gatilho e 2 confirmações seguidas — ou posição já a
+    -0,8R ou pior, onde sair é gestão de stop, não virada fraca.
+    """
+    p, base, m = _f(probabilidade, 0) or 0, _f(prob_minima, 0) or 0, _f(margem, 0) or 0
+    if pnl_aberto_r is not None and float(pnl_aberto_r) <= -0.8:
+        return True, "posição a -0,8R ou pior: sair é gestão, não virada"
+    if p < base + m + 10:
+        return False, (f"virada fraca ({p:.0f}% < {base + m + 10:.0f}%): "
+                       "não liquida posição no pior ponto")
+    if not fechamento_candle:
+        return False, "virada sem fechamento de candle do gatilho: não liquida"
+    if int(confirmacoes or 0) < 2:
+        return False, "virada com menos de 2 confirmações seguidas: não liquida"
+    return True, "virada forte confirmada"
+
+
+# ----------------------------------------------------------------------
+# 8) Selo de qualidade de contexto
+# ----------------------------------------------------------------------
+def selo_qualidade_contexto(timeframe_confirmado=True, obstrucao=False,
+                            janela_minimizada=False, modelo_local=False,
+                            modelo_degradado=False, probabilidade=None,
+                            probabilidade_calibrada=False):
+    """(pode_ordem, probabilidade_ajustada, motivos).
+
+    Obstrução, janela minimizada ou timeframe não confirmado: leitura
+    não operável. Modelo local/degradado rebaixa a probabilidade para
+    no máximo 70. Sem calibração, teto de 85 — probabilidade de 98%
+    em série era enfeite, não medida.
+    """
+    motivos = []
+    pode = True
+    if not timeframe_confirmado:
+        pode = False
+        motivos.append("timeframe não confirmado")
+    if obstrucao:
+        pode = False
+        motivos.append("obstrução visual sobre o gráfico")
+    if janela_minimizada:
+        pode = False
+        motivos.append("janela minimizada, leitura não renderiza")
+    prob = _f(probabilidade)
+    if prob is not None:
+        if modelo_local or modelo_degradado:
+            if prob > 70:
+                motivos.append("modelo local/degradado: probabilidade rebaixada a 70%")
+            prob = min(prob, 70.0)
+        if not probabilidade_calibrada and prob > 85:
+            motivos.append("probabilidade sem calibração: teto de 85%")
+            prob = 85.0
+    return pode, prob, motivos
+
+
+# ----------------------------------------------------------------------
+# 9) Reconciliação por extrato/IDs, diário sem fantasma
+# ----------------------------------------------------------------------
+def reconciliar_por_ids(posicoes, execucoes):
+    """Casa diário com extrato pelo ID da ordem.
+
+    Devolve (posicoes_marcadas, divergencias). Fechada no diário sem
+    execução correspondente no extrato vira divergente e o pnl deixa
+    de contar como fato (pnl_final=None, desfecho_incerto=True) —
+    fantasma de 18/12 (+US$4.015 sem ordem executada) não se repete.
+    Execução do extrato sem registro no diário entra como divergência
+    para conferência, nunca como lucro inventado.
+    """
+    ids_extrato = {}
+    for e in execucoes or []:
+        oid = str(e.get("id") or "").lstrip("#")
+        if oid:
+            ids_extrato[oid] = e
+    divergencias = []
+    marcadas = []
+    ids_diario = set()
+    for pos in posicoes or []:
+        p = dict(pos)
+        oid = str(p.get("ordem_id") or p.get("id_ordem") or "").lstrip("#")
+        if oid:
+            ids_diario.add(oid)
+        if p.get("status") == "FECHADA" and p.get("enviada_plataforma"):
+            if not oid or oid not in ids_extrato:
+                p["divergente_extrato"] = True
+                p["desfecho_incerto"] = True
+                p["pnl_final"] = None
+                divergencias.append(
+                    f"diário fechou {p.get('ativo')} sem execução no "
+                    f"extrato (id {oid or 'ausente'}): pnl anulado")
+            elif ids_extrato[oid].get("estado") == "rejeitada":
+                p["divergente_extrato"] = True
+                p["desfecho_incerto"] = True
+                p["pnl_final"] = None
+                divergencias.append(
+                    f"ordem {oid} rejeitada na plataforma mas fechada "
+                    "no diário: pnl anulado")
+        marcadas.append(p)
+    for oid, e in ids_extrato.items():
+        if oid not in ids_diario and e.get("estado") == "executada":
+            divergencias.append(
+                f"execução {oid} no extrato sem registro no diário: conferir")
+    return marcadas, divergencias
+
+
+def performance_sem_fantasma(registros):
+    """Performance só conta registro com execução provada.
+
+    Registro sem ordem_id e sem flag de execução confirmada é
+    hipotético: fica fora do resultado real.
+    """
+    reais, hipoteticos = [], []
+    for r in registros or []:
+        if r.get("ordem_id") or r.get("execucao_confirmada"):
+            reais.append(r)
+        else:
+            hipoteticos.append(r)
+    return reais, hipoteticos

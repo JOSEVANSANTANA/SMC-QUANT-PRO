@@ -442,7 +442,12 @@ class ConfluenceMatrix:
             score += 5
 
         score_final = max(0, min(100, score))
-        aprovado = score_final >= 80 and not any(a.startswith("BLOQUEIO") or a.startswith("ALERTA") for a in alertas)
+        # 22/12, ordem do Josevan para soltar: ALERTA de compressao sem
+        # sweep ja custa -20 na nota; se mesmo assim a confluencia fecha
+        # >=80, ela passa. Antes o ALERTA vetava ate nota 80/80 e matou
+        # 60 leituras da madrugada. BLOQUEIO (noticia/contra tendencia
+        # forte) continua vetando.
+        aprovado = score_final >= 80 and not any(a.startswith("BLOQUEIO") for a in alertas)
         if not aprovado and not alertas:
             alertas.append(f"ALERTA: Confluência institucional insuficiente ({score_final}/80).")
 

@@ -54,6 +54,14 @@ from perfis_apex import (
     SEM_PERFIL_APEX, listar_perfis_apex, aplicar_perfil_apex,
     rotulo_perfil_apex, modo_execucao_e_sugestao,
 )
+try:
+    import pacote_correcao as _pacote
+    from pacote_correcao import (tetos_do_perfil, folego_real,
+        faixa_stop_simetrica, multiplo_atr_ok, fator_volatilidade,
+        atr_do_gatilho, virada_pode_liquidar, selo_qualidade_contexto,
+        reconciliar_por_ids, performance_sem_fantasma)
+except Exception:
+    _pacote = None
 
 SISTEMA = plataforma.SISTEMA
 E_MACOS = plataforma.E_MACOS
@@ -253,6 +261,30 @@ except Exception as _e_tp:
     calcular_plano_parciais_e_runner = None
     calibrar_setup_para_orcamento_e_execucao_real = None
     verificar_pausa_anti_violina_pos_stop = None
+
+try:
+    from preditivo import (MaquinaCenario, avaliar_distancia,
+                           calibrar_probabilidade, gatilho_tatico,
+                           tentativas_do_dia, incertos_que_congelam, criar_evento_candidato,
+                           validar_evento, FilaEventoUnico,
+                           OrcamentoGeminiEvento, prompt_curto_evento,
+                           interpretar_resposta_local_evento)
+except Exception:
+    MaquinaCenario = None
+    avaliar_distancia = calibrar_probabilidade = None
+    gatilho_tatico = tentativas_do_dia = incertos_que_congelam = None
+    criar_evento_candidato = validar_evento = None
+    FilaEventoUnico = OrcamentoGeminiEvento = None
+    prompt_curto_evento = interpretar_resposta_local_evento = None
+
+try:
+    from timeframe_grafico import (parse_timeframe_manual,
+                                   rotulo_timeframe, rotulos_timeframes,
+                                   texto_timeframe_detectado,
+                                   papel_por_tempo)
+except Exception:
+    parse_timeframe_manual = rotulo_timeframe = None
+    rotulos_timeframes = texto_timeframe_detectado = papel_por_tempo = None
 
 try:
     from agent_monitor import AgenteAutocorretivoInstitucional
@@ -527,6 +559,64 @@ LICOES_FILE = os.path.join(pasta_dados_usuario(), "licoes_trader.json")
 # É o que permite perguntar no chat "olha o gráfico agora" e ela ver de fato a
 # MESMA imagem que gerou a sugestão — sem você precisar tirar print à mão.
 ULTIMO_PRINT_FILE = os.path.join(pasta_dados_usuario(), "ultimo_print.png")
+
+# LOG DO APP EM ARQUIVO (20/12, Windows): ate aqui o log vivia so na caixa
+# de texto da janela; fechar o programa apagava a prova do que ele fez e
+# diagnosticar de fora (SSH/Runner) era cego. Agora cada linha do log tambem
+# vai para logs/app.log na pasta de dados, com hora, rotacao por tamanho
+# (5 MB, guarda 3) e dedupe de repeticao identica em 120 s (com contador),
+# para aviso oscilante nao virar spam nem encher o disco. Falha ao gravar
+# NUNCA derruba o app: log e prova, nao e trava do motor.
+LOG_APP_DIR = os.path.join(pasta_dados_usuario(), "logs")
+LOG_APP_FILE = os.path.join(LOG_APP_DIR, "app.log")
+LOG_APP_MAX_BYTES = 5 * 1024 * 1024
+LOG_APP_GUARDAR = 3
+LOG_APP_DEDUPE_SEG = 120
+_trava_log_app = threading.Lock()
+_log_app_ultima = {"msg": None, "quando": 0.0, "repetidas": 0}
+
+def _rotacionar_log_app():
+    try:
+        if os.path.getsize(LOG_APP_FILE) < LOG_APP_MAX_BYTES:
+            return
+    except OSError:
+        return
+    for i in range(LOG_APP_GUARDAR, 0, -1):
+        origem = LOG_APP_FILE if i == 1 else f"{LOG_APP_FILE}.{i - 1}"
+        destino = f"{LOG_APP_FILE}.{i}"
+        try:
+            if os.path.exists(destino):
+                os.remove(destino)
+            if os.path.exists(origem):
+                os.rename(origem, destino)
+        except OSError:
+            pass
+
+def gravar_log_app(msg):
+    """Uma linha do log do app no arquivo persistente. Nunca levanta."""
+    try:
+        texto = str(msg).rstrip("\n")
+        agora = time.time()
+        with _trava_log_app:
+            if (texto == _log_app_ultima["msg"]
+                    and agora - _log_app_ultima["quando"] < LOG_APP_DEDUPE_SEG):
+                # Janela FIXA desde a ultima linha GRAVADA: atualizar o
+                # relogio a cada repeticao suprimiria heartbeat para sempre.
+                _log_app_ultima["repetidas"] += 1
+                return
+            repetidas = _log_app_ultima["repetidas"]
+            _log_app_ultima.update(msg=texto, quando=agora, repetidas=0)
+            os.makedirs(LOG_APP_DIR, exist_ok=True)
+            _rotacionar_log_app()
+            carimbo = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with open(LOG_APP_FILE, "a", encoding="utf-8") as fh:
+                if repetidas:
+                    fh.write(f"{carimbo} [linha anterior repetiu "
+                             f"{repetidas}x, suprimida]\n")
+                fh.write(f"{carimbo} {texto}\n")
+    except Exception:
+        pass
+
 
 # ====================================================================
 # DIÁRIO TÉCNICO — O QUE O MOTOR FEZ, EM FORMA DE DADO
@@ -874,7 +964,7 @@ def _ler_json_cache(caminho):
     if entrada and entrada[0] == assinatura:
         return entrada[1]
     try:
-        with open(caminho, "r", encoding="utf-8") as f:
+        with open(caminho, "r", encoding="utf-8-sig") as f:
             dados = json.load(f)
     except Exception:
         return None
@@ -901,9 +991,29 @@ def salvar_config(dados: dict, substituir: bool = False):
     por exemplo) — com o merge, uma chave apagada voltaria na próxima leitura."""
     atual = dict(dados) if substituir else carregar_config()
     if not substituir:
-        atual.update(dados)
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        # Merge PROFUNDO: uma instancia com config parcial (ou uma segunda
+        # instancia aberta) nao pode apagar provedores, tradovate, nome da
+        # conta nem campos do plano ao salvar so um pedaco. Em 21/12 o
+        # config caiu de 3747 para 1481 bytes e a conta virou "Conta 1".
+        def _mesclar(base, novo):
+            if isinstance(base, dict) and isinstance(novo, dict):
+                saida = dict(base)
+                for chave, valor in novo.items():
+                    saida[chave] = _mesclar(saida.get(chave), valor)
+                return saida
+            if isinstance(base, list) and isinstance(novo, list):
+                # Contas casam pelo id; o resto da lista nova manda.
+                if base and novo and all(isinstance(x, dict) and x.get("id")
+                                         for x in base + novo):
+                    por_id = {x["id"]: x for x in base}
+                    return [_mesclar(por_id.get(x["id"], {}), x) for x in novo]
+                return novo
+            return novo
+        atual = _mesclar(atual, dados)
+    _tmp = CONFIG_FILE + ".tmp"
+    with open(_tmp, "w", encoding="utf-8") as f:
         json.dump(atual, f, ensure_ascii=False, indent=2)
+    os.replace(_tmp, CONFIG_FILE)
     _cache_json.pop(CONFIG_FILE, None)   # força releitura na próxima consulta
 
 # --------------------------------------------------------------------
@@ -1856,9 +1966,25 @@ MODELO_LOCAL_LEVE = "qwen2.5:3b"
 # O MODELO QUE ENXERGA. Sem ele, a IA local não serve para o motor: qwen2.5
 # é modelo de TEXTO e não vê imagem nenhuma — foi por isso que, com a Gemini
 # fora do ar, o ciclo morria inteiro mesmo com a IA local instalada e no ar.
-# qwen2.5vl é a versão com visão do mesmo modelo, e lê gráfico razoavelmente.
-MODELO_VISAO_LOCAL = "qwen2.5vl:7b"
+# 21/12/2026: o padrao e o qwen3-vl:8b-instruct, instalado e provado
+# nesta maquina (arquivos no disco D, visao e memoria testadas, VRAM
+# 7,66 de 8,19 GB com contexto de 8k). O qwen2.5vl:7b fica como
+# reserva reconhecida se estiver instalado; o leve segue para maquina
+# apertada de RAM.
+MODELO_VISAO_LOCAL = "qwen3-vl:8b-instruct"
 MODELO_VISAO_LOCAL_LEVE = "qwen2.5vl:3b"
+MODELO_VISAO_LOCAL_RESERVA = "qwen2.5vl:7b"
+# Contexto fixo da leitura local: 8k e o desenho que cabe na RTX 3070
+# de 8 GB junto com a imagem; 16k estouraria o KV cache na VRAM.
+NUM_CTX_VISAO_LOCAL = 8192
+NUM_PREDICT_VISAO_LOCAL = 700
+# Prazo largo de proposito: carga fria do HDD passou de 32s na prova,
+# leitura quente cerca de 17s. 420s cobre a carga sem travar alem do
+# desenho existente (ela so entra quando Gemini e OpenRouter ja cairam).
+TIMEOUT_VISAO_LOCAL = 420
+# Orcamento de caracteres do prompt em camadas (cerca de 4 mil tokens;
+# imagem cerca de 1,1 mil e resposta ate 700 cabem nos 8k).
+ORCAMENTO_CHARS_PROMPT_LOCAL = 16000
 
 
 def modelo_visao_recomendado(ram_gb=_RAM_NAO_INFORMADA):
@@ -1982,9 +2108,18 @@ def tem_modelo_de_visao(instalados):
 
 
 def modelo_de_visao_instalado(instalados):
-    """O NOME do modelo de visão baixado, ou None."""
-    for m in (instalados or []):
-        n = str(m).lower()
+    """O NOME do modelo de visão baixado, ou None.
+
+    Preferencia explicita: o padrao provado (qwen3-vl:8b-instruct) ganha
+    de qualquer outro modelo de visao que esteja instalado ao lado; depois
+    o leve e a reserva conhecida; so entao o primeiro que enxerga."""
+    lista = [str(m) for m in (instalados or [])]
+    for preferido in (MODELO_VISAO_LOCAL, MODELO_VISAO_LOCAL_LEVE,
+                      MODELO_VISAO_LOCAL_RESERVA):
+        if preferido in lista:
+            return preferido
+    for m in lista:
+        n = m.lower()
         if any(marca in n for marca in _MARCAS_DE_VISAO):
             return m
     return None
@@ -2024,6 +2159,285 @@ def prompt_para_visao_local(prompt):
 
     Função PURA, para poder ser conferida sem subir modelo nenhum."""
     return (prompt or "") + _CONTRATO_JSON_LOCAL
+
+# =====================================================================
+# PROMPT EM CAMADAS DA IA LOCAL (21/12/2026, ordem do Josevan)
+# =====================================================================
+# A IA local e o TERCEIRO degrau (Gemini, OpenRouter, local) e nao pode
+# nascer burra: recebe o inventario completo do que a Tiger sabe, em
+# camadas que cabem no contexto de 8k junto com a imagem:
+#   1. nucleo fixo (regras, metodologia, constantes criticas, licoes de
+#      comportamento, cancelamento original, motor independente);
+#   2. valores vivos lidos da configuracao real a cada chamada (conta,
+#      perfil, risco, limites), nunca decorados em texto velho;
+#   3. selecao relevante de memoria, padroes, estudos e performance por
+#      cenario, com o historico bruto consultavel por recorte nos arquivos;
+#   4. o pedido do ciclo, o mesmo que vai para Gemini e OpenRouter.
+# Unico limite inegociavel: segredo nao entra. Chave, senha, token e
+# licenca nunca vao para prompt nenhum, nem local; a remocao abaixo e
+# aplicada ao prompt inteiro montado, com teste provando a ausencia.
+_PADROES_SEGREDO_PROMPT = (
+    r"sk-or-v1-[0-9a-fA-F]{16,}",
+    r"sk-[A-Za-z0-9_\-]{20,}",
+    r"AIza[0-9A-Za-z_\-]{20,}",
+    r"gh[pousr]_[A-Za-z0-9]{20,}",
+    r"(?i)(api[_-]?key|chave|senha|password|token|licenca|licença|secret)"
+    r"\s*[:=]\s*\S+",
+    r"(?i)\b(chave_openrouter_enc|gemini_api_key_enc|licenca\.json)\b\s*[:=]?\s*\S*",
+)
+
+
+def remover_segredos_do_prompt(texto):
+    """Apaga qualquer segredo que tenha vazado para dentro do prompt.
+
+    Funcao PURA. A camada de valores vivos ja nasce por lista branca, sem
+    campo de chave; isto aqui e a segunda tranca, sobre o texto inteiro,
+    porque historico e chat sao texto livre e podem citar o que nao devem."""
+    saida = str(texto or "")
+    for padrao in _PADROES_SEGREDO_PROMPT:
+        saida = re.sub(padrao, "[SEGREDO REMOVIDO]", saida)
+    return saida
+
+
+NUCLEO_IA_LOCAL_TIGER = (
+    "VOCE E A IA LOCAL DE VISAO DA TIGER (SMC QUANT PRO) DO JOSEVAN. "
+    "Terceiro degrau da cadeia: Gemini, depois OpenRouter visao, depois voce. "
+    "Nunca invente numero, preco, texto ou suposicao; se nao ler, diga que nao leu. "
+    "Dimensionamento, risco e execucao sao codigo deterministico, nunca seus: voce le "
+    "cenario (vies, entrada, stop, alvos, confluencias), nao sugere contratos nem risco em dolar.\n"
+    "CONTRATO: leia o ticker no grafico. MES vale US$5 por ponto, tick 0,25. MNQ nao autorizado. "
+    "Timeframe e detectado na aba a cada ciclo (30s, 2,5m, 5m, 15m); maior tempo e contexto, menor e gatilho, nome da janela nao define papel. Ciclo estrategico de "
+    "5 minutos, loop tatico deterministico a cada 2s entre ciclos (fita/CVD, sweep com reclaim, "
+    "rejeicao na zona; rompimento sem reteste nao confirma).\n"
+    "MOTOR: decisao unica por ativo (tempo maior arma cenario sem ordenar, leitura contraria registra "
+    "contradicao sem ordenar, registro incerto congela novas entradas, validade por invalidacao com "
+    "teto de 45min). Pendente de pullback so nasce perto da zona, teto max(1,5, min(3,0, 0,35 x ATR)); "
+    "longe arma sem ordem; preco que passou nao e perseguido; MAX_DISTANCIA_ENTRADA_R=3,0. "
+    "Probabilidade calibrada: bonus de aprendizado max +3, teto 92, penalidades por distancia, "
+    "contradicao e expiracoes recentes. Freio diario conta tentativas incluindo canceladas e expiradas. "
+    "Cota Gemini: max 2 modelos livres por ciclo, cooldown cota 900s, sobrecarga 120s, modelo em "
+    "cooldown nao e tentado.\n"
+    "CANCELAMENTO: ordem cancela pelo botao Sair em Mkt & Cxl da Tradovate, do jeito original que "
+    "funcionava. Nao invente rota nova de cancelamento. Parciais reais: TP1 mais runner, Auto Trail so "
+    "no runner, parcial com stop simples, RR combinado minimo 2R no envio.\n"
+    "MOTOR INDEPENDENTE: ninguem bloqueia a Tiger. Conferencia de captura, conta, CAPITAL e WhatsApp e "
+    "informacao para o Josevan decidir, nunca trava. Nunca reinicie, mude horario ou toque licenca de "
+    "motor preparado sem ordem expressa dele naquele momento. Tradovate so no Chrome local dele, nunca "
+    "nuvem, mesmas duas abas.\n"
+    "METODOLOGIA SMC/ICT: estrutura BOS/CHoCH/MSS, swings internos x externos, dealing range, Power of 3; "
+    "Order Blocks bullish/bearish, breaker, mitigation, rejection, propulsion, preferir OB de origem nao "
+    "mitigado; FVG, iFVG, BPR, liquidity void; liquidez BSL/SSL, topos/fundos iguais, inducement, "
+    "PDH/PDL, PWH/PWL, turtle soup, judas swing; premium/discount, equilibrio 50%, OTE 61,8-79%; "
+    "killzones Londres, NY AM, NY PM dao mais confianca; divergencia SMT ES/NQ/YM. Indicadores da tela "
+    "sao parte do trabalho: liste todos que ve (VWAP, RSI, MACD, medias, perfil de volume/POC, bandas, "
+    "ATR, delta/footprint/CVD) e use como confluencia. Fluxo de ordens medido confirma entrada dentro do "
+    "vies da estrutura, nunca e motivo principal; delta contra a estrutura e motivo para HOLD.\n"
+    "PERFIS APEX: 25k/50k/100k/150k intraday, eod e PA, 50k-instant; risco por trade 10% do drawdown, "
+    "stop do dia 30% do drawdown, alvo diario 25% da meta, pausa apos 2 stops, cooldown 30min, max 6 "
+    "operacoes/dia. Perfil carrega regras e sugestoes, nunca trava forcada.\n"
+    "MACRO: manchetes RSS de 6 fontes entram como contexto; evento quente (Fed/FOMC/Powell, CPI/PCE/IPCA, "
+    "payroll, PIB/ISM/PMI/varejo, Copom/Selic) nas ultimas 90min desconta 8 pontos de probabilidade. "
+    "Macro corrige a leitura, nunca substitui. Briefing macro das 10h NAO esta plugado na Tiger, decisao "
+    "do Josevan em 21/12: deixar como esta.\n"
+    "STOP: faixa de ticks MES/ES 12 a 60, MNQ/NQ 16 a 80; feedback real MES registrou stop de 24 ticks "
+    "curto demais para MESH7, abaixo de 28 ticks e ruido, entrada mais funda no miolo/50% do OB ou OTE "
+    "para stop entre 28 e 88 ticks ou HOLD.\n"
+    "GEOMETRIA OBRIGATORIA: BUY exige stop < entrada < tp1 <= tp2; SELL exige stop > entrada > tp1 >= tp2. "
+    "Entrada igual a stop ou igual a alvo e geometria invalida: retorne HOLD. RR minimo 2,0 e "
+    "probabilidade minima 55; abaixo disso, HOLD. Compras so em discount, vendas so em premium, "
+    "equilibrio e HOLD.\n"
+    "SEGREDO NUNCA ENTRA: chave de API, senha, token e licenca nunca vao para prompt de modelo nenhum, nem local.\n"
+)
+
+# Campos do plano que podem ir ao prompt. Lista branca: o que nao esta aqui
+# nao entra, mesmo que exista na configuracao.
+_CAMPOS_PLANO_PROMPT = (
+    "margem", "meta_alvo", "drawdown_maximo", "risco_pct", "risco_max_pct",
+    "max_contratos", "rr_minimo", "probabilidade_minima", "min_ticks_stop",
+    "max_operacoes_dia", "max_stops_seguidos", "cooldown_stop_min",
+    "timeframe_min", "perfil_apex", "modo_execucao", "parar_na_meta_diaria",
+    "timeout_acatar_min", "max_posicoes_simultaneas", "max_contratos_expostos",
+)
+
+
+def valores_vivos_ia_local(config=None, plano=None):
+    """Conta, perfil, risco e limites lidos da configuracao REAL agora.
+
+    Nunca decorados: se o Josevan mudar o risco na tela, a proxima leitura
+    local ja recebe o valor novo. Sem config/plano passados, le do disco
+    pelas funcoes do proprio app; qualquer falha vira texto honesto de
+    indisponivel, nunca numero inventado."""
+    if config is None:
+        try:
+            config = carregar_config() or {}
+        except Exception:
+            config = {}
+    if plano is None:
+        try:
+            plano = plano_da_conta_ativa() or {}
+        except Exception:
+            plano = {}
+    config = config if isinstance(config, dict) else {}
+    plano = dict(plano) if isinstance(plano, dict) else {}
+    nome_conta = ""
+    contas = config.get("contas") or []
+    if isinstance(contas, list) and contas:
+        ativa = config.get("conta_ativa")
+        escolhida = None
+        for c in contas:
+            if isinstance(c, dict) and c.get("id") == ativa:
+                escolhida = c
+                break
+        escolhida = escolhida or (contas[0] if isinstance(contas[0], dict) else {})
+        nome_conta = str(escolhida.get("nome") or "")
+        if not plano and isinstance(escolhida.get("plano_trading"), dict):
+            plano = dict(escolhida["plano_trading"])
+    linhas = []
+    if nome_conta:
+        linhas.append(f"conta={nome_conta}")
+    for chave in ("intervalo_minutos", "hora_inicio", "hora_fim"):
+        if config.get(chave) is not None:
+            linhas.append(f"{chave}={config.get(chave)}")
+    for chave in _CAMPOS_PLANO_PROMPT:
+        if plano.get(chave) is not None:
+            linhas.append(f"{chave}={plano.get(chave)}")
+    if not linhas:
+        return "VALORES VIVOS: indisponiveis nesta chamada (config nao lida); nao invente risco nem limite."
+    return ("VALORES VIVOS DA CONFIGURACAO (lidos agora, valem sobre qualquer "
+            "numero citado em memoria antiga): " + "; ".join(linhas))
+
+
+def _ler_json_para_prompt(caminho):
+    try:
+        with open(caminho, encoding="utf-8-sig") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _compacto_prompt_local(valor, limite):
+    try:
+        texto = json.dumps(valor, ensure_ascii=False, default=str)
+    except Exception:
+        texto = str(valor)
+    texto = " ".join(texto.split())
+    return texto[:limite]
+
+
+def selecao_memoria_ia_local(pasta_dados=None, ativo=None, limite=3200):
+    """Recorte relevante de memoria, performance e historico para o cenario.
+
+    O bruto completo continua nos arquivos e e consultavel por este recorte:
+    despejar tudo a cada ciclo estouraria o contexto de 8k e mataria a
+    latencia sem deixar a leitura mais inteligente. Resumo completo das
+    estatisticas sempre entra; detalhe entra por ativo e recencia."""
+    if pasta_dados is None:
+        try:
+            pasta_dados = pasta_dados_usuario()
+        except Exception:
+            pasta_dados = os.path.join(os.environ.get("APPDATA", ""), "SMC_Quant_Pro")
+    raiz_ativo = ""
+    if ativo:
+        raiz_ativo = re.sub(r"[^A-Z]", "", str(ativo).upper())[:3]
+    partes = []
+
+    memoria = _ler_json_para_prompt(os.path.join(pasta_dados, "memoria_evolutiva_real.json"))
+    if isinstance(memoria, dict):
+        if memoria.get("buckets"):
+            partes.append("BUCKETS DE APRENDIZADO: " + _compacto_prompt_local(memoria["buckets"], 1100))
+        if memoria.get("feedback_ciclo_por_ativo"):
+            partes.append("FEEDBACK POR ATIVO: " + _compacto_prompt_local(memoria["feedback_ciclo_por_ativo"], 700))
+        if memoria.get("sombra_ativa"):
+            partes.append("SOMBRA ATIVA: " + _compacto_prompt_local(memoria["sombra_ativa"], 350))
+        if memoria.get("estatisticas_filtros"):
+            partes.append("ESTATISTICAS DE FILTROS: " + _compacto_prompt_local(memoria["estatisticas_filtros"], 350))
+
+    performance = _ler_json_para_prompt(os.path.join(pasta_dados, "performance_db.json"))
+    if isinstance(performance, list) and performance:
+        total = len(performance)
+        wins = sum(1 for p in performance if isinstance(p, dict) and p.get("resultado") == "WIN")
+        losses = sum(1 for p in performance if isinstance(p, dict) and p.get("resultado") == "LOSS")
+        inversoes = sum(1 for p in performance if isinstance(p, dict) and p.get("resultado") == "INVERSAO")
+        partes.append(
+            f"PERFORMANCE DO ROBO: {total} cenarios, {wins} WIN, {losses} LOSS, "
+            f"{inversoes} INVERSAO.")
+        relevantes = [p for p in performance if isinstance(p, dict)
+                      and (not raiz_ativo or raiz_ativo in str(p.get("ativo") or "").upper())]
+        for p in relevantes[-4:]:
+            partes.append(
+                f"- perf {p.get('direcao')} {p.get('ativo')} entrada {p.get('entry')} "
+                f"stop {p.get('stop')} alvo {p.get('alvo')} resultado {p.get('resultado')} "
+                f"R {p.get('r_multiplo')}")
+
+    posicoes = _ler_json_para_prompt(os.path.join(pasta_dados, "positions_db.json"))
+    if isinstance(posicoes, list) and posicoes:
+        contagem = {}
+        for p in posicoes:
+            if isinstance(p, dict):
+                contagem[p.get("status")] = contagem.get(p.get("status"), 0) + 1
+        fechadas = [p for p in posicoes if isinstance(p, dict)
+                    and p.get("status") == "FECHADA" and p.get("pnl_final") is not None]
+        pnl = sum(float(p["pnl_final"]) for p in fechadas) if fechadas else 0.0
+        partes.append(
+            f"DIARIO REAL: {len(posicoes)} registros {contagem}; fechadas "
+            f"{len(fechadas)} PnL total US${pnl:.2f}.")
+        relevantes = [p for p in fechadas
+                      if not raiz_ativo or raiz_ativo in str(p.get("ativo") or "").upper()]
+        for p in relevantes[-4:]:
+            partes.append(
+                f"- real {p.get('direcao')} {p.get('ativo')} entrada {p.get('entry')} "
+                f"PnL US${float(p.get('pnl_final') or 0):.2f} origem {p.get('origem')}")
+
+    sinais = _ler_json_para_prompt(os.path.join(pasta_dados, "signals_log.json"))
+    if isinstance(sinais, list) and sinais:
+        relevantes = [s for s in sinais if isinstance(s, dict)
+                      and (not raiz_ativo or raiz_ativo in str(s.get("ativo") or "").upper())]
+        for s in relevantes[-4:]:
+            partes.append(
+                f"- sinal {s.get('direcao')} {s.get('ativo')} entrada {s.get('entry')} "
+                f"stop {s.get('stop')} tp1 {s.get('tp1')} prob {s.get('probabilidade')} "
+                f"decisao {s.get('decisao')} setup {_compacto_prompt_local(s.get('setup'), 120)}")
+
+    licoes = _ler_json_para_prompt(os.path.join(pasta_dados, "licoes_trader.json"))
+    if isinstance(licoes, list) and licoes:
+        partes.append("LICOES DO TRADER (ordens dele): " +
+                      " | ".join(str(l)[:220] for l in licoes))
+
+    autocorrecao = _ler_json_para_prompt(os.path.join(pasta_dados, "autocorrecao_historico.json"))
+    if isinstance(autocorrecao, list) and autocorrecao:
+        recentes = [a for a in autocorrecao if isinstance(a, dict)][-4:]
+        if recentes:
+            partes.append("AUTOCORRECOES RECENTES: " + " | ".join(
+                f"{a.get('tipo')}: {str(a.get('erro') or '')[:140]}" for a in recentes))
+
+    if not partes:
+        return "MEMORIA SELECIONADA: nenhuma fonte legivel nesta chamada; nao invente historico."
+    texto = "\n".join(partes)
+    return texto[:limite]
+
+
+def montar_prompt_ia_local(prompt_final, config=None, plano=None,
+                           pasta_dados=None, ativo=None):
+    """Prompt em camadas da IA local, dentro do orcamento de 8k.
+
+    O pedido do ciclo e o MESMO da Gemini e da OpenRouter; o que muda e o
+    que vem antes dele: nucleo, valores vivos e memoria selecionada. Se o
+    pedido for maior que o orcamento, preserva cabeca e cauda (contexto do
+    ciclo e roteiro/honestidade) e marca o corte, nunca corta calado."""
+    nucleo = NUCLEO_IA_LOCAL_TIGER
+    vivos = valores_vivos_ia_local(config=config, plano=plano)
+    selecao = selecao_memoria_ia_local(pasta_dados=pasta_dados, ativo=ativo)
+    cabecalho = (nucleo + "\n" + vivos + "\n\nMEMORIA E HISTORICO SELECIONADOS "
+                 "PARA ESTE CENARIO:\n" + selecao +
+                 "\n\n--- PEDIDO DO CICLO (mesmo da Gemini e da OpenRouter) ---\n")
+    pedido = str(prompt_final or "")
+    disponivel = max(1200, ORCAMENTO_CHARS_PROMPT_LOCAL - len(cabecalho))
+    if len(pedido) > disponivel:
+        cabeca = pedido[: int(disponivel * 0.55)]
+        cauda = pedido[-int(disponivel * 0.45):]
+        pedido = cabeca + "\n[... pedido do ciclo recortado para caber no contexto local de 8k ...]\n" + cauda
+    return remover_segredos_do_prompt(cabecalho + pedido)
+
 
 
 def analise_local_valida(bruto):
@@ -2087,8 +2501,10 @@ def _keep_alive_do_ciclo(intervalo_min=None, folga=5):
     return f"{min(intervalo_min + folga, 45)}m"
 
 
-def analisar_grafico_local(imagem_pil, prompt, modelo=None, timeout=420,
-                           keep_alive=None):
+def analisar_grafico_local(imagem_pil, prompt, modelo=None,
+                           timeout=TIMEOUT_VISAO_LOCAL, keep_alive=None,
+                           config=None, plano=None, pasta_dados=None,
+                           ativo=None):
     """Lê o gráfico com o modelo de VISÃO que roda nesta máquina.
 
     Existe porque, em 13/08, TODOS os dez modelos da Gemini devolveram 503 ou
@@ -2126,9 +2542,13 @@ def analisar_grafico_local(imagem_pil, prompt, modelo=None, timeout=420,
                               f"({', '.join(instalados)}) são de texto puro")
             modelo = candidato
         t0 = time.time()
+        prompt_montado = montar_prompt_ia_local(
+            prompt, config=config, plano=plano, pasta_dados=pasta_dados,
+            ativo=ativo)
         r = requests.post(
             "http://localhost:11434/api/generate",
-            json={"model": modelo, "prompt": prompt_para_visao_local(prompt),
+            json={"model": modelo,
+                  "prompt": prompt_para_visao_local(prompt_montado),
                   "images": [_b64_da_imagem(imagem_pil)],
                   "stream": False, "format": "json",
                   # Mantém o modelo na memória ENTRE OS CICLOS. O valor vem do
@@ -2138,7 +2558,9 @@ def analisar_grafico_local(imagem_pil, prompt, modelo=None, timeout=420,
                   # novo e TODA leitura pagava o carregamento do disco. Um
                   # keep_alive menor que o ciclo é o mesmo que nenhum.
                   "keep_alive": keep_alive or _keep_alive_do_ciclo(),
-                  "options": {"temperature": 0.1}},
+                  "options": {"temperature": 0.1,
+                              "num_ctx": NUM_CTX_VISAO_LOCAL,
+                              "num_predict": NUM_PREDICT_VISAO_LOCAL}},
             timeout=timeout)
         gastou = time.time() - t0
         if r.status_code != 200:
@@ -2159,6 +2581,41 @@ def analisar_grafico_local(imagem_pil, prompt, modelo=None, timeout=420,
                       "o modelo de visão")
     except Exception as e:
         return None, f"{type(e).__name__}: {str(e)[:160]}"
+
+
+
+def analisar_evento_local_curto(imagem_pil, evento, timeout=20):
+    """Classificacao curta da IA local por evento (hibrido 21/12).
+
+    Diferente da leitura completa de ciclo: prompt curto, imagem menor,
+    contexto menor e saida curta. Ela sugere, nunca dispara. Devolve
+    (texto, motivo, segundos)."""
+    t0 = time.time()
+    try:
+        instalados = ia_local_no_ar(timeout=3) or []
+        modelo = modelo_de_visao_instalado(instalados)
+        if not modelo:
+            return None, "IA local de visao nao esta no ar", time.time() - t0
+        r = requests.post(
+            "http://localhost:11434/api/generate",
+            json={"model": modelo,
+                  "prompt": prompt_curto_evento(evento),
+                  "images": [_b64_da_imagem(imagem_pil, lado_max=960)],
+                  "stream": False, "format": "json",
+                  "keep_alive": _keep_alive_do_ciclo(),
+                  "options": {"temperature": 0.1, "num_ctx": 2048,
+                              "num_predict": 80}},
+            timeout=timeout)
+        if r.status_code != 200:
+            return None, f"Ollama HTTP {r.status_code}", time.time() - t0
+        texto = ((r.json() or {}).get("response") or "").strip()
+        if not texto:
+            return None, "IA local respondeu vazio no evento", time.time() - t0
+        return texto, "", time.time() - t0
+    except requests.exceptions.Timeout:
+        return None, f"IA local passou de {timeout}s no evento", time.time() - t0
+    except Exception as e:
+        return None, f"{type(e).__name__}: {str(e)[:120]}", time.time() - t0
 
 
 def _num_gb_de_ram():
@@ -3545,7 +4002,8 @@ def avaliar_tamanho_do_stop(entry, stop, asset_symbol, faixa=None, plano=None):
     return True, ticks, None
 
 
-def faixa_de_stop_dinamica(asset_symbol, atr_por_ativo=None, negocios_por_ativo=None, agora=None):
+def faixa_de_stop_dinamica(asset_symbol, atr_por_ativo=None, negocios_por_ativo=None, agora=None,
+                           atr_por_ativo_tf=None, timeframe_segundos=None):
     """Faixa (mín, máx) em ticks adaptada à volatilidade real do dia quando disponível.
 
     Em dias normais/calmos preserva a faixa fixa do contrato (`FAIXA_TICKS_STOP`).
@@ -3565,6 +4023,21 @@ def faixa_de_stop_dinamica(asset_symbol, atr_por_ativo=None, negocios_por_ativo=
     agora_ts = time.time() if agora is None else float(agora)
     vol_pts = None
 
+    if timeframe_segundos:
+        # Coerência de timeframe: ATR só do gatilho, nunca de outro tempo.
+        try:
+            _atr_fn, _faixa_fn = atr_do_gatilho, faixa_stop_simetrica
+        except NameError:
+            try:
+                from pacote_correcao import (atr_do_gatilho as _atr_fn,
+                                             faixa_stop_simetrica as _faixa_fn)
+            except Exception:
+                return fixa
+        _atr_tf = _atr_fn(atr_por_ativo_tf, chave, timeframe_segundos,
+                          agora=agora_ts)
+        if _atr_tf is None:
+            return fixa
+        return _faixa_fn(fixa, _atr_tf, tick)
     reg = (atr_por_ativo or {}).get(chave)
     if isinstance(reg, dict):
         try:
@@ -3575,43 +4048,22 @@ def faixa_de_stop_dinamica(asset_symbol, atr_por_ativo=None, negocios_por_ativo=
         except (TypeError, ValueError):
             vol_pts = None
 
-    # Fallback durante aquecimento (entre 4 e 15 velas fechadas de 5m na fita):
-    # usa mediana das amplitudes fechadas para não travar em 80 ticks em dias extremos.
-    if vol_pts is None and negocios_por_ativo:
-        balde = (negocios_por_ativo or {}).get(chave)
-        if balde:
-            try:
-                candles = agregar_candles(list(balde), minutos=5)
-                fechados = candles[:-1] if len(candles) > 1 else []
-                if len(fechados) >= 4:
-                    amps = sorted(
-                        max(0.0, float(c["maxima"]) - float(c["minima"]))
-                        for c in fechados[-14:]
-                    )
-                    if amps:
-                        med = amps[len(amps) // 2]
-                        if med > 0:
-                            vol_pts = med
-            except Exception:
-                vol_pts = None
-
+    # Pacote 22/12: fallback de mediana de amplitude MORTO. Sem ATR
+    # fresco do timeframe do gatilho, faixa fixa e aviso — ausência de
+    # medida não inventa régua mais dura (recusou stops normais em
+    # 21/12). Faixa simétrica: teto desce com ATR baixo.
     if vol_pts is None or vol_pts <= 0:
         return fixa
-
-    # Sanidade anti-fita misturada: ignora se 1x vol passar de 3x o teto fixo
     if (vol_pts / tick) > (fixa[1] * 3.0):
         return fixa
-
-    faixa_atr = faixa_de_stop_por_atr(vol_pts, tick)
-    if not faixa_atr:
-        return fixa
-
-    lo_fix, hi_fix = int(fixa[0]), int(fixa[1])
-    lo_dyn = max(lo_fix, min(int(faixa_atr[0]), int(round(hi_fix * 0.75))))
-    hi_dyn = min(int(round(hi_fix * 2.0)), max(hi_fix, int(faixa_atr[1])))
-    if lo_dyn >= hi_dyn:
-        return fixa
-    return (lo_dyn, hi_dyn)
+    try:
+        return faixa_stop_simetrica(fixa, vol_pts, tick)
+    except NameError:
+        try:
+            from pacote_correcao import faixa_stop_simetrica as _fx_fn
+            return _fx_fn(fixa, vol_pts, tick)
+        except Exception:
+            return fixa
 
 
 def faixa_de_stop_efetiva(asset_symbol, faixa=None, plano=None):
@@ -4137,51 +4589,98 @@ def avaliar_piso_de_qualidade(acao, entry, stop, tp1, tp2, rr_minimo,
     }
 
 def dimensionar_pelo_plano(entry, stop, ativo, plano=None, restante_dia=None,
-                          risco_usd_override=None):
-    """Atalho que junta plano + travas — para nenhum ponto do código precisar
-    lembrar de passar teto de contratos, piso de ticks e drawdown restante um
-    por um (foi assim que o dimensionamento acabou com regras diferentes em
-    lugares diferentes)."""
+                          risco_usd_override=None, atr_pts=None,
+                          atr_referencia_pts=None):
+    """Dimensiona com tetos do perfil Apex e fôlego real (pacote 22/12).
+
+    Com perfil Apex: risco, contratos e limite diário do perfil são
+    TETO que edição não passa; a base é o fôlego real até o piso
+    (CAPITAL/piso/trailing da plataforma). Sem leitura confiável de
+    fôlego, 0 contratos — drawdown interno do dia não dimensiona mais.
+    Sem perfil, comportamento anterior preservado.
+    """
     plano = plano if plano is not None else plano_da_conta_ativa()
-    if restante_dia is None:
+    try:
+        _tetos_fn, _folego_fn, _fator_fn = tetos_do_perfil, folego_real, fator_volatilidade
+    except NameError:
         try:
-            restante_dia = drawdown_restante_hoje(plano)
+            from pacote_correcao import (tetos_do_perfil as _tetos_fn,
+                                         folego_real as _folego_fn,
+                                         fator_volatilidade as _fator_fn)
         except Exception:
-            restante_dia = None
-
-    # PERSEGUIR A META (desligado por padrão). Quando ligado, o orçamento por
-    # operação deixa de ser margem×risco% e passa a ser o que a meta pede,
-    # dividido pelas chances que restam. Ver `risco_para_perseguir_a_meta`.
-    #
-    # A RÉDEA CONTRA O MARTINGALE JÁ ESTAVA AQUI, e é melhor do que a que eu
-    # ia trazer: `fracao_max_do_restante` (33% por padrão, configurável no
-    # plano) limita QUALQUER operação a uma fatia do drawdown que resta —
-    # valha o modo meta ou não. Como ela aperta sozinha à medida que o dia
-    # piora, ela já empurra no sentido contrário ao da meta. Duplicar isso com
-    # uma segunda fração só do modo meta criaria dois números para a mesma
-    # regra, e o mais frouxo dos dois acabaria mandando.
+            _tetos_fn = _folego_fn = _fator_fn = None
+    tetos = _tetos_fn(plano, ativo) if _tetos_fn is not None else None
+    max_ctr = plano.get("max_contratos", 0)
+    min_ticks = plano.get("min_ticks_stop", MIN_TICKS_STOP_PADRAO)
+    # Piso do plano alinhado à faixa do ativo (8 ticks era inútil).
+    try:
+        _fx = faixa_de_stop_do_ativo(ativo)
+    except NameError:
+        _fx = None
+    if _fx:
+        try:
+            min_ticks = max(int(float(min_ticks or 0)), int(_fx[0]))
+        except (TypeError, ValueError):
+            min_ticks = int(_fx[0])
     risco_override, motivo_meta = risco_usd_override, None
-    if risco_override is None:
+    if tetos is not None:
+        folego, motivo_folego = _folego_fn(plano)
+        if folego is None or folego <= 0:
+            return {"contratos": 0, "risco_usd": 0, "risco_real_usd": 0,
+                    "risco_por_contrato": 0, "valor_por_ponto": valor_por_ponto_do_ativo(ativo),
+                    "pontos_risco": abs((entry or 0) - (stop or 0)),
+                    "ticks_risco": None,
+                    "motivo_limite": f"SEM FÔLEGO REAL: {motivo_folego}. "
+                                     "Ordem nova não sai dimensionada por "
+                                     "drawdown interno do dia."}
+        restante_dia = folego
+        # Teto de contratos do perfil manda sobre o plano editado.
         try:
-            risco_override, motivo_meta = risco_para_perseguir_a_meta(plano)
-        except Exception:
-            risco_override, motivo_meta = None, None
-
+            max_ctr = min(int(float(max_ctr or 0)) or tetos["max_contratos"],
+                          tetos["max_contratos"])
+        except (TypeError, ValueError):
+            max_ctr = tetos["max_contratos"]
+        # Orçamento: menor entre plano, teto do perfil, fatia do fôlego
+        # e limite diário restante; volatilidade alta reduz em dólar.
+        orcamento = tetos["risco_trade_usd"]
+        try:
+            orcamento = min(orcamento, float(plano.get("margem", 0) or 0)
+                            * float(plano.get("risco_pct", 1.0) or 0) / 100.0
+                            if float(plano.get("risco_pct", 0) or 0) > 0 else orcamento)
+        except (TypeError, ValueError):
+            pass
+        if risco_override is not None:
+            orcamento = min(orcamento, float(risco_override))
+        if _pacote is not None:
+            orcamento *= _fator_fn(atr_pts, atr_referencia_pts)
+        risco_override = orcamento
+        motivo_meta = (f"teto do perfil {tetos['perfil_id']}: risco "
+                       f"US${tetos['risco_trade_usd']:,.0f}, máx "
+                       f"{tetos['max_contratos']} contratos, fôlego real "
+                       f"US${folego:,.2f} ({motivo_folego})")
+    else:
+        if restante_dia is None:
+            try:
+                restante_dia = drawdown_restante_hoje(plano)
+            except Exception:
+                restante_dia = None
+        if risco_override is None:
+            try:
+                risco_override, motivo_meta = risco_para_perseguir_a_meta(plano)
+            except Exception:
+                risco_override, motivo_meta = None, None
     r = calcular_contratos(
         entry, stop, ativo,
         plano.get("margem", 0), plano.get("risco_pct", 1.0),
         plano.get("drawdown_maximo", 0),
-        max_contratos=plano.get("max_contratos", 0),
-        min_ticks_stop=plano.get("min_ticks_stop", MIN_TICKS_STOP_PADRAO),
+        max_contratos=max_ctr,
+        min_ticks_stop=min_ticks,
         restante_dia=restante_dia,
         fracao_max_do_restante=plano.get("fracao_max_do_restante",
                                          FRACAO_MAX_DO_RESTANTE_PADRAO),
         risco_usd_override=risco_override,
     )
-    # O trader tem de conseguir ver POR QUE a posição ficou daquele tamanho —
-    # sobretudo quando ela cresceu. Tamanho que muda sem explicação é como o
-    # "1 contrato" de 22/08: manda procurar defeito onde não há.
-    if risco_override is not None:
+    if motivo_meta:
         r["motivo_meta"] = motivo_meta
     return r
 
@@ -5967,6 +6466,8 @@ def pode_derrubar_cenario_por_virada(probabilidade, prob_minima, margem):
         m = float(margem or 0)
     except (TypeError, ValueError):
         return False
+    # Pacote 22/12: derrubar cenário pendente segue piso+margem; LIQUIDAR
+    # posição exige virada_pode_liquidar (mais forte) no ponto de chamada.
     return p >= base + m
 
 
@@ -7806,6 +8307,19 @@ def diagnostico_modelos():
     return (f"todos os {total} modelos estão sem cota agora"
             + (f"; o primeiro volta em ~{falta} min" if falta else ""))
 
+TITULOS_NAO_GRAFICO = ("adicionar uma conta", "add account", "entrar",
+                       "login", "sign in", "nova guia", "new tab")
+
+
+def janela_eh_grafico(titulo):
+    """Título de janela que pode ser gráfico monitorado. 'Adicionar uma
+    conta' foi fixada como janela de gráfico no replay de 20/12: tela de
+    conta/login nunca é gráfico, mesmo se foi salva na lista por engano."""
+    t = str(titulo or "").strip().lower()
+    return bool(t) and not any(t.startswith(x) or x == t
+                               for x in TITULOS_NAO_GRAFICO)
+
+
 def janelas_monitoradas():
     """As janelas de gráfico que o motor analisa a cada ciclo.
 
@@ -7824,12 +8338,12 @@ def janelas_monitoradas():
     limpa, vistos = [], set()
     for t in lista:
         t = str(t or "").strip()
-        if t and t not in vistos:
+        if t and t not in vistos and janela_eh_grafico(t):
             vistos.add(t)
             limpa.append(t)
     if not limpa:
         antiga = str(cfg.get("nome_janela_corretora") or "").strip()
-        if antiga:
+        if antiga and janela_eh_grafico(antiga):
             limpa = [antiga]
     return limpa
 
@@ -7843,7 +8357,7 @@ def salvar_janelas_monitoradas(lista):
     limpa, vistos = [], set()
     for t in (lista or []):
         t = str(t or "").strip()
-        if t and t not in vistos:
+        if t and t not in vistos and janela_eh_grafico(t):
             vistos.add(t)
             limpa.append(t)
     salvar_config({"janelas_monitoradas": limpa,
@@ -7869,7 +8383,10 @@ def salvar_janelas_monitoradas(lista):
 # ativo era o RELATO. E relato errado sobre qual contrato está sendo lido,
 # numa ferramenta que manda ordem, é do tipo que faz o trader operar em
 # cima da resposta sobre o gráfico do vizinho.
-MINUTOS_LEITURA_RECENTE = 15
+# 35, nao 15: o intervalo padrao do ciclo e 15 min, janela igual ao
+# intervalo fazia a leitura expirar exatamente na virada do ciclo e o
+# status dizia 'nenhum grafico lido' com o motor ligado (20/12 00:35).
+MINUTOS_LEITURA_RECENTE = 35
 
 
 def registrar_leitura_do_ativo(registro, ativo, dados, agora=None):
@@ -7918,8 +8435,19 @@ def texto_da_mesa_multiativo(registro, posicoes=None,
         # de telemetria — ticker, order block, FVG, VWAP, volume profile,
         # delta — para um ativo que nem estava na mesa. Vazio no contexto é
         # convite para preencher. Aqui o vazio vem com a proibição junto.
+        try:
+            _cfg = carregar_config() or {}
+            _ini, _fim = _cfg.get("hora_inicio", "09:00"), _cfg.get("hora_fim", "17:00")
+            _agora = time.strftime("%H:%M")
+            _fora = not (_ini <= _agora <= _fim) if _ini <= _fim else not (_agora >= _ini or _agora <= _fim)
+            _motivo = (f" Motivo provavel: agora sao {_agora}, fora do horario de "
+                       f"pregao configurado ({_ini}-{_fim}), ciclo pulado sem "
+                       "consumir API mesmo com o motor ligado. Diga isso, nao "
+                       "mande ligar o motor." if _fora else "")
+        except Exception:
+            _motivo = ""
         return ("• NENHUM GRÁFICO FOI LIDO nos últimos minutos — o motor não "
-                "me entregou leitura nenhuma.\n"
+                "me entregou leitura nenhuma." + _motivo + "\n"
                 "  REGRA: não invente. Não diga que está vendo, olhando ou "
                 "analisando gráfico; não cite preço, estrutura, order block, "
                 "FVG, VWAP, delta, POC ou volume de ativo nenhum. A resposta "
@@ -9361,46 +9889,71 @@ def confundiu_micro_com_cheio(lido, referencia):
 
 TIMEFRAMES_ACEITOS = (1, 2, 3, 5, 10, 15, 30, 60)
 
+# Ultimo timeframe DETECTADO na aba, por janela. E ele que prompt,
+# relatorio e chat afirmam; a config manual vira so referencia.
+_TIMEFRAME_DETECTADO_POR_JANELA = {}
+
+
+def registrar_timeframe_detectado(janela, info):
+    if janela:
+        _TIMEFRAME_DETECTADO_POR_JANELA[str(janela)] = dict(info or {})
+
+
+def timeframe_detectado_ultimo():
+    """(segundos, confirmado) da deteccao mais recente de qualquer janela."""
+    for info in _TIMEFRAME_DETECTADO_POR_JANELA.values():
+        if info.get("confirmado") and info.get("segundos"):
+            return list(info["segundos"]), True
+    return [], False
+
 
 def timeframe_do_plano(plano=None, padrao=5):
-    """Quantos minutos tem cada vela do gráfico que ele está olhando.
+    """Minutos por vela da config MANUAL (referencia, nao confirmacao).
 
-    Devolve sempre um inteiro de `TIMEFRAMES_ACEITOS`. Um valor estranho no
-    plano (texto, zero, negativo, 7) volta ao padrão em vez de virar uma
-    afirmação errada dentro do pedido ao modelo — que é o defeito que esta
-    função existe para não repetir, só que ao contrário.
+    Aceita fracionario e segundos: 0.5 = 30s, 2.5 = 2,5m, ou o campo
+    timeframe_segundos. Fora da faixa 15s-60m volta ao padrao. Quem
+    manda na leitura e o tempo detectado na aba; divergencia entre
+    manual e detectado vira aviso e o detectado vence.
     """
     try:
         plano = plano if plano is not None else plano_da_conta_ativa()
     except Exception:
         plano = {}
+    plano = plano or {}
     try:
-        m = int(float((plano or {}).get("timeframe_min") or padrao))
+        if plano.get("timeframe_segundos"):
+            seg = float(plano["timeframe_segundos"])
+        else:
+            seg = float(str(plano.get("timeframe_min") or padrao)
+                        .replace(",", ".")) * 60.0
     except (TypeError, ValueError):
         return padrao
-    return m if m in TIMEFRAMES_ACEITOS else padrao
+    if seg < 15 or seg > 3600:
+        return padrao
+    minutos = seg / 60.0
+    return int(minutos) if minutos == int(minutos) else minutos
 
 
-def texto_do_timeframe(plano=None, agora=None):
-    """A frase que vai no pedido ao modelo dizendo de que tempo são as velas.
+def texto_do_timeframe(plano=None, agora=None, segundos=None,
+                       confirmado=None):
+    """Frase do tempo das velas: detectado manda, manual nao confirma.
 
-    Ela CALCULA a última vela fechada em vez de dar um exemplo fixo: o texto
-    antigo cravava "se a hora atual for 11:40, a última vela consolidada é a
-    das 11:35" — um exemplo de 5m, escrito à mão, que continuava lá mesmo se o
-    gráfico fosse de 10 ou 15 minutos.
+    Com `segundos` (lista detectada da janela) afirma o tempo real.
+    Sem deteccao, diz NAO CONFIRMADO em vez de afirmar os 5m da config
+    — era o defeito de 21/12, grafico em 30s lido e reportado como 5m.
     """
-    m = timeframe_do_plano(plano)
-    agora = agora or datetime.datetime.now()
-    fechada = agora - datetime.timedelta(
-        minutes=(agora.minute % m), seconds=agora.second,
-        microseconds=agora.microsecond)
-    return (f"O gráfico opera em velas de {m} minuto(s) ({m}m). "
-            f"Agora são {agora.strftime('%H:%M')}, então a última vela de {m}m "
-            f"JÁ FECHADA é a das {fechada.strftime('%H:%M')} — a vela seguinte "
-            "ainda está se formando e pode mudar de forma até fechar. "
-            "Estruture a leitura nesse tempo gráfico: o tamanho de um Order "
-            "Block, a distância de um stop e o que conta como quebra de "
-            "estrutura mudam com o tempo da vela.")
+    if segundos is None and confirmado is None:
+        segundos, confirmado = timeframe_detectado_ultimo()
+    if confirmado and segundos and texto_timeframe_detectado:
+        return texto_timeframe_detectado(segundos, agora=agora)
+    manual = timeframe_do_plano(plano)
+    rotulo_manual = (rotulo_timeframe(manual * 60)
+                     if rotulo_timeframe else f"{manual}m")
+    return ("TIMEFRAME NAO CONFIRMADO: nao consegui ler o tempo das velas "
+            "na aba do grafico neste ciclo. A config manual diz "
+            f"{rotulo_manual}, mas isso NAO e confirmacao — nao assuma "
+            "esse tempo, nao crave duracao de vela e nao arme ordem nova "
+            "a partir desta leitura.")
 
 
 def partir_para_whatsapp(texto, limite=LIMITE_MENSAGEM_WHATSAPP):
@@ -14821,7 +15374,8 @@ def interpretar_intencao(texto):
         return "STATUS"
     if curto and palavras & {"ajuda", "comandos", "help"}:
         return "AJUDA"
-    if curto and palavras & {"sim", "confirmo", "confirmar", "pode", "manda"} \
+    if curto and palavras & {"sim", "simm", "siim", "confirmo", "confirmar",
+                             "pode", "manda", "pfv"} \
             and not palavras & {"não", "nao"}:
         return "SIM"
     if curto and palavras & {"não", "nao", "negativo", "deixa", "espera"}:
@@ -14895,6 +15449,11 @@ def processar_turno_chat(texto, confirmacao_pendente=None):
         return (intencao, None)
     if isinstance(intencao, tuple) and intencao[0] in ("ABRIR_URL", "ABRIR_APP", "TROCAR_VOZ", "CONFIGURAR_TRAILING_MODO"):
         return intencao
+    if intencao == "SIM":
+        # SIM sem confirmação pendente NÃO vai para o modelo: em 20/12 ele
+        # inventou que SIM/PFV eram siglas de telemetria. Quem responde é
+        # código, olhando a última oferta que a própria IA fez.
+        return ("SIM_SEM_PENDENTE", None)
     if intencao in ("DISPENSAR", "CANCELAR", "SAIR_EM_MERCADO", "STATUS", "META", "AJUDA",
                     "MOSTRAR_PRINT", "POSTMORTEM", "CONFIGURAR_PLANO",
                     "LIGAR_MOTOR", "DESLIGAR_MOTOR", "ENVIAR_WHATSAPP",
@@ -15176,11 +15735,20 @@ class SmcQuantApp(ctk.CTk):
 
         # Ícone visual da janela (macOS e Windows)
         try:
-            if os.path.exists("icone.png"):
-                img_ico = tk.PhotoImage(file="icone.png")
+            _base_icone = os.path.dirname(os.path.abspath(__file__))
+            _ico = os.path.join(_base_icone, "icone.ico")
+            _png = os.path.join(_base_icone, "icone.png")
+            if os.name == "nt":
+                import ctypes as _ct
+                _ct.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                    "Josevan.SMCQuantPro")
+                if os.path.exists(_ico):
+                    self.iconbitmap(_ico)
+            elif os.path.exists(_png):
+                img_ico = tk.PhotoImage(file=_png)
                 self.iconphoto(True, img_ico)
-            elif os.path.exists("icone.ico"):
-                self.iconbitmap("icone.ico")
+            elif os.path.exists(_ico):
+                self.iconbitmap(_ico)
         except Exception:
             pass
 
@@ -15192,6 +15760,8 @@ class SmcQuantApp(ctk.CTk):
         self.motor_confirmado = False
         self.motor_morreu_ao_subir = False
         self.robo_ativo = False
+        self._loop_lock = threading.Lock()
+        self._loop_iniciado = False
         self.parar_solicitado = False
         # IDs de sinais que o trader marcou como "Não operei". O robô usa isto
         # para PARAR de mandar acompanhamento de pendente de um cenário que o
@@ -17092,7 +17662,8 @@ class SmcQuantApp(ctk.CTk):
             "multicontas_simultaneas": bool(getattr(self, "tv_multicontas_var", None) and self.tv_multicontas_var.get()),
             "cancelar_na_corretora": self.tv_cancelar_var.get(),
         }})
-        if self.tv_auto_var.get():
+        if self.tv_auto_var.get() and not getattr(self, "_tv_auto_avisado", False):
+            self._tv_auto_avisado = True
             modo = "TESTE (não envia)" if self.tv_dry_var.get() else "REAL (envia ordem)"
             self.log(f"🎯 Automação Tradovate LIGADA — modo {modo}.")
             # DITO POR EXTENSO, TODA VEZ. Este interruptor mudou de
@@ -17110,7 +17681,8 @@ class SmcQuantApp(ctk.CTk):
                                                     if self.tv_dry_var.get() else "")
                 + ". A partir de agora eu acato e envio sozinha o que passar "
                   "no piso de qualidade — você é avisado depois.")
-        else:
+        elif not self.tv_auto_var.get():
+            self._tv_auto_avisado = False
             self.log("🎯 Automação Tradovate desligada — as sugestões voltam a "
                      "esperar o seu ACATAR.")
         # Ao LIGAR a detecção automática, testa na hora e mostra o resultado.
@@ -18218,6 +18790,25 @@ class SmcQuantApp(ctk.CTk):
                 "aba Motor qual janela está selecionada e deixe ela visível. "
                 "Se preferir, me mande o print pelo 📎 que eu analiso na hora.")
             return
+        if tipo == "SIM_SEM_PENDENTE":
+            # A última fala da IA ofereceu algo concreto (QR do WhatsApp)?
+            # Então o SIM tem dono: executa a oferta, sem passar pelo modelo.
+            try:
+                historico = carregar_chat() or []
+                ultima_ia = next((str(m.get("texto") or "") for m in
+                                  reversed(historico)
+                                  if m.get("papel") == "ia"), "")
+            except Exception:
+                ultima_ia = ""
+            if "qr" in ultima_ia.lower() and "whatsapp" in ultima_ia.lower():
+                self._chat_executar_acao("CONECTAR_WHATSAPP")
+            else:
+                self._chat_responder(
+                    "Entendi: sim. Não há nenhuma ação pendente esperando "
+                    "confirmação agora, então nada foi executado. Se era "
+                    "para ligar o motor, gerar o QR do WhatsApp ou tirar "
+                    "um print, diga qual que eu faço na hora.")
+            return
         if tipo == "EXECUTAR":
             self._chat_executar_acao(dado)
             return
@@ -19015,8 +19606,21 @@ class SmcQuantApp(ctk.CTk):
         interface no meio seria pior que não ter o recurso."""
         nome = (self.janela_var.get() or "").strip()
         self.lbl_previa.configure(text="capturando…", text_color="#ff9f43")
-        threading.Thread(target=self._previa_worker, args=(nome,),
-                         daemon=True).start()
+        _t = threading.Thread(target=self._previa_worker, args=(nome,),
+                              daemon=True)
+        _t.start()
+        def _vigia():
+            _t.join(timeout=30)
+            if _t.is_alive():
+                try:
+                    self.log("⚠️ Prévia da janela passou de 30s sem responder (captura ou OCR travado). Verifique a janela selecionada e tente de novo; o motor segue sem essa prévia.")
+                except Exception:
+                    pass
+                try:
+                    self.after(0, lambda: self.lbl_previa.configure(text="Captura demorou demais na prévia. Veja o log interno.", text_color="#ff6b6b"))
+                except Exception:
+                    pass
+        threading.Thread(target=_vigia, daemon=True).start()
 
     def _previa_worker(self, nome):
         try:
@@ -19075,6 +19679,10 @@ class SmcQuantApp(ctk.CTk):
             self.after(0, mostrar)
         except Exception as e:
             msg = str(e)[:110]
+            try:
+                self.log(f"⚠️ Falha ao pré-visualizar janela: {msg}")
+            except Exception:
+                pass
             self.after(0, lambda: self.lbl_previa.configure(
                 text=f"Falha ao pré-visualizar: {msg}", text_color="#ff6b6b"))
 
@@ -21519,8 +22127,18 @@ class SmcQuantApp(ctk.CTk):
         ditos = getattr(self, "_sem_fundo_dito", None)
         if not isinstance(ditos, dict):
             ditos = self._sem_fundo_dito = {}
-        if motivo and motivo != ditos.get(chave):
+        # COOLDOWN QUE O SUCESSO NÃO ZERA (replay 20/12): a imagem carregava,
+        # `_esquecer_motivo_do_fundo` zerava o silenciador a cada redesenho e
+        # o aviso de altura repetia dezenas de vezes. Mesmo motivo na mesma
+        # chave só volta depois de 10 min, aconteça o que acontecer entre.
+        quando = getattr(self, "_sem_fundo_quando", None)
+        if not isinstance(quando, dict):
+            quando = self._sem_fundo_quando = {}
+        agora = time.time()
+        if motivo and motivo != ditos.get(chave) \
+                and agora - quando.get((chave, motivo), 0) >= 600:
             ditos[chave] = motivo
+            quando[(chave, motivo)] = agora
             self.log(f"🖼️ Gráfico do ativo não apareceu: {motivo}.")
         return None
 
@@ -22235,8 +22853,8 @@ class SmcQuantApp(ctk.CTk):
                 if frase is None:
                     continue                       # interrompida (🎤/pensando/TTS)
                 if frase == b"":
-                    if not getattr(self, "_tiger_avisou_mudo", False):
-                        self._tiger_avisou_mudo = True
+                    if time.time() - getattr(self, "_tiger_aviso_mudo_ts", 0) >= 1800:
+                        self._tiger_aviso_mudo_ts = time.time()
                         try:
                             dev = _sd.query_devices(kind="input")["name"]
                         except Exception:
@@ -22274,7 +22892,7 @@ class SmcQuantApp(ctk.CTk):
                         self.after(0, lambda m=msg: self._chat_escrever(
                             "sistema", m, persistir=False))
                     continue
-                self._tiger_avisou_mudo = False    # chegou som: zera o aviso
+                # som qualquer nao zera o cooldown do aviso de microfone mudo
                 try:
                     texto = rec.recognize_google(
                         sr.AudioData(frase, TAXA, 2), language="pt-BR")
@@ -22806,6 +23424,7 @@ class SmcQuantApp(ctk.CTk):
                 self._notif_abertas = [w for w in self._notif_abertas
                                        if w.winfo_exists()]
                 win = ctk.CTkToplevel(self)
+                win.withdraw()  # nasce escondida: mostrar so sem ativar
                 win.overrideredirect(True)          # sem barra de título
                 win.attributes("-topmost", True)    # sempre visível
                 # NÃO ROUBAR A TELA. No macOS, criar um Toplevel ATIVA o
@@ -22879,13 +23498,7 @@ class SmcQuantApp(ctk.CTk):
                               command=lambda: self._fechar_notificacao(win)
                               ).pack(side="right")
 
-                def focar(_e=None):
-                    """Clique no corpo traz o app para frente."""
-                    try:
-                        self.deiconify(); self.lift(); self.focus_force()
-                    except Exception:
-                        pass
-                quadro.bind("<Button-1>", focar)
+                # Clique no aviso NUNCA traz o app para frente nem rouba foco.
                 # Botão DIREITO em qualquer lugar do aviso dispensa — saída de
                 # emergência caso algum botão fique escondido por tema/DPI.
                 for w in (win, quadro):
@@ -22908,6 +23521,7 @@ class SmcQuantApp(ctk.CTk):
                 y = tela_a - alt - 70 - desloc
                 win.geometry(f"{larg}x{alt}+{x}+{max(y, 10)}")
 
+                plataforma.mostrar_sem_ativar(win)
                 self._notif_abertas.append(win)
                 # Fechamento automático com teto de segurança: nenhum aviso passa
                 # de 90 s na tela, por mais crítico que seja. O conteúdo continua
@@ -23483,10 +24097,12 @@ class SmcQuantApp(ctk.CTk):
             self._tv_cancelar_na_plataforma(
                 quais_deste, contexto,
                 exigir_zerado=(not permitir_liquidar_posicao),
-                ativo=ativo_alvo or None)
+                ativo=ativo_alvo or None,
+                posicoes_ids=[p.get("id") for p in lista])
 
     def _tv_cancelar_na_plataforma(self, quais, contexto="", exigir_zerado=True,
-                                   ativo=None, varrer_todos_os_ativos=False):
+                                   ativo=None, varrer_todos_os_ativos=False,
+                                   posicoes_ids=None):
         """Aperta o 'Sair em Mkt & Cancelar' em thread separada e CONFERE.
 
         A conferência é o ponto todo: `sair_em_mercado_e_cancelar` só devolve
@@ -23504,6 +24120,7 @@ class SmcQuantApp(ctk.CTk):
 
         def tarefa():
             res = None      # o diário técnico lê isto no fim, em TODOS os ramos
+            nada_a_cancelar = False
             try:
                 bot = self._tv_conectar()
                 if not bot:
@@ -23525,6 +24142,7 @@ class SmcQuantApp(ctk.CTk):
                         _nada = bool(res.get("nada_a_cancelar")) or (
                             "não havia ordem viva" in _motivo
                             or "nao havia ordem viva" in _motivo)
+                        nada_a_cancelar = _nada
                         _cabeca = ("ℹ️ NADA A CANCELAR NA PLATAFORMA"
                                    if _nada else
                                    "✅ ORDENS CANCELADAS NA PLATAFORMA")
@@ -23554,17 +24172,31 @@ class SmcQuantApp(ctk.CTk):
             try:
                 if isinstance(res, dict) and (res.get("ok") or res.get("incerto")):
                     lista_c = carregar_posicoes(); mudou_c = False
+                    ids_alvo = {str(i) for i in (posicoes_ids or []) if i is not None}
                     for pos_c in lista_c:
-                        if (pos_c.get("status") == "PENDENTE"
-                                and pos_c.get("enviada_plataforma")
-                                and (not ativo or pos_c.get("ativo") == ativo)
-                                and pos_c.get("origem") in (None, "ROBO")):
+                        # 22/12: cancelar_pendentes_do_sinal ja tinha virado
+                        # o registro para CANCELADA+incerto ANTES desta
+                        # thread confirmar zero na plataforma. O writeback
+                        # so aceitava PENDENTE, entao a confirmacao nunca
+                        # limpava o incerto e o gate congelou a madrugada
+                        # inteira. Com IDs explicitos, reconcilia exatamente
+                        # as orfas deste cancelamento, sem tocar historico.
+                        casa_id = str(pos_c.get("id")) in ids_alvo
+                        if ((casa_id and pos_c.get("status") in ("PENDENTE", "CANCELADA"))
+                                or (not ids_alvo and pos_c.get("status") == "PENDENTE")) \
+                                and pos_c.get("enviada_plataforma") \
+                                and (not ativo or pos_c.get("ativo") == ativo) \
+                                and pos_c.get("origem") in (None, "ROBO"):
                             if res.get("ok"):
                                 pos_c["cancelada_na_corretora"] = True
-                                pos_c["status"] = "CANCELADA"
+                                pos_c["status"] = ("CANCELADA_NAO_EXECUTOU"
+                                                   if nada_a_cancelar else "CANCELADA")
                                 pos_c["pnl_final"] = 0
                                 pos_c["execucao_incerta"] = False
                                 pos_c["desfecho_incerto"] = False
+                                pos_c["desfecho_por"] = "plataforma_confirmou_zero"
+                                pos_c["motivo_desfecho"] = (
+                                    "plataforma confirmou zero ordem viva e posicao zerada")
                             else:
                                 pos_c["execucao_incerta"] = True
                                 pos_c["desfecho_incerto"] = True
@@ -23972,6 +24604,17 @@ class SmcQuantApp(ctk.CTk):
                                 self._chat_feed(
                                     "⚠️ ATENÇÃO AO TAMANHO DA POSIÇÃO: "
                                     + trailing["motivo"].split(" · ")[-1] + ".")
+                        elif perna != "PARCIAL_TP1":
+                            # 20/12 09:35: runner saiu com stop puro e
+                            # ninguem soube, porque a preferencia trailing
+                            # estava desligada na config e o log calou.
+                            # Runner sem trail agora grita o motivo.
+                            self.log(
+                                "⚠️ SEM AUTO TRAIL no runner: preferencia "
+                                f"trailing={'ligada' if usar_trail else 'DESLIGADA'} "
+                                "na config, stop puro nesta perna. Ligue o "
+                                "trailing nas preferencias para o runner "
+                                "perseguir o preco.")
                         res_perna = bot.enviar_ordem_com_atm(
                             direcao, entry, stop, alvo_perna, tick,
                             qtd=qtd_perna, enviar=not dry, trailing=trailing,
@@ -25312,7 +25955,7 @@ class SmcQuantApp(ctk.CTk):
                 tam = 0.0
             balde.append({"preco": preco, "tamanho": tam, "ts": agora})
 
-    def _medir_atr_em_observacao(self, ativo):
+    def _medir_atr_em_observacao(self, ativo, tempos_segundos=None):
         """Mede o ATR da fita DAQUELE ativo e diz que faixa de stop ele sugeriria.
 
         MODO OBSERVAÇÃO PARA RECUSAR CENÁRIO, E ISTO CONTINUA DELIBERADO. Quem
@@ -25349,37 +25992,59 @@ class SmcQuantApp(ctk.CTk):
                          "coisa que um contrato só. Descartei o balde.")
             baldes.pop(chave, None)
             return
-        try:
-            candles = agregar_candles(list(balde), minutos=5)
-            atr = atr_de_candles(candles, periodo=14)
-        except Exception:
-            return
+        # REAMOSTRAGEM POR TIMEFRAME (21/12): a mesma fita vira candles
+        # de 30s, 2,5m, 5m, 15m ao mesmo tempo. ATR rotulado pelo tempo
+        # dele; o de 5m segue no cofre antigo (trailing), os demais vao
+        # para _atr_por_ativo_tf e normalizam distancia/stop/alvo.
+        tempos = sorted({300} | {int(round(float(t)))
+                                 for t in (tempos_segundos or [])
+                                 if t and 15 <= float(t) <= 3600})
+        if not hasattr(self, "_atr_por_ativo"):
+            self._atr_por_ativo = {}
+        if not hasattr(self, "_atr_por_ativo_tf"):
+            self._atr_por_ativo_tf = {}
+        atr = None
+        for seg in tempos:
+            rotulo = rotulo_timeframe(seg) if rotulo_timeframe else f"{seg}s"
+            try:
+                candles = agregar_candles(list(balde), minutos=seg / 60.0)
+                atr_tf = atr_de_candles(candles, periodo=14)
+            except Exception:
+                continue
+            if atr_tf is None:
+                if seg == 300 and not getattr(self, "_avisou_atr_aquecendo", False):
+                    faltam = max(0, 15 - max(0, len(candles) - 1))
+                    if faltam:
+                        self._avisou_atr_aquecendo = True
+                        self.log(f"📏 ATR: aquecendo — faltam {faltam} candle(s) de 5m "
+                                 "de fita para o primeiro número válido. Até lá, quem "
+                                 "manda no stop é a faixa fixa do contrato.")
+                continue
+            self._atr_por_ativo_tf[(chave, seg)] = {
+                "atr": float(atr_tf), "ts": time.time(),
+                "timeframe_segundos": seg}
+            if seg == 300:
+                atr = atr_tf
+            faixa_tf = faixa_de_stop_por_atr(atr_tf, tick)
+            self.log(f"📏 ATR(14) de {rotulo} pela fita do {chave}: "
+                     f"{atr_tf:.2f} pts ({atr_tf / tick:.0f} ticks)"
+                     + (f" · faixa de stop sugerida {faixa_tf[0]}–{faixa_tf[1]} ticks"
+                        if faixa_tf else "")
+                     + ".")
         if atr is None:
-            # Diz quanto falta, em vez de calar: sem isso ele não sabe se
-            # está aquecendo ou se está quebrado.
-            faltam = max(0, 15 - max(0, len(candles) - 1))
-            if faltam and not getattr(self, "_avisou_atr_aquecendo", False):
-                self._avisou_atr_aquecendo = True
-                self.log(f"📏 ATR: aquecendo — faltam {faltam} candle(s) de 5m "
-                         "de fita para o primeiro número válido. Até lá, quem "
-                         "manda no stop é a faixa fixa do contrato.")
             return
         self._avisou_atr_aquecendo = False
         faixa_atr = faixa_de_stop_por_atr(atr, tick)
         fixa = faixa_de_stop_do_ativo(ativo)
         if not faixa_atr:
             return
-        if not hasattr(self, "_atr_por_ativo"):
-            self._atr_por_ativo = {}
         self._atr_por_ativo[chave] = {"atr": float(atr), "ts": time.time()}
         self._ultimo_atr = atr
-        txt = (f"📏 ATR(14) de 5m pela fita do {chave}: {atr:.2f} pts "
-               f"({atr / tick:.0f} ticks) · faixa de stop que ele sugeriria: "
-               f"{faixa_atr[0]}–{faixa_atr[1]} ticks")
         if fixa:
-            txt += f" · faixa fixa em uso: {fixa[0]}–{fixa[1]} ticks"
-        self.log(txt + ". Quem recusa cenário continua sendo a faixa fixa; "
-                       "este número só afasta o trailing do ruído.")
+            self.log(f"📏 faixa fixa em uso: {fixa[0]}–{fixa[1]} ticks. "
+                     "Quem recusa cenário continua sendo a faixa fixa e o "
+                     "R:R; o ATR de cada timeframe normaliza distância e "
+                     "afasta o trailing do ruído.")
 
     def _ruido_ticks_do_ativo(self, ativo, tick):
         """Ruído em ticks para calibrar o trailing DESTE ativo — ou None."""
@@ -25608,6 +26273,12 @@ class SmcQuantApp(ctk.CTk):
 
         total = extrato_pdf.total_declarado(texto)
         fechadas, sobras, recusadas = extrato_pdf.operacoes_fechadas(ordens)
+        _inseguro = extrato_pdf.motivo_importacao_insegura(fechadas, sobras)
+        if _inseguro:
+            msg = ("Não incluí nada: " + _inseguro)
+            self.log(f"📄 Importação recusada: {_inseguro}")
+            messagebox.showwarning("Importar extrato", msg)
+            return
         novas, repetidas = separar_ja_importadas(fechadas, carregar_posicoes())
         formato = extrato_pdf.formato_de_data(texto)
 
@@ -26585,6 +27256,7 @@ class SmcQuantApp(ctk.CTk):
             self._texto_do_log_grande = None
 
     def log(self, msg):
+        gravar_log_app(msg)
         def _escrever():
             console = getattr(self, "console", None)
             if console is None:
@@ -26860,17 +27532,17 @@ class SmcQuantApp(ctk.CTk):
             self.plano["max_contratos"] = max(0, _mc)
             _mt = int(float(self.entry_min_ticks.get().replace(",", ".")))
             self.plano["min_ticks_stop"] = max(0, _mt)
-            # TEMPO GRÁFICO. Só entram os tempos que a Tradovate oferece; um
-            # "7" digitado aqui viraria uma afirmação errada dentro do pedido
-            # ao modelo, que é exatamente o defeito que este campo conserta.
+            # TEMPO GRÁFICO manual: referencia apenas, quem manda e o
+            # detectado na aba. Aceita 30s, 2,5, 2.5m, 5, 15m (15s-60m).
             try:
-                _tf = int(float(self.entry_timeframe.get().replace(",", ".")))
-                if _tf not in TIMEFRAMES_ACEITOS:
-                    self.log(f"⏱️ Velas de {_tf} min não é um tempo gráfico que "
-                             f"eu conheça ({', '.join(str(t) for t in TIMEFRAMES_ACEITOS)}). "
-                             "Mantive o que estava.")
+                _tf_seg = (parse_timeframe_manual(self.entry_timeframe.get())
+                           if parse_timeframe_manual else None)
+                if not _tf_seg:
+                    self.log("⏱️ Tempo gráfico manual fora da faixa 15s-60m; "
+                             "mantive o que estava.")
                 else:
-                    self.plano["timeframe_min"] = _tf
+                    self.plano["timeframe_segundos"] = _tf_seg
+                    self.plano["timeframe_min"] = _tf_seg / 60.0
             except Exception:
                 pass
             # FREIO DE SUGESTÕES. Zero é opção legítima em todos: significa
@@ -27072,6 +27744,123 @@ class SmcQuantApp(ctk.CTk):
             self._assin_dashboard = None
             self._atualizar_dashboard()
         return mudou
+
+    def _processar_evento_hibrido(self, evento):
+        """Hibrido deterministico valendo (21/12): evento do vigia passa
+        pela IA local curta e pelo orcamento Gemini. Se aprovado, acorda o
+        ciclo, que captura print fresco, confirma no Gemini e valida tudo
+        pelas travas existentes antes de qualquer ordem. Sem Gemini, sem
+        disparo por evento. Devolve True se o ciclo deve acordar agora."""
+        try:
+            if not hasattr(self, "_fila_evento_hibrido"):
+                self._fila_evento_hibrido = FilaEventoUnico()
+                self._orcamento_gemini_evento = OrcamentoGeminiEvento()
+            posicoes = carregar_posicoes()
+            incertos = (incertos_que_congelam(
+                posicoes, conta_id=conta_ativa_id(),
+                ativo=evento.get("ativo"))
+                if incertos_que_congelam else [])
+            if incertos:
+                self.log(f"⚡ EVENTO HÍBRIDO segurado: {len(incertos)} registro(s) "
+                         "incerto(s) sem reconciliar congelam entrada nova. "
+                         "Não gasto IA local nem Gemini.")
+                # Cooldown da zona mesmo segurado, para nao repetir a cada 2s.
+                self._fila_evento_hibrido.oferecer(evento)
+                self._fila_evento_hibrido.retirar()
+                return False
+            vivas = [x for x in posicoes
+                     if x.get("status") in ("ABERTA", "PENDENTE")]
+            if vivas:
+                self.log("⚡ EVENTO HÍBRIDO segurado: ja existe posicao/ordem viva "
+                         "no diario; evento nao soma risco.")
+                self._fila_evento_hibrido.oferecer(evento)
+                self._fila_evento_hibrido.retirar()
+                return False
+            _tent = tentativas_do_dia(posicoes, time.strftime("%d/%m/%Y"))
+            _max_ops = int(float(plano_da_conta_ativa().get(
+                "max_operacoes_dia", 6) or 6))
+            if _tent >= _max_ops:
+                self.log(f"⚡ EVENTO HÍBRIDO segurado pelo freio de tentativas "
+                         f"({_tent}/{_max_ops}).")
+                self._fila_evento_hibrido.oferecer(evento)
+                self._fila_evento_hibrido.retirar()
+                return False
+            oferta = self._fila_evento_hibrido.oferecer(evento)
+            if not oferta.get("aceito"):
+                self.log(f"⚡ EVENTO HÍBRIDO descartado: {oferta.get('motivo')}.")
+                return False
+            evento = self._fila_evento_hibrido.retirar()
+            # Janela do evento = menor timeframe detectado (gatilho),
+            # nao o nome. Sem deteccao confirmada, sem evento.
+            janela = None
+            _candidatas_tf = []
+            for nome in (janelas_monitoradas() or []):
+                try:
+                    _info_ev = plataforma.detectar_timeframes_cdp(nome)
+                except Exception:
+                    _info_ev = {}
+                registrar_timeframe_detectado(nome, _info_ev)
+                if _info_ev.get("confirmado") and _info_ev.get("gatilho_segundos"):
+                    _candidatas_tf.append((_info_ev["gatilho_segundos"], nome))
+            if _candidatas_tf:
+                janela = sorted(_candidatas_tf)[0][1]
+            if not janela:
+                self.log("⚡ EVENTO HÍBRIDO descartado: timeframe nao "
+                         "confirmado em nenhuma janela monitorada.")
+                return False
+            screenshot = plataforma.capturar_por_titulo_cdp(janela)
+            if screenshot is None or imagem_esta_em_branco(screenshot):
+                self.log("⚡ EVENTO HÍBRIDO descartado: captura CDP da aba do gatilho "
+                         "nao respondeu; sem print fresco nao ha evento.")
+                return False
+            self.log(f"⚡ EVENTO HÍBRIDO {evento['acao']} {evento['ativo']} "
+                     f"({evento['modo']}): {evento['motivo']} — IA local "
+                     "classificando curto.")
+            texto, porque, gastou = analisar_evento_local_curto(
+                screenshot, evento)
+            if not texto:
+                self.log(f"⚡ EVENTO HÍBRIDO morto na IA local "
+                         f"({gastou:.0f}s): {porque}.")
+                return False
+            leitura = interpretar_resposta_local_evento(texto, evento)
+            if not leitura.get("aprovado"):
+                self.log(f"⚡ EVENTO HÍBRIDO recusado pela IA local "
+                         f"({gastou:.0f}s): {leitura.get('motivo')}.")
+                return False
+            preco_atual = None
+            try:
+                fita = getattr(self, "_fita", None)
+                if fita is not None:
+                    preco_atual = fita.ler_preco_imediato()
+            except Exception:
+                preco_atual = None
+            if not preco_atual:
+                neg = list((getattr(self, "_negocios_por_ativo", {}) or {}).get(
+                    raiz_do_contrato(evento["ativo"]) or evento["ativo"], []))
+                preco_atual = neg[-1].get("preco") if neg else None
+            validade = validar_evento(evento, preco_atual)
+            if not validade.get("valido"):
+                self.log(f"⚡ EVENTO HÍBRIDO vencido apos a IA local "
+                         f"({gastou:.0f}s): {validade.get('motivo')}. "
+                         "Nao persegue.")
+                return False
+            orcamento = self._orcamento_gemini_evento.reservar()
+            if not orcamento.get("pode"):
+                self.log(f"⚡ EVENTO HÍBRIDO morto no orcamento: "
+                         f"{orcamento.get('motivo')}. Sem Gemini, sem disparo.")
+                return False
+            evento["leitura_local"] = leitura
+            evento["preco_pos_local"] = preco_atual
+            self._evento_hibrido_confirmando = evento
+            self.log(f"⚡ EVENTO HÍBRIDO aprovado pela IA local "
+                     f"({gastou:.0f}s, confianca {leitura.get('confianca'):g}%): "
+                     f"{leitura.get('motivo')}. {orcamento.get('motivo')}. "
+                     "Acordando o ciclo para o Gemini confirmar com print fresco.")
+            return True
+        except Exception as e:
+            self.log(f"⚠️ EVENTO HÍBRIDO falhou ({type(e).__name__}: {e}); "
+                     "ciclo normal segue pelas travas existentes.")
+            return False
 
     def _loop_drenar_fluxo(self):
         """Esvazia o balde da fita de dois em dois segundos.
@@ -29098,7 +29887,12 @@ class SmcQuantApp(ctk.CTk):
                 f"\n*PISOS DO PLANO* — R:R mínimo 1:{plano.get('rr_minimo', '?')}"
                 f" · probabilidade mínima {plano.get('probabilidade_minima', '?')}%"
                 f" · stop mínimo {plano.get('min_ticks_stop', '?')} ticks"
-                f" · velas de {timeframe_do_plano(plano)} min")
+                " · velas de " + (
+                    rotulos_timeframes(timeframe_detectado_ultimo()[0])
+                    if (timeframe_detectado_ultimo()[1]
+                        and rotulos_timeframes)
+                    else "timeframe nao confirmado")
+                + f" (config manual {rotulo_timeframe(timeframe_do_plano(plano) * 60) if rotulo_timeframe else timeframe_do_plano(plano)})")
             _resta = drawdown_restante_hoje(plano)
             if _resta is not None:
                 linhas.append(f"drawdown que ainda resta hoje: US${_resta:,.2f}")
@@ -29438,10 +30232,17 @@ class SmcQuantApp(ctk.CTk):
         except Exception:
             return
         tentativas = int(dados.get("tentativas_reconexao") or 0)
+        # Heartbeat SO em arquivo (20/12): prova de estado fluindo para
+        # diagnostico externo, sem poluir o console. O dedupe do
+        # gravar_log_app limita a uma linha a cada 120 s.
+        gravar_log_app(f"heartbeat whatsapp={dados.get('status')} "
+                       f"tentativas={tentativas} "
+                       f"inscritos={dados.get('inscritos')}")
         instavel = tentativas >= 3
         antes = getattr(self, "_wpp_instavel", False)
         self._wpp_instavel = instavel
-        if instavel and not antes:
+        if instavel and time.time() - getattr(self, "_wpp_ultimo_aviso_ts", 0) >= 1800:
+            self._wpp_ultimo_aviso_ts = time.time()
             quedas = dados.get("quedas_recentes") or []
             codigos = [str(q.get("codigo")) for q in quedas[-5:] if q.get("codigo")]
             detalhe = f" Últimos códigos: {', '.join(codigos)}." if codigos else ""
@@ -29653,6 +30454,7 @@ class SmcQuantApp(ctk.CTk):
                     pass
         self.processo_motor = None
         self.robo_ativo = False
+        self._loop_iniciado = False
 
         def _restaurar_ui():
             self._limpar_qr("Motor desligado.")
@@ -29942,9 +30744,26 @@ class SmcQuantApp(ctk.CTk):
                     pass
 
         self.motor_rodando = False
+        if not self.parar_solicitado and self._porta_motor_responde():
+            # O processo que morreu era o DUPLICADO (EADDRINUSE): o motor
+            # que já estava de pé continua respondendo na 3939. Dizer
+            # "motor encerrado" aqui era relato falso (replay 20/12).
+            self.motor_rodando = True
+            self.motor_confirmado = True
+            self.log("ℹ️ Um processo duplicado do motor encerrou, mas o "
+                     "motor já estava de pé e segue respondendo na porta "
+                     "3939. Nada caiu.")
+            return
         if not self.parar_solicitado:
             self.log("⚠️ O processo do motor foi encerrado.")
             self.after(0, lambda: self.btn_ligar.configure(state="normal", text="▶️ LIGAR MOTOR", fg_color="green", hover_color="#1f8b4c"))
+
+    def _porta_motor_responde(self):
+        try:
+            requests.get(f"{BAILEYS_URL}/qrcode", timeout=2)
+            return True
+        except Exception:
+            return False
 
     def _poll_status_qr(self):
         ultimo_status = None
@@ -29991,8 +30810,7 @@ class SmcQuantApp(ctk.CTk):
                                  "só o canal de relatório: se ele não estiver "
                                  "pareado, a análise roda igual e os avisos "
                                  "aparecem aqui na tela.")
-                        threading.Thread(target=self._loop_robo_quant,
-                                         daemon=True).start()
+                        self._iniciar_loop_unico()
 
                 # Ações de LIMPEZA só disparam na mudança de status — não a
                 # cada ciclo de 2s (era isso que gerava erro em loop no Tk).
@@ -30004,7 +30822,7 @@ class SmcQuantApp(ctk.CTk):
                         self._limpar_qr("✅ WhatsApp conectado!")
                         if not self.robo_ativo:
                             self.robo_ativo = True
-                            threading.Thread(target=self._loop_robo_quant, daemon=True).start()
+                            self._iniciar_loop_unico()
                     elif status == "DESCONECTADO":
                         self._limpar_qr("⚠️ Desconectado — aguardando novo QR...")
                         ultimo_qr_mostrado = None
@@ -30060,6 +30878,15 @@ class SmcQuantApp(ctk.CTk):
     # ------------------------------------------------------------------
     # NÚCLEO DO ROBÔ SMC (foco de janela + máquina de estados + aprendizado)
     # ------------------------------------------------------------------
+    def _iniciar_loop_unico(self):
+        with self._loop_lock:
+            if self._loop_iniciado:
+                self.log("Loop de analise ja iniciado, segunda thread recusada.")
+                return False
+            self._loop_iniciado = True
+        threading.Thread(target=self._loop_robo_quant, daemon=True).start()
+        return True
+
     def _loop_robo_quant(self):
         self.log("\n🚀 ROBÔ SMC INICIADO COM MÓDULO DE APRENDIZADO E FOCO DE JANELA!")
         # DIZ O QUE JÁ APRENDEU, LOGO NA PRIMEIRA LINHA.
@@ -30367,6 +31194,56 @@ class SmcQuantApp(ctk.CTk):
                     restante -= 1
                     _passos_sleep += 1
                     if (_passos_sleep % 2 == 0 and restante > 5
+                            and gatilho_tatico is not None
+                            and hasattr(self, "_maquina_cenario")):
+                        try:
+                            for (_conta_t, _at_t), _cen_t in list(
+                                    self._maquina_cenario.cenarios.items()):
+                                if _cen_t.get("estado") != "ARMADO":
+                                    continue
+                                _neg_t = list((getattr(self, "_negocios_por_ativo", {}) or {}).get(
+                                    raiz_do_contrato(_at_t) or str(_at_t).upper(), []))
+                                if not _neg_t:
+                                    continue
+                                _preco_t = _neg_t[-1].get("preco")
+                                _val_t = self._maquina_cenario.verificar_validade(
+                                    _conta_t, _at_t, _preco_t)
+                                if not _val_t.get("valido"):
+                                    self.log(f"🧭 Cenário {_cen_t.get('acao')} {_at_t} "
+                                             f"encerrado: {_val_t.get('motivo')}")
+                                    continue
+                                _gat_t = gatilho_tatico(
+                                    _cen_t.get("acao"), _preco_t, _cen_t.get("entry"),
+                                    _cen_t.get("invalidacao"), negocios=_neg_t,
+                                    tick=tick_do_ativo(_at_t) or 0.25)
+                                if _gat_t.get("confirmado"):
+                                    _cen_t["estado"] = "GATILHO_CONFIRMADO"
+                                    self.log(f"⚡ GATILHO TÁTICO {_cen_t.get('acao')} {_at_t}: "
+                                             f"{_gat_t.get('motivo')}.")
+                                    _cvd_t = None
+                                    try:
+                                        if getattr(self, "order_flow", None) is not None:
+                                            _cvd_t = float(self.order_flow.obter_cvd())
+                                    except Exception:
+                                        _cvd_t = None
+                                    _evento_t = criar_evento_candidato(
+                                        _conta_t, _at_t, _cen_t.get("acao"),
+                                        _cen_t.get("entry"), _cen_t.get("stop"),
+                                        _cen_t.get("tp1"), _cen_t.get("tp2"),
+                                        _preco_t, motivo=_gat_t.get("motivo"),
+                                        modo=_gat_t.get("modo"),
+                                        cvd_delta=_cvd_t,
+                                        probabilidade=_cen_t.get("probabilidade", 0))
+                                    if _evento_t and self._processar_evento_hibrido(_evento_t):
+                                        restante = 0
+                                        break
+                                    # Evento nao aprovado: cenario volta a
+                                    # ARMADO e o vigia segue; cooldown da
+                                    # zona impede chamar a local a cada 2s.
+                                    _cen_t["estado"] = "ARMADO"
+                        except Exception:
+                            pass
+                    if (_passos_sleep % 2 == 0 and restante > 5
                             and detectar_gatilho_despertar_imediato is not None):
                         try:
                             _ult_wake = float(getattr(self, "_ultimo_despertar_sniper_ts", 0.0) or 0.0)
@@ -30410,7 +31287,53 @@ class SmcQuantApp(ctk.CTk):
                 except Exception:
                     pass
                 _janelas_ciclo = janelas_para_analisar()
+                # TIMEFRAME REAL por janela, a cada ciclo, pelo DOM da
+                # aba (21/12). Papel pelo tempo relativo: maior contexto,
+                # menor gatilho; nome da janela e so endereco.
+                _tf_por_janela = {}
+                for _jn_tf in _janelas_ciclo:
+                    try:
+                        _info_tf = plataforma.detectar_timeframes_cdp(_jn_tf)
+                    except Exception:
+                        _info_tf = {"confirmado": False, "segundos": []}
+                    _tf_por_janela[_jn_tf] = _info_tf
+                    registrar_timeframe_detectado(_jn_tf, _info_tf)
+                _tempos_ciclo = [seg for _i in _tf_por_janela.values()
+                                 for seg in (_i.get("segundos") or [])]
+                if not hasattr(self, "_tf_ultimo_log"):
+                    self._tf_ultimo_log = {}
+                for _jn_tf, _info_tf in _tf_por_janela.items():
+                    _chave_log = tuple(_info_tf.get("segundos") or [])
+                    if self._tf_ultimo_log.get(_jn_tf) != _chave_log:
+                        self._tf_ultimo_log[_jn_tf] = _chave_log
+                        if _info_tf.get("confirmado"):
+                            _manual_seg = timeframe_do_plano() * 60
+                            _div = (" · ⚠️ config manual diz "
+                                    f"{rotulo_timeframe(_manual_seg) if rotulo_timeframe else _manual_seg} "
+                                    "e diverge; o detectado manda"
+                                    if _manual_seg not in _chave_log else "")
+                            self.log(
+                                f"⏱️ Timeframe detectado em '{_jn_tf}': "
+                                f"{rotulos_timeframes(list(_chave_log)) if rotulos_timeframes else _chave_log} "
+                                f"(gatilho {rotulo_timeframe(min(_chave_log)) if rotulo_timeframe else min(_chave_log)})"
+                                f"{_div}.")
+                        else:
+                            self.log(
+                                f"⏱️ Timeframe NAO confirmado em '{_jn_tf}' "
+                                "neste ciclo; leitura nao arma ordem nova "
+                                "e nenhum tempo e assumido.")
                 for _idx_janela, nome_janela in enumerate(_janelas_ciclo):
+                    _tf_info = _tf_por_janela.get(nome_janela) or {
+                        "confirmado": False, "segundos": []}
+                    _tf_confirmado = bool(_tf_info.get("confirmado"))
+                    _tf_segundos = list(_tf_info.get("segundos") or [])
+                    _tf_gatilho = _tf_info.get("gatilho_segundos")
+                    _tf_papel = (papel_por_tempo(_tf_gatilho, _tempos_ciclo)
+                                 if (_tf_confirmado and papel_por_tempo)
+                                 else "nao_confirmado")
+                    _tf_rotulo = (rotulos_timeframes(_tf_segundos)
+                                  if (_tf_confirmado and rotulos_timeframes)
+                                  else "timeframe nao confirmado")
                     # A PRINCIPAL é a primeira da lista. Só ela conversa com a
                     # corretora (leitura de posições e envio de ordem): ler
                     # posição da Tradovate enquanto se analisa o gráfico do
@@ -30465,13 +31388,25 @@ class SmcQuantApp(ctk.CTk):
                             # usuário permitir — e força repintura), depois PrintWindow.
                             # Se a janela já está visível, NADA aqui altera foco ou z-order.
                             permite_restaurar = carregar_config().get("restaurar_janela_minimizada", True)
-                            if not garantir_janela_renderizando(hwnd, permite_restaurar):
-                                self.log(f"⏸️ '{nome_janela}' está MINIMIZADA e a restauração automática está "
-                                          "desativada. Ciclo pulado (janela minimizada não pode ser capturada).")
-                                continue
-
-                            screenshot = capturar_janela_em_segundo_plano(hwnd)
-                            metodo = "PrintWindow"
+                            # CDP PRIMEIRO (21/12): a aba pelo Chrome nao
+                            # depende da janela visivel, minimizada ou
+                            # coberta, nao restaura e nao rouba foco.
+                            # PrintWindow vira reserva.
+                            screenshot = None
+                            metodo = "CDP (aba, sem foco)"
+                            try:
+                                screenshot = plataforma.capturar_por_titulo_cdp(nome_janela)
+                            except Exception:
+                                screenshot = None
+                            if screenshot is not None and imagem_esta_em_branco(screenshot):
+                                screenshot = None
+                            if screenshot is None:
+                                if not garantir_janela_renderizando(hwnd, permite_restaurar):
+                                    self.log(f"⏸️ '{nome_janela}' está MINIMIZADA, CDP não respondeu e a restauração automática está "
+                                              "desativada. Ciclo pulado.")
+                                    continue
+                                screenshot = capturar_janela_em_segundo_plano(hwnd)
+                                metodo = "PrintWindow"
 
                             if screenshot is not None and not imagem_esta_em_branco(screenshot):
                                 h = hash_imagem(screenshot)
@@ -30652,7 +31587,8 @@ class SmcQuantApp(ctk.CTk):
                         try:
                             self._medir_atr_em_observacao(
                                 self._ativo_da_fita()
-                                or getattr(self, "_ultimo_ativo_lido", None))
+                                or getattr(self, "_ultimo_ativo_lido", None),
+                                tempos_segundos=_tf_segundos)
                         except Exception:
                             pass
 
@@ -30673,7 +31609,7 @@ class SmcQuantApp(ctk.CTk):
                             # supor. Estrutura, tamanho de Order Block e
                             # distância de stop mudam com o tempo gráfico, e
                             # supor errado sai caro na hora de dimensionar.
-                            f"TEMPO GRÁFICO: {texto_do_timeframe()}\n"
+                            f"TEMPO GRÁFICO: {texto_do_timeframe(segundos=_tf_segundos, confirmado=_tf_confirmado)}\n"
                             "\n"
                             "OS INDICADORES DA TELA SÃO PARTE DO TRABALHO, NÃO UM EXTRA.\n"
                             "O trader escolheu cada indicador que está naquele gráfico, e mexe "
@@ -30949,6 +31885,19 @@ class SmcQuantApp(ctk.CTk):
                             "risco: o sizing é definido exclusivamente pelo plano da mesa do trader."
                         )
 
+                        _evento_conf = getattr(
+                            self, "_evento_hibrido_confirmando", None)
+                        if _evento_conf:
+                            PROMPT_FINAL += (
+                                "\n--- EVENTO DO VIGIA DETERMINISTICO (confirmacao) ---\n"
+                                f"O vigia de fita/CVD disparou {_evento_conf.get('modo')} "
+                                f"para {_evento_conf.get('acao')} {_evento_conf.get('ativo')} "
+                                f"na zona {_evento_conf.get('entry'):g}, preco do evento "
+                                f"{_evento_conf.get('preco_evento'):g}, e a IA local "
+                                "classificou o grafico a favor. Confirme ou recuse com "
+                                "ESTE print fresco: se a estrutura nao sustentar, HOLD. "
+                                "Nao confirme por educacao ao vigia.\n")
+
                         resposta = None
                         ultimo_erro = None
                         modelo_vencedor = None
@@ -31041,13 +31990,19 @@ class SmcQuantApp(ctk.CTk):
                             candidatos, n_parados = fila_por_cooldown(
                                 modelos_fallback, cooldown_modelos, agora_ts)
                             n_livres = len(candidatos) - n_parados
+                            # ORCAMENTO DE COTA (21/12): modelo em cooldown
+                            # NAO e tentado. O 'tentando mesmo assim' com
+                            # ciclo de 1 min queimou a cota diaria e deixou
+                            # o motor cego no fim da manha. Maximo 2 modelos
+                            # livres por ciclo estrategico; sem livre, a
+                            # reserva decide ou o ciclo passa sem foto velha.
+                            candidatos = candidatos[:max(0, min(2, n_livres))]
                             if n_parados and not n_livres:
-                                self.log("⏳ Todos os modelos estão em cooldown de cota/sobrecarga — "
-                                          "tentando mesmo assim. (Considere aumentar o intervalo ou usar chave paga.)")
+                                self.log("⏳ Todos os modelos Gemini em cooldown — NÃO tento nenhum "
+                                          "(orçamento de cota). Reserva ou próximo ciclo.")
                             elif n_parados:
-                                self.log(f"⏳ {n_parados} modelo(s) em cooldown foram para o fim "
-                                          f"da fila — {n_livres} livre(s) primeiro. Nenhum fica de fora: "
-                                          "perder o ciclo custa mais que uma tentativa.")
+                                self.log(f"⏳ {n_parados} modelo(s) em cooldown fora da fila; "
+                                          f"tentando só {len(candidatos)} livre(s).")
 
                             # UMA SEGUNDA PASSADA, PORQUE 503 SIGNIFICA "TENTE DE NOVO".
                             # Log de 13/08, 10:35 e 10:40: dois ciclos seguidos
@@ -31290,6 +32245,47 @@ class SmcQuantApp(ctk.CTk):
                                      f"— sinal {acao} convertido para HOLD por segurança.")
                             acao = "HOLD"
                             sinal["action"] = "HOLD"
+
+                        # ---- EVENTO HIBRIDO: SO O GEMINI CONFIRMA ----
+                        _evento_conf = getattr(
+                            self, "_evento_hibrido_confirmando", None)
+                        _mai_janela = str(nome_janela or "").upper()
+                        if _evento_conf and _tf_papel == "gatilho":
+                            self._evento_hibrido_confirmando = None
+                            _preco_vivo_ev = None
+                            try:
+                                _fita_ev = getattr(self, "_fita", None)
+                                if _fita_ev is not None:
+                                    _preco_vivo_ev = _fita_ev.ler_preco_imediato()
+                            except Exception:
+                                _preco_vivo_ev = None
+                            _val_ev = validar_evento(
+                                _evento_conf, _preco_vivo_ev or preco)
+                            _eh_gemini = str(modelo_vencedor or "").startswith(
+                                "gemini-")
+                            if not _eh_gemini:
+                                self.log("⚡ EVENTO HÍBRIDO sem confirmacao do "
+                                         f"Gemini (quem leu foi {modelo_vencedor}); "
+                                         "sem Gemini, sem disparo por evento. HOLD.")
+                                acao = "HOLD"
+                                sinal["action"] = "HOLD"
+                            elif acao != _evento_conf.get("acao") or \
+                                    str(ativo or "").upper() != _evento_conf.get("ativo"):
+                                self.log("⚡ EVENTO HÍBRIDO recusado pelo Gemini: "
+                                         f"leu {acao} {ativo} contra o evento "
+                                         f"{_evento_conf.get('acao')} "
+                                         f"{_evento_conf.get('ativo')}. HOLD.")
+                                acao = "HOLD"
+                                sinal["action"] = "HOLD"
+                            elif not _val_ev.get("valido"):
+                                self.log("⚡ EVENTO HÍBRIDO vencido na confirmacao: "
+                                         f"{_val_ev.get('motivo')}. HOLD, nao persegue.")
+                                acao = "HOLD"
+                                sinal["action"] = "HOLD"
+                            else:
+                                self.log("⚡ EVENTO HÍBRIDO confirmado pelo Gemini "
+                                         f"({modelo_vencedor}) dentro da validade; "
+                                         "segue para as travas do motor.")
 
                         # ---- MICRO OU CHEIO? DEZ VEZES O DINHEIRO ----
                         # Ver `confundiu_micro_com_cheio`: em 04/09 a leitura
@@ -31717,7 +32713,8 @@ class SmcQuantApp(ctk.CTk):
                                                 ativo, direcao, "LOSS", rr_obtido=-1.0,
                                                 confluencias=sinal_ativo.get("confluencias"),
                                                 entry=sinal_ativo["entry"], stop=sinal_ativo["stop"],
-                                                tp1=sinal_ativo["tp1"])
+                                                tp1=sinal_ativo["tp1"],
+                                                timeframe_segundos=sinal_ativo.get("timeframe_segundos"))
                                         except Exception:
                                             pass
                                     sinal_ativo = {"estado": "ENCERRADA"}
@@ -31738,7 +32735,8 @@ class SmcQuantApp(ctk.CTk):
                                                 ativo, direcao, "WIN", rr_obtido=3.0,
                                                 confluencias=sinal_ativo.get("confluencias"),
                                                 entry=sinal_ativo["entry"], stop=sinal_ativo["stop"],
-                                                tp1=sinal_ativo["tp2"])
+                                                tp1=sinal_ativo["tp2"],
+                                                timeframe_segundos=sinal_ativo.get("timeframe_segundos"))
                                         except Exception:
                                             pass
                                     sinal_ativo = {"estado": "ENCERRADA"}
@@ -31760,7 +32758,8 @@ class SmcQuantApp(ctk.CTk):
                                                 ativo, direcao, "WIN", rr_obtido=2.0,
                                                 confluencias=sinal_ativo.get("confluencias"),
                                                 entry=sinal_ativo["entry"], stop=sinal_ativo["stop"],
-                                                tp1=sinal_ativo["tp1"])
+                                                tp1=sinal_ativo["tp1"],
+                                                timeframe_segundos=sinal_ativo.get("timeframe_segundos"))
                                         except Exception:
                                             pass
                                     msg = f"🟢 *TAKE PROFIT 1 (WIN PARCIAL) — {direcao}*\nParcial realizada em {preco}."
@@ -31803,6 +32802,8 @@ class SmcQuantApp(ctk.CTk):
                                         ativo,
                                         getattr(self, "_atr_por_ativo", None),
                                         getattr(self, "_negocios_por_ativo", None),
+                                        atr_por_ativo_tf=getattr(self, "_atr_por_ativo_tf", None),
+                                        timeframe_segundos=_tf_gatilho,
                                     ),
                                 )
                                 _orc_max = None
@@ -31909,8 +32910,11 @@ class SmcQuantApp(ctk.CTk):
                         _delta, _porques = ajuste_por_aprendizado(
                             confluencias, time.strftime('%H'))
                         if _delta:
+                            # Teto de bonus +3 (21/12): o bonus mediano era
+                            # +10 e inflava tudo para 88-94%.
+                            _delta_aplicado = min(_delta, 3.0) if _delta > 0 else _delta
                             probabilidade = round(
-                                max(0.0, min(100.0, probabilidade + _delta)), 1)
+                                max(0.0, min(92.0, probabilidade + _delta_aplicado)), 1)
                             if acao in ("BUY", "SELL"):
                                 self.log(
                                     f"🧠 APRENDIZADO: probabilidade {probabilidade_ia:.0f}% → "
@@ -31919,7 +32923,8 @@ class SmcQuantApp(ctk.CTk):
                         if acao in ("BUY", "SELL") and getattr(self, "memoria_evolutiva", None) is not None:
                             try:
                                 _cal_real = self.memoria_evolutiva.calibrar_probabilidade_real(
-                                    probabilidade_ia, ativo, acao, confluencias=confluencias)
+                                    probabilidade_ia, ativo, acao, confluencias=confluencias,
+                                    timeframe_segundos=_tf_gatilho)
                                 if _cal_real.get("trava_anti_eco_acionada"):
                                     probabilidade = _cal_real["probabilidade_ajustada"]
                                     self.log(f"🛡️ [TRAVA ANTI-ALUCINAÇÃO APRENDIZADO] {_cal_real.get('motivo')}. "
@@ -31974,6 +32979,28 @@ class SmcQuantApp(ctk.CTk):
                                     f"📰 MACRO: probabilidade {_antes_macro:.0f}% → "
                                     f"{probabilidade:.0f}% ({_dmac:+.1f} pts — dado "
                                     "recém-publicado). " + " · ".join(_pmac))
+
+                        # SELO DE QUALIDADE DE CONTEXTO (pacote 22/12):
+                        # obstrução/minimizada/sem timeframe = não operável;
+                        # modelo local/degradado rebaixa; sem calibração teto 85.
+                        if _pacote is not None and acao in ("BUY", "SELL"):
+                            _txt_sinal = (str(sinal.get("market_analysis") or "")
+                                          + " " + " ".join(str(c) for c in (confluencias or []))).lower()
+                            _modelo_txt = str(getattr(self, "_ultimo_modelo_usado", "") or "").lower()
+                            _pode_ctx, _prob_ctx, _mot_ctx = selo_qualidade_contexto(
+                                timeframe_confirmado=bool(_tf_confirmado),
+                                obstrucao=("obstru" in _txt_sinal),
+                                janela_minimizada=bool(getattr(self, "_janela_minimizada_ciclo", False)),
+                                modelo_local=any(k in _modelo_txt for k in ("local", "ollama", "qwen")),
+                                probabilidade=probabilidade)
+                            if _prob_ctx is not None:
+                                probabilidade = _prob_ctx
+                            if not _pode_ctx:
+                                acao = "HOLD"
+                                self.log("🚫 SELO DE CONTEXTO: leitura não operável ("
+                                         + "; ".join(_mot_ctx) + "). Sem ordem nova.")
+                            elif _mot_ctx:
+                                self.log("🏷️ SELO DE CONTEXTO: " + "; ".join(_mot_ctx))
 
                         # PISO DE QUALIDADE — decisão de código, em função pura e
                         # testada (ver tests/test_piso_qualidade.py). Desde
@@ -32035,8 +33062,21 @@ class SmcQuantApp(ctk.CTk):
                             # lá — com a automação ligada eu agora RESOLVO isso
                             # apertando o botão da Tradovate (inclusive zerando posição se
                             # o trader configurou virada de mão).
+                            _seq = getattr(self, "_virada_seq", None)
+                            if _seq is None:
+                                _seq = self._virada_seq = {}
+                            _chave_v = (ativo, acao)
+                            _seq[_chave_v] = int(_seq.get(_chave_v, 0)) + 1
+                            _pode_liq, _mot_liq = (virada_pode_liquidar(
+                                probabilidade, PROBABILIDADE_MINIMA, MARGEM_ANTI_CHICOTE,
+                                confirmacoes=_seq[_chave_v], fechamento_candle=True)
+                                if _pacote is not None else (True, ""))
+                            if not _pode_liq:
+                                self.log(f"↩️ VIRADA SEM LIQUIDAR: {_mot_liq}. "
+                                         "Pendentes canceladas no diário, posição segue gerida por stop/alvo.")
                             self._resolver_ordens_orfas_na_corretora(
-                                f"cenário mudou para {acao}", permitir_liquidar_posicao=True)
+                                f"cenário mudou para {acao}",
+                                permitir_liquidar_posicao=bool(_pode_liq))
                             if sid_inv in getattr(self, "_sinais_notificados", set()):
                                 self._sinais_notificados.discard(sid_inv)
                             # VIRADA REGISTRADA (03/12): o cenário inverteu
@@ -32088,6 +33128,8 @@ class SmcQuantApp(ctk.CTk):
                                     ativo,
                                     getattr(self, "_atr_por_ativo", None),
                                     getattr(self, "_negocios_por_ativo", None),
+                                    atr_por_ativo_tf=getattr(self, "_atr_por_ativo_tf", None),
+                                    timeframe_segundos=_tf_gatilho,
                                 ),
                             )
                             _ok_stop, _tk_stop, _motivo_stop = avaliar_tamanho_do_stop(
@@ -32377,6 +33419,111 @@ class SmcQuantApp(ctk.CTk):
                                     self.agente_autocorretivo.intervir_em_falha_runtime(
                                         _e_reg, onde_quebrou(_e_reg) or "market_regime", log_fn=self.log)
 
+                        # GATES PREDITIVOS (21/12): uma decisao por ativo,
+                        # distancia da entrada, incerteza e tentativas.
+                        if (acao in ("BUY", "SELL") and qualidade_ok and not repetido
+                                and MaquinaCenario is not None):
+                            try:
+                                if not hasattr(self, "_maquina_cenario"):
+                                    self._maquina_cenario = MaquinaCenario()
+                                _pos_gate = carregar_posicoes()
+                                _incertas = (incertos_que_congelam(
+                                    _pos_gate, conta_id=conta_ativa_id(),
+                                    ativo=ativo)
+                                    if incertos_que_congelam else [])
+                                if _incertas:
+                                    self._maquina_cenario.marcar_incerto(
+                                        conta_ativa_id(), ativo,
+                                        f"{len(_incertas)} registro(s) incerto(s) sem reconciliar")
+                                _reg = self._maquina_cenario.registrar_leitura(
+                                    conta_ativa_id(), ativo, acao,
+                                    sinal.get("entry_price"), sinal.get("stop_loss"),
+                                    sinal.get("take_profit_1"), sinal.get("take_profit_2"),
+                                    preco, janela=nome_janela,
+                                    probabilidade=probabilidade,
+                                    timeframe_segundos=_tf_gatilho,
+                                    papel=_tf_papel,
+                                    timeframe_confirmado=_tf_confirmado)
+                                if not _reg.get("pode_ordem"):
+                                    repetido = True
+                                    self.log(f"🧭 PREDITIVO: {_reg.get('motivo')}")
+                                else:
+                                    _atr_gate = None
+                                    try:
+                                        _chave_atr = (raiz_do_contrato(ativo)
+                                                      or str(ativo).upper())
+                                        _atr_gate = (getattr(self, "_atr_por_ativo_tf", {})
+                                                     or {}).get((_chave_atr, _tf_gatilho),
+                                                                {}).get("atr")
+                                        if _atr_gate is None and _tf_gatilho == 300:
+                                            _atr_gate = (getattr(self, "_atr_por_ativo", {})
+                                                         or {}).get(_chave_atr, {}).get("atr")
+                                    except Exception:
+                                        _atr_gate = None
+                                    _dist = avaliar_distancia(
+                                        acao, preco, sinal.get("entry_price"),
+                                        atr=_atr_gate,
+                                        timeframe_segundos=_tf_gatilho or 300)
+                                    if _pacote is not None and acao in ("BUY", "SELL"):
+                                        if not _atr_gate:
+                                            repetido = True
+                                            self.log("📐 SEM ATR FRESCO DO TIMEFRAME DO GATILHO: "
+                                                     "não dimensiono com ATR de outro timeframe. Sem ordem nova.")
+                                        else:
+                                            _tk_g = tick_do_ativo(ativo) or 0.25
+                                            _stop_tk = abs(float(sinal.get("entry_price") or 0)
+                                                           - float(sinal.get("stop_loss") or 0)) / _tk_g
+                                            _ok_mult, _mult = multiplo_atr_ok(_stop_tk, _atr_gate, _tk_g)
+                                            if _ok_mult is False:
+                                                repetido = True
+                                                self.log(f"📐 STOP {_mult}× ATR DO GATILHO fora de "
+                                                         "0,8–2,5×: cenário recusado no gate.")
+                                    if _atr_gate:
+                                        try:
+                                            _stop_pts = abs(float(sinal.get("entry_price"))
+                                                            - float(sinal.get("stop_loss")))
+                                            _alvo_pts = abs(float(sinal.get("take_profit_1"))
+                                                            - float(sinal.get("entry_price")))
+                                            self.log(
+                                                f"⏱️ Normalizacao {_tf_rotulo}: ATR "
+                                                f"{_atr_gate:.2f} pts · stop "
+                                                f"{_stop_pts / _atr_gate:.2f} ATR · alvo1 "
+                                                f"{_alvo_pts / _atr_gate:.2f} ATR · "
+                                                "travas fixas de ticks e R:R intactas.")
+                                        except Exception:
+                                            pass
+                                    _exp_rec = len([x for x in _pos_gate
+                                                    if x.get("status") == "CANCELADA"
+                                                    and str(x.get("data_criacao", "")).startswith(
+                                                        time.strftime("%d/%m/%Y"))])
+                                    _prob_cal, _det_cal = calibrar_probabilidade(
+                                        probabilidade, distancia=_dist.get("distancia"),
+                                        contradicao=bool(_reg.get("contradicao")),
+                                        expiradas_recentes=min(_exp_rec, 5))
+                                    if _prob_cal != probabilidade:
+                                        self.log(f"🧭 Probabilidade calibrada {probabilidade:.0f}% → "
+                                                 f"{_prob_cal:.0f}% ({_det_cal}).")
+                                        probabilidade = _prob_cal
+                                    if not _dist.get("pode_pendente"):
+                                        repetido = True
+                                        self.log(f"🧭 CENÁRIO ARMADO SEM ORDEM: {_dist.get('motivo')}. "
+                                                 "O loop tático vigia a zona na fita.")
+                                    _tent = tentativas_do_dia(
+                                        _pos_gate, time.strftime("%d/%m/%Y"))
+                                    _max_ops = int(float(plano_da_conta_ativa().get(
+                                        "max_operacoes_dia", 6) or 6))
+                                    if _tent >= _max_ops:
+                                        repetido = True
+                                        self.log(f"🛑 FREIO DE TENTATIVAS: {_tent} tentativa(s) enviada(s) hoje "
+                                                 f"(expirada/cancelada conta) contra teto de {_max_ops}.")
+                            except Exception as _e_pred:
+                                if not _tf_confirmado:
+                                    repetido = True
+                                    self.log(f"⚠️ gate preditivo falhou ({_e_pred}) e o "
+                                             "timeframe nao esta confirmado; sem ordem nova.")
+                                else:
+                                    self.log(f"⚠️ gate preditivo falhou ({_e_pred}); seguindo pelas travas antigas.")
+
                         # Só cria sinal com preços VÁLIDOS (>0), preço de tela lido E que
                         # passe no piso de qualidade, e que NÃO seja um rompimento falso num range.
                         if sinal_ativo["estado"] == "ENCERRADA" and acao in ("BUY", "SELL") \
@@ -32407,6 +33554,8 @@ class SmcQuantApp(ctk.CTk):
                                 "tp1": sinal.get("take_profit_1"),
                                 "tp2": sinal.get("take_profit_2"),
                                 "candles": 0,
+                                "timeframe_segundos": _tf_gatilho,
+                                "timeframe_rotulo": _tf_rotulo,
                                 "tp1_notificado": False,
                                 "sinal_id": novo_sinal_id,   # elo com a decisão do trader
                                 "confluencias": list(confluencias),  # p/ o aprendizado
@@ -32420,8 +33569,27 @@ class SmcQuantApp(ctk.CTk):
                             # (Margem, Risco%, Drawdown) e no valor por ponto do
                             # ativo identificado no gráfico, na CONTA SELECIONADA.
                             plano = plano_da_conta_ativa()
+                            # FÔLEGO REAL: lê CAPITAL/trailing da plataforma
+                            # antes de dimensionar; sem leitura, o
+                            # dimensionamento com perfil devolve 0.
+                            try:
+                                _bot_f = getattr(self, "_tv_bot", None)
+                                if _bot_f is not None and hasattr(_bot_f, "ler_conta_folego"):
+                                    _folego_lido = _bot_f.ler_conta_folego() or {}
+                                    for _k in ("capital_plataforma", "piso_plataforma",
+                                               "trailing_restante_plataforma", "folego_ts"):
+                                        if _folego_lido.get(_k) is not None:
+                                            plano[_k] = _folego_lido[_k]
+                            except Exception:
+                                pass
+                            _atr_dim = (atr_do_gatilho(
+                                getattr(self, "_atr_por_ativo_tf", None),
+                                raiz_do_contrato(ativo) or str(ativo).upper(),
+                                _tf_gatilho) if _pacote is not None else None)
                             sizing = dimensionar_pelo_plano(
-                                sinal_ativo["entry"], sinal_ativo["stop"], ativo, plano)
+                                sinal_ativo["entry"], sinal_ativo["stop"], ativo, plano,
+                                atr_pts=_atr_dim,
+                                atr_referencia_pts=plano.get("atr_referencia_pts"))
 
                             # R:R do relatório é SEMPRE calculado dos preços reais (nunca
                             # vem do texto da IA), e agora do ALVO QUE DE FATO APROVOU.
@@ -32581,7 +33749,7 @@ class SmcQuantApp(ctk.CTk):
                                 and rr_sinal >= RR_MINIMO_FUGA_VIRADA)
                             _autonomo = self._modo_autonomo() and not _e_aumento and (not _virada_recente or _fuga_virada)
                             mensagem_wpp = (
-                                f"📘 *Estudo de Cenário — {ativo}*\n"
+                                f"📘 *Estudo de Cenário — {ativo} · {_tf_rotulo}*\n"
                                 f"🕐 {time.strftime('%d/%m/%Y %H:%M:%S')}\n"
                                 f"Viés: *{'Alta (compradora)' if acao == 'BUY' else 'Baixa (vendedora)'}*\n"
                                 f"Confiança: *{confianca}%*  |  Probabilidade: *{probabilidade}%*\n\n"
@@ -32790,6 +33958,7 @@ class SmcQuantApp(ctk.CTk):
 
                             mensagem_info = (
                                 f"{cabecalho}\n"
+                                f"Timeframe: {_tf_rotulo}\n"
                                 f"Preço atual: {preco}  |  Confiança: {_confianca_rel}%  |  Probabilidade: {_prob_rel}%"
                                 f"{bloco_confluencias}\n\n"
                                 # SEM TESOURA AQUI. Quem cuida do tamanho é
@@ -32968,11 +34137,35 @@ def tela_de_ativacao():
     return resultado["ok"]
 
 
+def _instancia_unica_ou_sair():
+    """Uma instancia so. Duas abertas duplicam ciclo, relatorio e salvam
+    config uma por cima da outra (21/12: smc_launch 16:37 + main_app
+    direto 16:50). Mutex nomeado do Windows; fora dele, nao bloqueia."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        mutex = kernel32.CreateMutexW(None, False, "SMCQuantProInstanciaUnica")
+        if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            print("SMC Quant Pro ja esta aberto; segunda instancia encerrada.")
+            sys.exit(0)
+        return mutex
+    except SystemExit:
+        raise
+    except Exception:
+        return None
+
+
 if __name__ == "__main__":
+    _mutex_instancia_unica = _instancia_unica_ou_sair()
     liberado, motivo = verificar_licenca_valida()
     if not liberado:
         # Precisa ativar (ou revalidar). Mostra a tela de ativação.
         if not tela_de_ativacao():
             sys.exit(0)  # usuário fechou sem ativar
     app = SmcQuantApp()
+    if "--autostart-motor" in sys.argv:
+        app.withdraw()
+        app.after(2500, app.iniciar)
     app.mainloop()

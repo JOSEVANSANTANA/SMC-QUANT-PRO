@@ -324,11 +324,44 @@ def janela_sem_roubar_foco(janela):
     (ou a versão do Tk não conhece o comando). Nunca levanta exceção: um aviso
     na tela não pode derrubar o programa.
     """
+    if E_WINDOWS:
+        # WS_EX_NOACTIVATE: a janela aparece sem virar janela ativa e sem
+        # tirar o foco de quem esta usando o PC. Sem isto, o Toplevel do Tk
+        # no Windows ativa o SMC a cada analise (relato de Josevan 20/12).
+        try:
+            janela.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(janela.winfo_id()) or janela.winfo_id()
+            GWL_EXSTYLE = -20
+            WS_EX_NOACTIVATE = 0x08000000
+            WS_EX_TOOLWINDOW = 0x00000080
+            atual = ctypes.windll.user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+            ctypes.windll.user32.SetWindowLongPtrW(
+                hwnd, GWL_EXSTYLE, atual | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+            return True
+        except Exception:
+            return False
     if not E_MACOS:
         return False
     try:
         janela.tk.call("::tk::unsupported::MacWindowStyle", "style",
                        janela._w, "help", "noActivates")
+        return True
+    except Exception:
+        return False
+
+
+def mostrar_sem_ativar(janela):
+    """Mostra a janela SEM ativar: SW_SHOWNOACTIVATE no Windows."""
+    if E_WINDOWS:
+        try:
+            janela_sem_roubar_foco(janela)
+            hwnd = ctypes.windll.user32.GetParent(janela.winfo_id()) or janela.winfo_id()
+            ctypes.windll.user32.ShowWindow(hwnd, 4)  # SW_SHOWNOACTIVATE
+            return True
+        except Exception:
+            return False
+    try:
+        janela.deiconify()
         return True
     except Exception:
         return False
@@ -818,9 +851,18 @@ def capturar_aba_cdp(id_aba, porta=PORTA_CDP_PADRAO):
             # não custa leitura nenhuma: a imagem é reduzida para 1568px antes
             # de subir para o modelo de qualquer forma, e a 92 o dígito do
             # preço sai limpo.
+            # Emulacao de foco DENTRO da pagina: a aba continua se achando
+            # visivel e redesenhando mesmo com a janela minimizada/coberta,
+            # sem Page.bringToFront, sem tocar no HWND e sem roubar foco.
+            try:
+                ws.enviar(_json.dumps({"id": 0, "method": "Emulation.setFocusEmulationEnabled",
+                                       "params": {"enabled": True}}))
+            except Exception:
+                pass
             ws.enviar(_json.dumps({"id": 1, "method": "Page.captureScreenshot",
                                    "params": {"format": "jpeg",
-                                              "quality": 92}}))
+                                              "quality": 92,
+                                              "fromSurface": True}}))
             fim = time.time() + 20
             while time.time() < fim:
                 bruto = ws.receber()
@@ -842,6 +884,154 @@ def capturar_aba_cdp(id_aba, porta=PORTA_CDP_PADRAO):
                 pass
     except Exception:
         return None
+
+
+def capturar_por_titulo_cdp(nome_janela, porta=PORTA_CDP_PADRAO):
+    """Captura a aba do Chrome cujo titulo casa com a janela monitorada.
+
+    21/12: a janela Tradovate minimizada pulou 21 ciclos e ordens ficaram
+    incertas. A aba pelo CDP nao depende da janela visivel, nao restaura,
+    nao traz para frente e nao rouba foco. Devolve imagem PIL ou None.
+    Casa por trecho do titulo (sem o sufixo ' - Google Chrome')."""
+    nome = str(nome_janela or "").strip()
+    if not nome:
+        return None
+    alvo_txt = nome.replace(" - Google Chrome", "").strip().lower()
+    try:
+        abas = abas_chrome(porta, forcar=True)
+    except Exception:
+        return None
+    candidatas = [a for a in abas if alvo_txt and alvo_txt in str(a.get("titulo") or "").lower()]
+    if not candidatas:
+        # Titulo da aba pode ser so 'Tradovate'; casa pela palavra da janela.
+        chave = "contexto" if "contexto" in alvo_txt else ("5m" if "5m" in alvo_txt else "")
+        if chave:
+            candidatas = [a for a in abas if chave in str(a.get("titulo") or "").lower()
+                          and "tradovate" in str(a.get("url") or "").lower()]
+    for aba in candidatas:
+        img = capturar_aba_cdp(aba["id"], porta)
+        if img is not None:
+            return img
+    return None
+
+
+
+def _avaliar_js_aba_cdp(id_aba, expressao, porta=PORTA_CDP_PADRAO):
+    """Runtime.evaluate numa aba, sem foco e sem trazer janela p/ frente."""
+    try:
+        import json as _json
+        alvo = next((a for a in abas_chrome(porta, forcar=True)
+                     if a["id"] == str(id_aba)), None)
+        if not alvo or not alvo["ws"]:
+            return None
+        import tradovate_auto
+        resto = alvo["ws"].split("://", 1)[1]
+        hostporta, caminho = resto.split("/", 1)
+        host, prt = hostporta.split(":")
+        ws = tradovate_auto._WebSocketMinimo(host, int(prt), "/" + caminho)
+        try:
+            ws.enviar(_json.dumps({"id": 7, "method": "Runtime.evaluate",
+                                   "params": {"expression": expressao,
+                                              "returnByValue": True}}))
+            fim = time.time() + 8
+            while time.time() < fim:
+                bruto = ws.receber()
+                if not bruto:
+                    continue
+                msg = _json.loads(bruto)
+                if msg.get("id") != 7:
+                    continue
+                return ((msg.get("result") or {}).get("result") or {}).get("value")
+            return None
+        finally:
+            try:
+                ws.fechar()
+            except Exception:
+                pass
+    except Exception:
+        return None
+
+
+# JS de leitura do timeframe: cabecalhos das abas internas do grafico
+# (lm_header) com a cor de cada rotulo — a aba ATIVA vem em cor escura,
+# as inativas em cinza claro (provado no DOM em 21/12: ativa rgb(71,79,102),
+# inativa rgb(189,193,199)) — e a toolbar do grafico visivel.
+_JS_TIMEFRAMES = r"""(()=>{const out={cabecalhos:[],toolbars:[]};
+for(const h of document.querySelectorAll('.lm_header')){
+  const spans=[];for(const e of h.querySelectorAll('span')){
+    const t=(e.innerText||e.textContent||'').trim();
+    if(!/^\d+(?:[.,]\d+)?[smh]$/i.test(t))continue;
+    const r=e.getBoundingClientRect();if(r.width<5||r.height<5)continue;
+    spans.push({t:t,cor:getComputedStyle(e).color,x:Math.round(r.x)});}
+  if(spans.length)out.cabecalhos.push({texto:(h.innerText||'').trim().replace(/\s+/g,' ').slice(0,120),spans:spans});}
+for(const e of document.querySelectorAll('.chart-toolbars')){
+  const t=(e.innerText||e.textContent||'').trim();
+  if(/^\d+(?:[.,]\d+)?[smh]$/i.test(t))out.toolbars.push(t);}
+return out})()"""
+
+
+def _luminancia_cor(cor):
+    import re as _re
+    nums = [float(x) for x in _re.findall(r"[\d.]+", str(cor or ""))[:3]]
+    if len(nums) < 3:
+        return 255.0
+    return 0.299 * nums[0] + 0.587 * nums[1] + 0.114 * nums[2]
+
+
+def detectar_timeframes_cdp(nome_janela, porta=PORTA_CDP_PADRAO):
+    """Timeframes REAIS das abas internas do grafico, por janela.
+
+    Devolve {confirmado, segundos, gatilho_segundos, contexto_segundos,
+    fonte, textos}. Sem aba CDP ou sem rotulo legivel: confirmado=False
+    e segundos vazio — quem chama NAO assume 5m. Nome da janela e so
+    endereco de captura; papel se decide pelo tempo, nao pelo nome.
+    """
+    vazio = {"confirmado": False, "segundos": [], "gatilho_segundos": None,
+             "contexto_segundos": None, "fonte": "", "textos": []}
+    try:
+        from timeframe_grafico import parse_timeframe_texto
+    except Exception:
+        return vazio
+    nome = str(nome_janela or "").strip()
+    alvo_txt = nome.replace(" - Google Chrome", "").strip().lower()
+    try:
+        abas = abas_chrome(porta, forcar=True)
+    except Exception:
+        return vazio
+    candidatas = [a for a in abas
+                  if alvo_txt and alvo_txt in str(a.get("titulo") or "").lower()]
+    if not candidatas:
+        candidatas = [a for a in abas
+                      if "tradovate" in str(a.get("url") or "").lower()]
+    for aba in candidatas:
+        dados = _avaliar_js_aba_cdp(aba["id"], _JS_TIMEFRAMES, porta)
+        if not isinstance(dados, dict):
+            continue
+        segundos, textos = [], []
+        for cab in dados.get("cabecalhos") or []:
+            textos.append(str(cab.get("texto") or ""))
+            spans = cab.get("spans") or []
+            # Ativa = rotulo escuro; inativa = cinza claro. Se todos
+            # tiverem a mesma cor, o primeiro do grupo e o visivel.
+            escuros = [sp for sp in spans
+                       if _luminancia_cor(sp.get("cor")) < 130]
+            escolhidos = escuros[:1] if escuros else spans[:1]
+            for sp in escolhidos:
+                seg = parse_timeframe_texto(sp.get("t"))
+                if seg and seg not in segundos:
+                    segundos.append(seg)
+        for t in dados.get("toolbars") or []:
+            seg = parse_timeframe_texto(t)
+            if seg and seg not in segundos:
+                segundos.append(seg)
+        if segundos:
+            segundos.sort()
+            return {"confirmado": True, "segundos": segundos,
+                    "gatilho_segundos": segundos[0],
+                    "contexto_segundos": segundos[-1],
+                    "fonte": "DOM da aba Tradovate (lm_header/toolbar)",
+                    "textos": textos}
+    return vazio
 
 
 def _ids_na_tela():
@@ -1333,23 +1523,12 @@ def preparar_janela(handle, restaurar_se_minimizada=True):
     if E_WINDOWS:
         if not PYWIN32_DISPONIVEL:
             return True
+        # NUNCA restaurar janela minimizada nem forcar repintura: restaurar
+        # muda a tela de Josevan e RedrawWindow faz o Chrome pular. Janela
+        # minimizada = ciclo pulado, PrintWindow cuida do resto.
         try:
             if win32gui.IsIconic(handle):
-                if not restaurar_se_minimizada:
-                    return False
-                win32gui.ShowWindow(handle, 4)      # SW_SHOWNOACTIVATE
-                time.sleep(0.4)
-                try:
-                    # HWND_BOTTOM=1; NOSIZE|NOMOVE|NOACTIVATE = 0x13
-                    ctypes.windll.user32.SetWindowPos(handle, 1, 0, 0, 0, 0, 0x13)
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        try:
-            # RDW_INVALIDATE|RDW_UPDATENOW|RDW_ALLCHILDREN
-            ctypes.windll.user32.RedrawWindow(handle, None, None, 0x1 | 0x100 | 0x80)
-            time.sleep(0.15)
+                return False
         except Exception:
             pass
         return True
@@ -1851,7 +2030,7 @@ def _ocr_windows(caminho):
         resultado = await motor.recognize_async(bitmap)
         return "\n".join(l.text for l in resultado.lines)
 
-    return asyncio.run(ler())
+    return asyncio.run(asyncio.wait_for(ler(), timeout=10))
 
 
 def ler_texto_da_imagem(caminho):
@@ -2534,16 +2713,32 @@ def liberar_porta(porta=3939, so_processos=("node",)):
             continue
         try:
             if E_WINDOWS:
-                subprocess.run(["taskkill", "/PID", str(pid), "/F"],
-                               capture_output=True, timeout=8,
-                               **opcoes_subprocess())
+                r = subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                                   capture_output=True, timeout=8,
+                                   **opcoes_subprocess())
+                # Replay 20/12: o órfão PID 7204 seguia vivo e o log dizia
+                # "encerrei". Só é morto quem o taskkill confirmou.
+                if r.returncode != 0:
+                    recusados.append((pid, nome))
+                    continue
             else:
                 os.kill(pid, signal.SIGKILL)
             mortos.append((pid, nome))
         except Exception:
             recusados.append((pid, nome or "desconhecido"))
     if mortos:
-        time.sleep(0.6)      # o SO precisa de um instante para soltar a porta
+        # Espera a porta SOLTAR de verdade (até 5 s), não um sono fixo:
+        # declarar livre com o socket ainda preso fazia o motor novo nascer
+        # com EADDRINUSE e o log dizer erro e sucesso ao mesmo tempo.
+        limite = time.time() + 5
+        while time.time() < limite and _pids_na_porta(porta):
+            time.sleep(0.25)
+        restantes = _pids_na_porta(porta)
+        if restantes:
+            for pid, nome in list(mortos):
+                if pid in restantes:
+                    mortos.remove((pid, nome))
+                    recusados.append((pid, nome))
     return mortos, recusados
 
 

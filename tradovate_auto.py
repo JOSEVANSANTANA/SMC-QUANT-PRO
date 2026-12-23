@@ -249,6 +249,17 @@ def plano_trailing_inteligente(ticks_stop, rr=None, probabilidade=None,
     if eh_blindagem:
         acionar = max(2, int(round(base * 0.5)))
         distancia = max(TRAIL_TICKS_MINIMO, int(round(base * 0.45)))
+        # Pacote 22/12: piso de ruído também na Blindagem. Distância
+        # nunca menor que 0,8× o ATR do timeframe do gatilho — trail de
+        # 6 ticks contra ruído de 16 saía no respiro e devolvia o lucro.
+        if ruido is not None and ruido > 0:
+            import math as _math
+            _piso_ruido = int(_math.ceil(0.8 * ruido))
+            if _piso_ruido > distancia:
+                distancia = _piso_ruido
+                razoes.append(f"piso de ruído do gatilho: distância mínima "
+                              f"{distancia} ticks (0,8× ATR {ruido:g})")
+                acionar = max(acionar, distancia)
         razoes.append(
             f"BLINDAGEM ZERO-DEVOLUÇÃO: aciona já em 0,5R ({acionar} ticks) "
             f"com distância curta ({distancia} ticks) para travar no positivo imediato"
@@ -296,7 +307,8 @@ def plano_trailing_inteligente(ticks_stop, rr=None, probabilidade=None,
         teto_usd = dd * TRAIL_FRACAO_DO_DRAWDOWN
         ticks_que_cabem = int(teto_usd // (vt * ctr))
         if ticks_que_cabem < distancia:
-            if ticks_que_cabem >= TRAIL_TICKS_MINIMO:
+            _piso_ruido_mesa = int(__import__("math").ceil(0.8 * ruido)) if (ruido and ruido > 0) else TRAIL_TICKS_MINIMO
+            if ticks_que_cabem >= max(TRAIL_TICKS_MINIMO, _piso_ruido_mesa):
                 distancia = ticks_que_cabem
                 razoes.append(
                     f"REGRA DA MESA: com {ctr} contrato(s), devolver "
@@ -316,7 +328,7 @@ def plano_trailing_inteligente(ticks_stop, rr=None, probabilidade=None,
                     f"não ser ruído (mínimo {TRAIL_TICKS_MINIMO}). O trail vai "
                     "no mínimo, mas a posição está grande para o que sobrou "
                     "de drawdown")
-                distancia = TRAIL_TICKS_MINIMO
+                distancia = max(TRAIL_TICKS_MINIMO, _piso_ruido_mesa)
                 razoes.append(aviso_mesa)
         # Armar depois do que se pode devolver não protege nada: o acionamento
         # nunca pode ficar acima da devolução que a mesa tolera.
@@ -324,6 +336,8 @@ def plano_trailing_inteligente(ticks_stop, rr=None, probabilidade=None,
             acionar = distancia * 3
 
     distancia = max(TRAIL_TICKS_MINIMO, int(distancia))
+    if ruido is not None and ruido > 0:
+        distancia = max(distancia, int(__import__('math').ceil(0.8 * ruido)))
     acionar = max(1, int(acionar))
     return {"stop": distancia, "acionar": acionar,
             "frequencia": max(1, int(frequencia)),
@@ -778,6 +792,12 @@ class TradovateAuto:
         relativas ao topo-esquerdo da área do site). Não move o mouse real nem
         traz a janela pra frente."""
         x, y = int(round(x)), int(round(y))
+        if x < 0 or y < 0:
+            # Replay 20/12: clique injetado em y=-96, fora da tela. Ponto
+            # fora do viewport não é clique, é ruído: recusa e diz.
+            self.log(f"   ⛔ clique recusado fora da tela (x={x}, y={y}) — "
+                     "elemento fora do viewport, nada foi clicado.")
+            return
         if dry_run:
             self.log(f"   [dry-run] clicaria em (x={x}, y={y})")
             return
@@ -881,17 +901,39 @@ class TradovateAuto:
         exatamente a palavra (centro em coordenadas de página)."""
         js = """
         (function(alvos){
-          function vis(el){var r=el.getBoundingClientRect();return r.width>0&&r.height>0;}
-          var res={};
+          // 20/12: o painel do ticket rolado deixava Comprar/Vender em
+          // y=-29 e o filtro top>=0 dizia "botao nao encontrado" com o
+          // botao existindo. Aqui rolar E legitimo: o passo seguinte e
+          // clicar, e a coordenada e remedida DEPOIS da rolagem, na
+          // mesma ida. (Rolar para LER campo era o defeito da coordenada
+          // igual OBTER LUCRO/STOP LOSS; rolar para CLICAR, remedindo,
+          // e o uso certo.)
+          var achados={};
           var els=document.querySelectorAll('button,div,span,a,li,td,label,p');
           for(var i=0;i<els.length;i++){var el=els[i];
-            if(!vis(el))continue;
+            var r0=el.getBoundingClientRect();
+            if(!(r0.width>0&&r0.height>0))continue;
             var t=(el.textContent||'').trim();
             for(var j=0;j<alvos.length;j++){var a=alvos[j];
-              if(t===a){var r=el.getBoundingClientRect();var area=r.width*r.height;
-                if(!res[a]||area<res[a].area){
-                  res[a]={area:area,x:Math.round(r.x+r.width/2),
-                          y:Math.round(r.y+r.height/2)};}}}}
+              if(t===a){var area=r0.width*r0.height;
+                if(!achados[a]||area<achados[a].area){
+                  achados[a]={el:el,area:area};}}}}
+          var res={};
+          for(var k in achados){
+            var alvo=achados[k].el;
+            var r=alvo.getBoundingClientRect();
+            if(r.top<0||r.left<0||r.bottom>window.innerHeight||
+               r.right>window.innerWidth){
+              try{alvo.scrollIntoView({block:'center'});}catch(e){}
+              r=alvo.getBoundingClientRect();
+            }
+            res[k]={area:achados[k].area,
+                    x:Math.round(r.x+r.width/2),
+                    y:Math.round(r.y+r.height/2),
+                    dentro_da_tela:(r.top>=0&&r.left>=0&&
+                      r.bottom<=window.innerHeight&&
+                      r.right<=window.innerWidth)};
+          }
           return JSON.stringify(res);
         })(%s)
         """ % json.dumps(palavras)
@@ -932,7 +974,9 @@ class TradovateAuto:
     _JS_CAMPOS_POR_ROTULO = r"""
     (function(pedidos, tolerancia){
       function vis(el){var r=el.getBoundingClientRect();
-        return r.width>0 && r.height>0 && r.bottom>0 && r.right>0;}
+        return r.width>0 && r.height>0 && r.top>=-2 && r.left>=-2 &&
+               r.bottom<=window.innerHeight+2 &&
+               r.right<=window.innerWidth+2;}
       function norm(s){return (s||'').replace(/\s+/g,' ').trim().toUpperCase();}
       // UMA varredura do DOM para todos os rótulos pedidos. Varrer uma vez por
       // campo era o que fazia o custo crescer junto com o formulário.
@@ -981,8 +1025,9 @@ class TradovateAuto:
           directEl = document.querySelector('[data-testid="order-ticket-quantity"] input, [data-testid*="quantity"] input, input[data-testid*="qty"]');
         }
 
-        if (directEl && vis(directEl)) {
-          var rDirect = directEl.getBoundingClientRect();
+        // SEM scrollIntoView: rolar para medir centralizava cada campo e
+    // devolvia a MESMA coordenada para OBTER LUCRO e STOP LOSS (20/12).
+    if (directEl && vis(directEl)) {
           if (p.valor !== null && p.valor !== undefined){
             directEl.focus();
             setter.call(directEl, '');
@@ -992,9 +1037,18 @@ class TradovateAuto:
             directEl.dispatchEvent(new Event('change', {bubbles:true}));
             directEl.blur();
           }
+          var rDirect = directEl.getBoundingClientRect();
+          var donoDirect = directEl.closest ? directEl.closest('[data-testid]') : null;
           return {estado:'OK', valor:String(directEl.value||''),
                   x:Math.round(rDirect.x + rDirect.width/2),
                   y:Math.round(rDirect.y + rDirect.height/2),
+                  top:Math.round(rDirect.top), left:Math.round(rDirect.left),
+                  width:Math.round(rDirect.width), height:Math.round(rDirect.height),
+                  testid:(directEl.getAttribute('data-testid') ||
+                          (donoDirect ? donoDirect.getAttribute('data-testid') : '') || ''),
+                  dentro_da_tela:(rDirect.top>=-2 && rDirect.left>=-2 &&
+                    rDirect.bottom<=window.innerHeight+2 &&
+                    rDirect.right<=window.innerWidth+2),
                   via:'data-testid'};
         }
 
@@ -1016,7 +1070,8 @@ class TradovateAuto:
           if (achou < 0) linhas.push(c);
           else if (c.area < linhas[achou].area) linhas[achou] = c;
         }
-        if (p.ocorrencia >= linhas.length)
+        if (/PREÇO|PRICE|QTD|TAMANHO/.test(rotNorm)) linhas.sort(function(a,b){return a.r.left-b.r.left;});
+    if (p.ocorrencia >= linhas.length)
           return {estado:'OCORRENCIA_INEXISTENTE', quantas:linhas.length};
         var lr = linhas[p.ocorrencia].r;
         var meio = lr.top + lr.height/2;
@@ -1074,6 +1129,7 @@ class TradovateAuto:
           return {estado:'CAMPO_NAO_ACHADO'};
         }
         var el = melhor.el;
+        /* sem rolar: coordenada e a do rect atual */
         if (p.valor !== null && p.valor !== undefined){
           el.focus();
           setter.call(el, '');
@@ -1083,9 +1139,16 @@ class TradovateAuto:
           el.dispatchEvent(new Event('change', {bubbles:true}));
           el.blur();
         }
+        var rFinal = el.getBoundingClientRect();
         return {estado:'OK', valor:String(el.value||''),
-                x:Math.round(melhor.r.x + melhor.r.width/2),
-                y:Math.round(melhor.r.y + melhor.r.height/2)};
+                x:Math.round(rFinal.x + rFinal.width/2),
+                y:Math.round(rFinal.y + rFinal.height/2),
+                top:Math.round(rFinal.top), left:Math.round(rFinal.left),
+                width:Math.round(rFinal.width), height:Math.round(rFinal.height),
+                dentro_da_tela:(rFinal.top>=-2 && rFinal.left>=-2 &&
+                  rFinal.bottom<=window.innerHeight+2 &&
+                  rFinal.right<=window.innerWidth+2),
+                via:'rotulo'};
       }
 
       var saida = [];
@@ -1115,6 +1178,35 @@ class TradovateAuto:
             saida = []
         if len(saida) != len(corpo):
             saida = [{"estado": "SEM_RESPOSTA"} for _ in corpo]
+        # ALIASES DO TICKET (replay 20/12): a quantidade se chama TAMANHO
+        # na Tradovate em português e o preço pode vir como PRICE. Sem o
+        # alias, QTD não mirava e PREÇO lia o vizinho 'Tamanho'. O fallback
+        # só roda quando o rótulo principal NÃO achou campo, ou seja, nada
+        # foi escrito ainda, então tentar o alias é seguro.
+        _ALIASES = {"QTD": ("TAMANHO", "SIZE", "QUANTIDADE", "QTY"),
+                    "PREÇO": ("PRICE",), "PRECO": ("PRICE",)}
+        for i, pedido in enumerate(corpo):
+            if saida[i].get("estado") == "OK":
+                continue
+            for alias in _ALIASES.get(pedido["rotulo"].upper(), ()):
+                alt = dict(pedido, rotulo=alias)
+                js_alt = self._JS_CAMPOS_POR_ROTULO % (
+                    json.dumps([alt]), json.dumps(int(tolerancia)))
+                try:
+                    r_alt = json.loads(self.avaliar_js(js_alt) or "[]") or []
+                except ConexaoPerdida:
+                    raise
+                except Exception:
+                    r_alt = []
+                if r_alt and r_alt[0].get("estado") == "OK":
+                    # Leitura de texto vizinho não é campo: 'Tamanho' lido
+                    # como valor do PREÇO era o rótulo do lado, não preço.
+                    if pedido["valor"] is None and \
+                            str(r_alt[0].get("valor") or "").strip().upper() \
+                            in ("TAMANHO", "SIZE", "QTD", "PREÇO", "PRICE"):
+                        continue
+                    saida[i] = r_alt[0]
+                    break
         return saida
 
     def _campo_por_rotulo(self, rotulo, valor=None, ocorrencia=0, tolerancia=18):
@@ -2346,6 +2438,55 @@ class TradovateAuto:
             "horario_mercado": d.get("horario_mercado"),
         }
 
+    _JS_FOLEGO = r"""
+    (function(){
+      function txt(el){try{return (el.innerText||el.textContent||'')
+        .replace(/\s+/g,' ').trim();}catch(e){return '';}}
+      function norm(s){return (s||'').toString().normalize('NFD')
+        .replace(/[\u0300-\u036f]/g,'').toLowerCase();}
+      function num(s){var t=String(s||'').replace(/[^0-9.,-]/g,'');
+        if(!t) return null;
+        if(t.indexOf(',')>-1&&t.indexOf('.')>-1){
+          t=(t.lastIndexOf(',')>t.lastIndexOf('.'))?t.replace(/\./g,'').replace(',','.')
+            :t.replace(/,/g,'');}
+        else if(t.indexOf(',')>-1){t=(t.split(',')[1]||'').length===3
+          ?t.replace(',',''):t.replace(',','.');}
+        var v=parseFloat(t); return isNaN(v)?null:v;}
+      var achados={};
+      var els=document.querySelectorAll('div,span,td,li,p');
+      for(var i=0;i<els.length;i++){
+        var t=txt(els[i]); if(!t||t.length>160) continue;
+        var n=norm(t);
+        var m=t.match(/-?[0-9][0-9.,]*/g); if(!m) continue;
+        var v=num(m[m.length-1]); if(v===null) continue;
+        if(/(^| )capital( |$|:)/.test(n)&&achados.capital===undefined) achados.capital=v;
+        if(/rebaixamento/.test(n)&&achados.trailing===undefined) achados.trailing=v;
+        if(/limite de perdas do dia/.test(n)&&achados.limite_dia===undefined) achados.limite_dia=v;
+      }
+      return JSON.stringify(achados);
+    })()
+    """
+
+    def ler_conta_folego(self):
+        """CAPITAL e trailing restante lidos da tela, com carimbo.
+
+        Devolve dict vazio quando não lê: sem leitura confiável, quem
+        dimensiona com perfil Apex não envia (pacote 22/12).
+        """
+        import time as _time
+        try:
+            d = json.loads(self.avaliar_js(self._JS_FOLEGO) or "{}")
+        except Exception:
+            return {}
+        out = {}
+        if d.get("capital") is not None:
+            out["capital_plataforma"] = float(d["capital"])
+        if d.get("trailing") is not None:
+            out["trailing_restante_plataforma"] = float(d["trailing"])
+        if out:
+            out["folego_ts"] = _time.time()
+        return out
+
     def diagnosticar_posicoes(self):
         """Dump do que a leitura enxerga. Se a detecção não pegar na SUA tela,
         rode isto e me mande o resultado — com ele eu acerto sem chutar."""
@@ -3247,6 +3388,156 @@ class TradovateAuto:
                      "no meio do pregão é pior do que parar e te avisar.)")
         return ok
 
+
+    def _confirmar_dialogo_envio(self, palavra_dir, qtd=None, preco=None,
+                                 timeout=8.0):
+        """Confirma o dialogo de confirmacao da Tradovate apos Enviar.
+
+        20/12/2026 09:05: o clique em Enviar abriu 'Comprar 6 LMT em
+        27065.00?' com checkbox NAO MOSTRAR NOVAMENTE e botoes
+        Comprar/Cancelar; o codigo declarou Enviada sem tratar o dialogo
+        e a ordem ficou travada na tela. Agora: detecta o dialogo, marca
+        NAO MOSTRAR NOVAMENTE se presente e desmarcado, confere lado,
+        quantidade e preco no texto e confirma Comprar/Vender conforme o
+        lado. Sem dialogo dentro do timeout, segue (a plataforma pode
+        nao pedir confirmacao). Dialogo divergente ou travado vira erro
+        explicito, nunca 'enviada' no escuro.
+        """
+        alvo = "comprar" if str(palavra_dir).lower().startswith("compr") else "vender"
+        js = r"""
+        (function(alvo, qtd, preco){
+          function vis(el){try{var r=el.getBoundingClientRect();
+            var s=getComputedStyle(el);
+            return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none';}
+            catch(e){return false;}}
+          function txt(el){try{return (el.innerText||el.textContent||'')
+            .replace(/\s+/g,' ').trim();}catch(e){return '';}}
+          function norm(s){return (s||'').toString().normalize('NFD')
+            .replace(/[\u0300-\u036f]/g,'').toLowerCase();}
+          var botoes=[].slice.call(document.querySelectorAll(
+            'button,[role=button],a,input[type=button],input[type=submit]'))
+            .filter(vis);
+          function rotulo(b){return norm(b.value||txt(b)).trim();}
+          var cancelar=botoes.filter(function(b){
+            return /^(cancelar|cancel)$/.test(rotulo(b));})[0];
+          var confirmar=botoes.filter(function(b){
+            var t=rotulo(b);
+            return t===alvo || (alvo==='comprar'&&t==='buy') ||
+                   (alvo==='vender'&&t==='sell');});
+          if(!cancelar || !confirmar.length)
+            return JSON.stringify({achou:false});
+          // O dialogo e o menor ancestral comum de Cancelar e Confirmar
+          // cujo texto fala da ordem (LMT/STP/limite/stop + ?).
+          var caixa=null, no=cancelar;
+          for(var i=0;i<8&&no;i++){
+            no=no.parentElement; if(!no) break;
+            var t=txt(no), n=norm(t);
+            if(t.length<600 && t.indexOf('?')>=0 &&
+               /(lmt|stp|limite|stop|mercado|market)/.test(n) &&
+               confirmar.some(function(b){return no.contains(b);})){
+              caixa=no; break;
+            }
+          }
+          if(!caixa) return JSON.stringify({achou:false});
+          var texto=txt(caixa), ntexto=norm(texto);
+          var botao=confirmar.filter(function(b){return caixa.contains(b);})[0];
+          if(!botao) return JSON.stringify({achou:false});
+          // Divergencia de lado/qtd/preco: nao confirma nada.
+          var ladoOk = ntexto.indexOf(alvo)>=0 ||
+            (alvo==='comprar'&&/\bbuy\b/.test(ntexto)) ||
+            (alvo==='vender'&&/\bsell\b/.test(ntexto));
+          if(!ladoOk) return JSON.stringify({achou:true, divergente:'lado',
+            texto:texto.slice(0,200)});
+          if(qtd && !(new RegExp('(^|[^0-9])'+qtd+'([^0-9]|$)')).test(texto))
+            return JSON.stringify({achou:true, divergente:'qtd',
+              texto:texto.slice(0,200)});
+          if(preco){
+            var p=String(preco).replace('.', '[.,]');
+            if(!(new RegExp(p)).test(texto))
+              return JSON.stringify({achou:true, divergente:'preco',
+                texto:texto.slice(0,200)});
+          }
+          var marcado=false, jaMarcado=false, temCheckbox=false;
+          var cbs=[].slice.call(caixa.querySelectorAll(
+            'input[type=checkbox],[role=checkbox]')).filter(vis);
+          for(var k=0;k<cbs.length;k++){
+            var cb=cbs[k];
+            var perto=norm(txt(cb.parentElement||cb));
+            if(!/(nao mostrar|don't show|do not show|nao perguntar|don't ask)/.test(perto)
+               && cbs.length>1) continue;
+            temCheckbox=true;
+            var ligado = cb.checked===true ||
+              cb.getAttribute('aria-checked')==='true';
+            if(ligado){ jaMarcado=true; }
+            else { try{ cb.click(); marcado=true; }catch(e){} }
+            break;
+          }
+          try{ botao.click(); }catch(e){
+            return JSON.stringify({achou:true, confirmou:false,
+              erro:String(e), texto:texto.slice(0,200)}); }
+          return JSON.stringify({achou:true, confirmou:true,
+            checkbox:temCheckbox, checkbox_marcado:marcado,
+            checkbox_ja_marcado:jaMarcado, texto:texto.slice(0,200)});
+        })(__ALVO__, __QTD__, __PRECO__)
+        """
+        js = (js.replace("__ALVO__", json.dumps(alvo))
+                .replace("__QTD__", json.dumps(int(qtd) if qtd else None))
+                .replace("__PRECO__",
+                         json.dumps(f"{float(preco):.2f}") if preco else "null"))
+        limite = time.time() + max(1.0, float(timeout))
+        ultimo = {}
+        while True:
+            try:
+                ultimo = json.loads(self.avaliar_js(js) or "{}")
+            except ConexaoPerdida:
+                raise
+            except Exception as e:
+                ultimo = {"achou": False, "erro_js": str(e)}
+            if ultimo.get("confirmou"):
+                self.log("   ☑️ diálogo de confirmação da Tradovate tratado: "
+                         f"{ultimo.get('texto', '')} — confirmei "
+                         f"'{palavra_dir}'"
+                         + (" e marquei NÃO MOSTRAR NOVAMENTE."
+                            if ultimo.get("checkbox_marcado") else
+                            " (NÃO MOSTRAR NOVAMENTE já estava marcado)."
+                            if ultimo.get("checkbox_ja_marcado") else "."))
+                return {"ok": True, "dialogo": True, **ultimo}
+            if ultimo.get("divergente"):
+                self.log("   ⛔ diálogo de confirmação DIVERGENTE "
+                         f"({ultimo['divergente']}): {ultimo.get('texto', '')} "
+                         "— NÃO confirmei nada, confira a plataforma.")
+                return {"ok": False, "dialogo": True,
+                        "erro": f"diálogo divergente ({ultimo['divergente']})",
+                        **ultimo}
+            if not ultimo.get("achou"):
+                # Comprovante a vista = ordem submetida, sem dialogo
+                # pendente (o dialogo bloqueia a submissao). Sem isto,
+                # cada perna esperava os 8s inteiros mesmo com o
+                # NAO MOSTRAR NOVAMENTE marcado (20/12 09:18, 16s no par).
+                try:
+                    if self.estado_ticket() == "comprovante":
+                        self.log("   sem dialogo de confirmacao - "
+                                 "comprovante da ordem ja esta a vista.")
+                        return {"ok": True, "dialogo": False,
+                                "comprovante": True}
+                except ConexaoPerdida:
+                    raise
+                except Exception:
+                    pass
+            if time.time() >= limite:
+                if ultimo.get("achou"):
+                    self.log("   ⛔ diálogo de confirmação presente mas não "
+                             f"confirmável em {timeout:.0f}s: "
+                             f"{ultimo.get('texto', '')} — ordem NÃO "
+                             "submetida, confira a plataforma.")
+                    return {"ok": False, "dialogo": True,
+                            "erro": "diálogo de confirmação travado",
+                            **ultimo}
+                self.log("   ℹ️ sem diálogo de confirmação da Tradovate "
+                         f"em {timeout:.0f}s — seguindo.")
+                return {"ok": True, "dialogo": False}
+            time.sleep(0.4)
+
     def enviar_ordem_ticket(self, preco, direcao, tipo="LIMITE", qtd=None,
                             enviar=False, pausa=0.45, ativo=None):
         """Preenche UMA ordem no 'Chamado do pedido'. Se enviar=False (padrão),
@@ -3304,6 +3595,11 @@ class TradovateAuto:
                 self.log("   ❌ botão 'Enviar' não encontrado.")
                 return False
             self.clicar_pagina(e["x"], e["y"])
+            conf = self._confirmar_dialogo_envio(palavra_dir, qtd=qtd,
+                                                 preco=preco)
+            if not conf.get("ok"):
+                self.log(f"   ⛔ {conf.get('erro')} — ordem não submetida.")
+                return False
             self.log("   ✅ Enviar clicado.")
         else:
             self.log("   👀 Preenchido (não enviei). Confira e mande '!' pra enviar.")
@@ -3407,6 +3703,100 @@ class TradovateAuto:
                     return True
         return self.painel_atm_visivel()
 
+    def _definir_tipo_stop_atm(self, com_trail):
+        """Tipo de stop loss do bracket: 'Auto Trail' ou 'Stop' puro.
+
+        20/12 09:18: a perna PARCIAL_TP1 vai sem trailing por desenho,
+        mas o ticket estava com TIPO DE STOP LOSS em AT e os campos do
+        AUTO TRAIL recusam 0 (ficam 8/8/1). Resultado: a parcial saia
+        com trail de 8 ticks armando em 8 ticks de lucro, que derruba
+        a realizacao no TP1 antes de ela acontecer. Zerar campo nao
+        desliga trail nesta plataforma; trocar o TIPO desliga.
+        Runner (com trailing) volta para Auto Trail. Best-effort:
+        devolve (ok, atual) e quem chama decide o aviso; nao bloqueia
+        a ordem, bracket continua sendo a operacao.
+        """
+        alvo = "Auto Trail" if com_trail else "Stop"
+        js_ler = r"""
+        (function(){
+          function txt(el){try{return (el.innerText||el.textContent||'')
+            .replace(/\s+/g,' ').trim();}catch(e){return '';}}
+          var s=document.querySelector(
+            '[data-testid="simple-tpsl-bracket-0-stop-loss-type-select"]');
+          if(!s) return JSON.stringify({atual:null});
+          return JSON.stringify({atual:txt(
+            s.querySelector('span.form-control')||s).slice(0,60)});
+        })()
+        """
+        def _bate(atual):
+            a = str(atual or "").strip().upper()
+            if com_trail:
+                return a in ("AT", "AUTO TRAIL")
+            return a in ("STOP", "SL")
+        def _ler():
+            try:
+                d = json.loads(self.avaliar_js(js_ler) or "{}")
+            except ConexaoPerdida:
+                raise
+            except Exception:
+                return None
+            return d.get("atual")
+        atual = _ler()
+        if _bate(atual):
+            return True, atual
+        js_abrir = r"""
+        (function(){
+          var s=document.querySelector(
+            '[data-testid="simple-tpsl-bracket-0-stop-loss-type-select"]');
+          if(!s) return JSON.stringify({ok:false});
+          (s.querySelector('div[tabindex="0"]')||s).click();
+          return JSON.stringify({ok:true});
+        })()
+        """
+        try:
+            self.avaliar_js(js_abrir)
+        except ConexaoPerdida:
+            raise
+        except Exception:
+            return False, atual
+        time.sleep(0.6)
+        js_escolher = r"""
+        (function(alvo){
+          function vis(el){try{var r=el.getBoundingClientRect();
+            return r.width>0&&r.height>0;}catch(e){return false;}}
+          function txt(el){try{return (el.innerText||el.textContent||'')
+            .replace(/\s+/g,' ').trim();}catch(e){return '';}}
+          var els=document.querySelectorAll('li,[role=option]');
+          for(var i=0;i<els.length;i++){
+            var el=els[i]; if(!vis(el)) continue;
+            var r=el.getBoundingClientRect(); if(r.x>700) continue;
+            if(txt(el)===alvo){ el.click();
+              return JSON.stringify({escolheu:true}); }
+          }
+          return JSON.stringify({escolheu:false});
+        })(__ALVO__)
+        """.replace("__ALVO__", json.dumps(alvo))
+        try:
+            d = json.loads(self.avaliar_js(js_escolher) or "{}")
+        except ConexaoPerdida:
+            raise
+        except Exception:
+            d = {}
+        if not d.get("escolheu"):
+            try:
+                self.avaliar_js(js_abrir)
+            except Exception:
+                pass
+            self.log(f"   nao achei a opcao '{alvo}' no TIPO DE STOP "
+                     f"LOSS (atual: {atual!r}) - confira no ticket.")
+            return False, atual
+        time.sleep(0.6)
+        atual2 = _ler()
+        ok = _bate(atual2)
+        self.log(f"   tipo de stop loss: {atual!r} -> {atual2!r}"
+                 + ("" if ok else f" (queria '{alvo}', confira no ticket)"))
+        return ok, atual2
+
     def configurar_atm(self, ticks_stop, ticks_alvo, trailing=None, pausa=0.4):
         """Escreve o bracket (e o trailing, se pedido) NUMA IDA SÓ ao Chrome.
 
@@ -3423,6 +3813,16 @@ class TradovateAuto:
             confere, cenário incoerente. Aqui NÃO existe 'tentar outro
             caminho': o outro caminho manda a entrada primeiro e a proteção
             depois, que é exatamente o risco de que a recusa está fugindo."""
+        try:
+            tipo_stop_ok, _tipo_stop_atual = self._definir_tipo_stop_atm(
+                bool(trailing))
+        except ConexaoPerdida:
+            raise
+        except Exception as e:
+            tipo_stop_ok = False
+            self.log(f"   nao consegui conferir o TIPO DE STOP LOSS: {e}")
+        sem_trail_confirmado = (not trailing) and tipo_stop_ok
+
         def _lote():
             pedidos = [
                 # A UNIDADE VEM PRIMEIRO, E É LIDA, NÃO ESCRITA.
@@ -3456,11 +3856,12 @@ class TradovateAuto:
                 # formulário com memória, não mexer é aceitar a configuração de
                 # outra pessoa — no caso, a de um cenário que já morreu. Zerar é
                 # o único jeito de a caixinha desmarcada significar o que diz.
-                pedidos += [
-                    (self.ROTULO_STOP_ATM, 1, 0),
-                    (self.ROTULO_TRAIL_ACIONAR, 0, 0),
-                    (self.ROTULO_TRAIL_FREQ, 0, 0),
-                ]
+                if not sem_trail_confirmado:
+                    pedidos += [
+                        (self.ROTULO_STOP_ATM, 1, 0),
+                        (self.ROTULO_TRAIL_ACIONAR, 0, 0),
+                        (self.ROTULO_TRAIL_FREQ, 0, 0),
+                    ]
             return pedidos, self.campos_por_rotulo(pedidos)
 
         def _garantir_checkboxes():
@@ -3595,6 +3996,15 @@ class TradovateAuto:
                 return False, (f"campo {onde}: escrevi {valor!r} e o campo "
                                f"ficou {r.get('valor')!r}"), False
         if trail_falhou and trailing:
+            # Pacote 22/12: Auto Trail que não confirma parâmetros no
+            # ticket NÃO ENVIA. Runner sem trail confirmado bloqueia e
+            # alerta — 44 envios saíram com trail herdado/não provado.
+            self.log(f"🚫 AUTO TRAIL NÃO CONFIRMADO ({', '.join(trail_falhou)}): "
+                     "ordem NÃO enviada. Proteção declarada sem prova no "
+                     "ticket é o defeito auditado.")
+            return False, ("AUTO TRAIL não confirmado no ticket "
+                           f"({', '.join(trail_falhou)}): ordem não enviada"), False
+        if trail_falhou and trailing:
             # MEIA CONFIGURAÇÃO DE TRAIL É PIOR QUE TRAIL NENHUM — e esta é a
             # parte que eu quase quebrei ao consertar a de cima.
             #
@@ -3630,11 +4040,29 @@ class TradovateAuto:
                      "do trail para não ficar meia configuração). A operação "
                      "está protegida por stop e alvo; o trail é que não foi.")
             return True, "enviada SEM o auto trail (o resto conferido)", False
+        # 20/12 ensaio dry: os campos do trail recusaram 0 (ficaram 8/8/1)
+        # e este log dizia "AUTO TRAIL zerado" mesmo assim. Log que mente
+        # sobre protecao e pior que log nenhum: dizer o que ficou.
+        if trailing:
+            _trail_txt = (f" · auto trail {trailing['stop']} ticks a partir de "
+                          f"{trailing['acionar']}")
+        elif sem_trail_confirmado:
+            _trail_txt = " - AUTO TRAIL desligado (tipo de stop: Stop)"
+        elif trail_falhou:
+            # Sem trail pretendido, mas ticket recusou zerar: valor
+            # herdado pode valer na ordem nova. Não envia no escuro.
+            self.log(f"🚫 AUTO TRAIL HERDADO NÃO ZERADO ({', '.join(trail_falhou)}): "
+                     "ordem NÃO enviada até o ticket confirmar stop puro.")
+            return False, ("AUTO TRAIL herdado não zerado no ticket: "
+                           "ordem não enviada"), False
+            _trail_txt = (" · AUTO TRAIL NAO zerado: "
+                          + ", ".join(trail_falhou)
+                          + " recusou 0 e o valor anterior pode continuar "
+                            "valendo, confira no ticket")
+        else:
+            _trail_txt = " · AUTO TRAIL zerado (desligado nas configurações)"
         self.log(f"   🛡️ ATM conferida na tela: alvo {int(ticks_alvo)} ticks · "
-                 f"stop {int(ticks_stop)} ticks"
-                 + (f" · auto trail {trailing['stop']} ticks a partir de "
-                    f"{trailing['acionar']}" if trailing
-                    else " · AUTO TRAIL zerado (desligado nas configurações)"))
+                 f"stop {int(ticks_stop)} ticks" + _trail_txt)
         return True, "todos os campos conferidos", False
 
     # ==================================================================
@@ -4118,6 +4546,25 @@ class TradovateAuto:
                      "PLATAFORMA antes de qualquer coisa.")
             return resultado
 
+        # Dialogo de confirmacao (Comprar/Vender + NAO MOSTRAR NOVAMENTE):
+        # sem tratar, a ordem fica travada na tela e nada sobe (20/12 09:05).
+        try:
+            conf = self._confirmar_dialogo_envio(palavra_dir, qtd=qtd,
+                                                 preco=entrada)
+        except ConexaoPerdida as ex:
+            resultado["erro"] = (f"a ligação caiu no diálogo de confirmação "
+                                 f"({ex}) — NÃO SEI dizer se a ordem saiu")
+            resultado["incerto"] = True
+            self.log("   ⚠️ A conexão caiu no diálogo de confirmação. "
+                     "CONFIRA A PLATAFORMA antes de qualquer coisa.")
+            return resultado
+        if not conf.get("ok"):
+            resultado["erro"] = conf.get("erro") or "diálogo de confirmação"
+            resultado["faltando"] = ["ENTRADA", "STOP", "ALVO"]
+            self.log(f"   ⛔ {resultado['erro']} — ordem NÃO submetida, "
+                     "nada foi declarado enviado.")
+            return resultado
+
         # Confere se a plataforma subiu um modal de recusa (ex.: conta não selecionada)
         try:
             time.sleep(0.7)
@@ -4539,7 +4986,9 @@ if __name__ == "__main__":
 TradovateAuto._JS_CAMPOS_POR_ROTULO = """
 (function(pedidos, tolerancia){
   function vis(el){var r=el.getBoundingClientRect();
-    return r.width>0 && r.height>0 && r.bottom>0 && r.right>0;}
+    return r.width>0 && r.height>0 && r.top>=-1200 && r.left>=-2 &&
+           r.bottom<=window.innerHeight+1200 &&
+           r.right<=window.innerWidth+2;}
   function norm(s){return (s||'').replace(/\\s+/g,' ').trim().toUpperCase();}
   var candidatos = {};
   pedidos.forEach(function(p){ candidatos[norm(p.rotulo)] = []; });
@@ -4594,14 +5043,24 @@ TradovateAuto._JS_CAMPOS_POR_ROTULO = """
       directEl = document.querySelector('[data-testid="order-ticket-quantity"] input, [data-testid*="quantity"] input, input[data-testid*="qty"]');
     }
 
+    // SEM scrollIntoView: rolar para medir centralizava cada campo e
+    // devolvia a MESMA coordenada para OBTER LUCRO e STOP LOSS (20/12).
     if (directEl && vis(directEl)) {
-      var rDirect = directEl.getBoundingClientRect();
       if (p.valor !== null && p.valor !== undefined){
         forcarInputReact(directEl, p.valor);
       }
+      var rDirect = directEl.getBoundingClientRect();
+      var donoDirect = directEl.closest ? directEl.closest('[data-testid]') : null;
       return {estado:'OK', valor:String(directEl.value||''),
               x:Math.round(rDirect.x + rDirect.width/2),
               y:Math.round(rDirect.y + rDirect.height/2),
+              top:Math.round(rDirect.top), left:Math.round(rDirect.left),
+              width:Math.round(rDirect.width), height:Math.round(rDirect.height),
+              testid:(directEl.getAttribute('data-testid') ||
+                      (donoDirect ? donoDirect.getAttribute('data-testid') : '') || ''),
+              dentro_da_tela:(rDirect.top>=-2 && rDirect.left>=-2 &&
+                rDirect.bottom<=window.innerHeight+2 &&
+                rDirect.right<=window.innerWidth+2),
               via:'data-testid'};
     }
 
@@ -4618,6 +5077,7 @@ TradovateAuto._JS_CAMPOS_POR_ROTULO = """
       if (achou < 0) linhas.push(c);
       else if (c.area < linhas[achou].area) linhas[achou] = c;
     }
+    if (/PREÇO|PRICE|QTD|TAMANHO/.test(rotNorm)) linhas.sort(function(a,b){return a.r.left-b.r.left;});
     if (p.ocorrencia >= linhas.length)
       return {estado:'OCORRENCIA_INEXISTENTE', quantas:linhas.length};
     var lr = linhas[p.ocorrencia].r;
@@ -4668,12 +5128,20 @@ TradovateAuto._JS_CAMPOS_POR_ROTULO = """
       return {estado:'CAMPO_NAO_ACHADO'};
     }
     var el = melhor.el;
+    /* sem rolar: coordenada e a do rect atual */
     if (p.valor !== null && p.valor !== undefined){
       forcarInputReact(el, p.valor);
     }
+    var rFinal = el.getBoundingClientRect();
     return {estado:'OK', valor:String(el.value||''),
-            x:Math.round(melhor.r.x + melhor.r.width/2),
-            y:Math.round(melhor.r.y + melhor.r.height/2)};
+            x:Math.round(rFinal.x + rFinal.width/2),
+            y:Math.round(rFinal.y + rFinal.height/2),
+            top:Math.round(rFinal.top), left:Math.round(rFinal.left),
+            width:Math.round(rFinal.width), height:Math.round(rFinal.height),
+            dentro_da_tela:(rFinal.top>=-2 && rFinal.left>=-2 &&
+              rFinal.bottom<=window.innerHeight+2 &&
+              rFinal.right<=window.innerWidth+2),
+            via:'rotulo'};
   }
 
   var saida = [];

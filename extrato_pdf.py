@@ -654,6 +654,8 @@ def operacoes_fechadas(ordens):
                 "multiplicador": (multiplicador_implicito(lote["ordem"])
                                   or multiplicador_implicito(o)),
                 "rotulo": lote["ordem"].get("rotulo", ""),
+                "tipo_entrada": lote["ordem"].get("tipo", ""),
+                "tipo_saida": o.get("tipo", ""),
             })
             lote["qtd"] -= casa
             restante -= casa
@@ -749,3 +751,32 @@ def resumo_da_leitura(ordens, fechadas, sobras, recusadas, total=None):
         if len(recusadas) > 5:
             linhas.append(f"   · (e mais {len(recusadas) - 5})")
     return "\n".join(linhas)
+
+
+def motivo_importacao_insegura(fechadas, sobras):
+    """Por que este PDF nao pode virar diario sozinho, ou '' se pode.
+
+    Um relatorio de ordens pode comecar NO MEIO de uma posicao: as
+    primeiras execucoes sao as saidas (stop/alvo multibracket) de uma
+    entrada anterior ao periodo. O FIFO, sem conhecer a posicao inicial,
+    trata essas saidas como entradas novas, inventa pernas e PnL e ainda
+    deixa sobra no fim. Foi o caso de 21/12/2026: 216 ordens, 17
+    fechadas somando US$ +55 e sobra comprada de 6 contratos, quando a
+    conta ja vinha vendida de antes do recorte.
+
+    Sobra no fim prova que o recorte nao e flat-to-flat. Sem posicao
+    inicial declarada, importar seria gravar numero plausivel e errado;
+    o certo e recusar e pedir relatorio que cubra a entrada ou comecar
+    com a conta zerada.
+    """
+    if sobras:
+        detalhe = " · ".join(
+            f"{x.get('direcao')} {x.get('contratos')} {x.get('ativo')}"
+            for x in sobras)
+        return ("o extrato termina com posicao aberta no FIFO (" + detalhe +
+                ") e nao prova a posicao inicial do periodo; as primeiras "
+                "execucoes podem ser saidas de uma entrada anterior, entao "
+                "o PnL calculado pode estar invertido/duplicado. Gere o "
+                "relatorio cobrindo a entrada ou com a conta zerada no "
+                "inicio e no fim. Nada foi incluido.")
+    return ""

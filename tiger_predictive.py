@@ -376,6 +376,7 @@ class MemoriaEvolutivaMercado:
         stop: float = 0.0,
         tp1: float = 0.0,
         ts: Optional[float] = None,
+        timeframe_segundos: Optional[float] = None,
     ) -> bool:
         """
         Registra um cenário real verificado pelo preço (ALVO ou STOP).
@@ -400,6 +401,18 @@ class MemoriaEvolutivaMercado:
             f"{raiz}|{dir_up}|{reg_up}",
             f"{raiz}|{dir_up}|{sessao}",
         ]
+        # Bucket por timeframe (21/12): resultado de 30s nao calibra 5m.
+        # As chaves antigas continuam gravadas como prior/historico.
+        try:
+            from timeframe_grafico import chave_bucket_timeframe
+            _tf_chave = chave_bucket_timeframe(timeframe_segundos)
+        except Exception:
+            _tf_chave = None
+        if _tf_chave:
+            chaves_contexto += [
+                f"{raiz}|{dir_up}|{_tf_chave}",
+                f"{raiz}|{dir_up}|{reg_up}|{_tf_chave}",
+            ]
         buckets = self.dados.setdefault("buckets", {})
         for chave in chaves_contexto:
             b = buckets.setdefault(
@@ -450,6 +463,7 @@ class MemoriaEvolutivaMercado:
         regime: str = "EXPANSAO",
         confluencias: Optional[Sequence[str]] = None,
         ts: Optional[float] = None,
+        timeframe_segundos: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Calcula o ajuste Bayesiano + EWMA com Travas Anti-Alucinação:
@@ -467,6 +481,16 @@ class MemoriaEvolutivaMercado:
         b_base = buckets.get(f"{raiz}|{dir_up}")
         b_reg = buckets.get(f"{raiz}|{dir_up}|{reg_up}")
         b_ses = buckets.get(f"{raiz}|{dir_up}|{sessao}")
+        # Timeframe: bucket proprio quando existe; o antigo (sem tempo)
+        # entra como prior enquanto a amostra do tempo e pequena.
+        b_tf = None
+        try:
+            from timeframe_grafico import chave_bucket_timeframe
+            _tf_chave = chave_bucket_timeframe(timeframe_segundos)
+        except Exception:
+            _tf_chave = None
+        if _tf_chave:
+            b_tf = buckets.get(f"{raiz}|{dir_up}|{_tf_chave}")
 
         seq = list((self.dados.get("ultimos_resultados_por_ativo") or {}).get(f"{raiz}|{dir_up}") or [])
         dois_stops_seguidos = len(seq) >= 2 and seq[-1] == "LOSS" and seq[-2] == "LOSS"
@@ -492,6 +516,12 @@ class MemoriaEvolutivaMercado:
         if b_ses and int(b_ses.get("total", 0)) >= 2:
             wr_ses = float(b_ses.get("ewma_wr", wr_combinado))
             wr_combinado = 0.75 * wr_combinado + 0.25 * wr_ses
+
+        if b_tf and int(b_tf.get("total", 0)) >= 1:
+            n_tf = int(b_tf.get("total", 0))
+            wr_tf = float(b_tf.get("ewma_wr", wr_combinado))
+            peso_tf = n_tf / (n_tf + self.SHRINKAGE_K)
+            wr_combinado = (1.0 - peso_tf) * wr_combinado + peso_tf * wr_tf
 
         peso_bayes = n / (n + self.SHRINKAGE_K)
         wr_shrunk = self.PRIOR_WINRATE + peso_bayes * (wr_combinado - self.PRIOR_WINRATE)

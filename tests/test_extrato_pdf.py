@@ -519,3 +519,14 @@ class TestOLeitorQueVIAJAJUNTO(unittest.TestCase):
         self.assertIn("8000", saida)
         self.assertNotIn("70008000", saida,
                          "os dois números grudaram e viraram um só")
+
+
+class TestImportacaoInsegura21Dezembro(unittest.TestCase):
+    def test_sobra_recusa_importacao(self):
+        motivo = E.motivo_importacao_insegura(
+            [], [{"direcao": "BUY", "contratos": 6, "ativo": "MESH7"}])
+        self.assertIn("posicao inicial", motivo)
+        self.assertIn("Nada foi incluido", motivo)
+
+    def test_flat_to_flat_libera(self):
+        self.assertEqual(E.motivo_importacao_insegura([], []), "")

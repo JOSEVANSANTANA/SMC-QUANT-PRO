@@ -247,7 +247,7 @@ class TestOKeepAliveDaVisaoAcompanhaOCiclo(unittest.TestCase):
     def test_a_leitura_de_grafico_usa_esse_calculo(self):
         fonte = fonte_do_arquivo()
         i = fonte.index("def analisar_grafico_local(")
-        bloco = fonte[i:i + 3000]
+        bloco = fonte[i:i + 7000]
         self.assertIn("keep_alive or _keep_alive_do_ciclo()", bloco)
         self.assertNotIn('"keep_alive": "12m"', bloco)
 
