@@ -15771,6 +15771,13 @@ class SmcQuantApp(ctk.CTk):
         super().__init__()
         super().after(16, self._drain_ui_tasks)
         self.title("SMC Quant Pro - Trader Institucional AI")
+        # Auxiliares internas do Tk nascem e ficam ocultas (11:29 23/12).
+        try:
+            from janela_auxiliar import ocultar_auxiliares_do_processo as _ocultar_aux
+            super().after(800, _ocultar_aux)
+            super().after(3000, _ocultar_aux)
+        except Exception:
+            pass
         # A escala é aplicada ANTES de montar as abas: assim os widgets já
         # nascem no tamanho certo, sem precisar redesenhar a tela inteira.
         self._escala_letra = escala_letra_salva()
