@@ -277,6 +277,7 @@ try:
     from preditivo import (MaquinaCenario, avaliar_distancia,
                            calibrar_probabilidade, gatilho_tatico,
                            tentativas_do_dia, incertos_que_congelam, criar_evento_candidato,
+                           reconciliar_cancelamento_confirmado, sincronizar_incerto,
                            validar_evento, FilaEventoUnico,
                            OrcamentoGeminiEvento, prompt_curto_evento,
                            interpretar_resposta_local_evento)
@@ -284,6 +285,7 @@ except Exception:
     MaquinaCenario = None
     avaliar_distancia = calibrar_probabilidade = None
     gatilho_tatico = tentativas_do_dia = incertos_que_congelam = None
+    reconciliar_cancelamento_confirmado = sincronizar_incerto = None
     criar_evento_candidato = validar_evento = None
     FilaEventoUnico = OrcamentoGeminiEvento = None
     prompt_curto_evento = interpretar_resposta_local_evento = None
@@ -26827,7 +26829,7 @@ class SmcQuantApp(ctk.CTk):
         # Cancela na corretora (Tradovate) imediatamente via CDP / Bot
         if TRADOVATE_DISPONIVEL:
             txt_alvo = f"{pos_cancelada['direcao']} {pos_cancelada['ativo']} @ {pos_cancelada['entry']}" if pos_cancelada else "ORDEM PENDENTE"
-            self._tv_cancelar_na_plataforma(txt_alvo, "cancelamento solicitado pelo usuário", exigir_zerado=False, ativo=pos_cancelada.get("ativo") if pos_cancelada else None)
+            self._tv_cancelar_na_plataforma(txt_alvo, "cancelamento solicitado pelo usuário", exigir_zerado=False, ativo=pos_cancelada.get("ativo") if pos_cancelada else None, posicoes_ids=[pos_id] if pos_cancelada else None)
 
         # RELATÓRIO FIEL: cancelar a ordem TEM de encerrar o acompanhamento do
         # cenário também. Antes, o robô continuava rastreando por dentro e
@@ -33619,14 +33621,19 @@ class SmcQuantApp(ctk.CTk):
                                 if not hasattr(self, "_maquina_cenario"):
                                     self._maquina_cenario = MaquinaCenario()
                                 _pos_gate = carregar_posicoes()
-                                _incertas = (incertos_que_congelam(
-                                    _pos_gate, conta_id=conta_ativa_id(),
-                                    ativo=ativo)
-                                    if incertos_que_congelam else [])
-                                if _incertas:
-                                    self._maquina_cenario.marcar_incerto(
-                                        conta_ativa_id(), ativo,
-                                        f"{len(_incertas)} registro(s) incerto(s) sem reconciliar")
+                                if sincronizar_incerto is not None:
+                                    _incertas = sincronizar_incerto(
+                                        self._maquina_cenario,
+                                        conta_ativa_id(), ativo, _pos_gate)
+                                else:
+                                    _incertas = (incertos_que_congelam(
+                                        _pos_gate, conta_id=conta_ativa_id(),
+                                        ativo=ativo)
+                                        if incertos_que_congelam else [])
+                                    if _incertas:
+                                        self._maquina_cenario.marcar_incerto(
+                                            conta_ativa_id(), ativo,
+                                            f"{len(_incertas)} registro(s) incerto(s) sem reconciliar")
                                 _reg = self._maquina_cenario.registrar_leitura(
                                     conta_ativa_id(), ativo, acao,
                                     sinal.get("entry_price"), sinal.get("stop_loss"),

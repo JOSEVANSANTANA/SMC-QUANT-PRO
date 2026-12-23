@@ -574,3 +574,55 @@ def incertos_que_congelam(posicoes, conta_id=None, ativo=None):
             continue
         saida.append(p)
     return saida
+
+
+def reconciliar_cancelamento_confirmado(posicoes, ids, confirmado_zero,
+                                        posicao_viva=False, motivo=""):
+    """Cancelamento manual confirmado reconcilia SO os IDs dele.
+
+    23/12: Josevan percebeu que toda vez que cancela pelo app o SMC
+    fica travado. O clique marcava incerto e o writeback da plataforma
+    nunca casava o registro, ja CANCELADA e sem ID explicito.
+    Sem confirmacao de zero, ou com posicao viva, nada e limpo:
+    incerto sem prova continua congelando, isso e protecao.
+    Devolve quantos registros foram reconciliados.
+    """
+    if not confirmado_zero or posicao_viva:
+        return 0
+    alvo = {str(i) for i in (ids or []) if i is not None}
+    if not alvo:
+        return 0
+    n = 0
+    for p in posicoes or []:
+        if not isinstance(p, dict) or str(p.get("id")) not in alvo:
+            continue
+        if p.get("status") not in ("PENDENTE", "CANCELADA"):
+            continue
+        if not p.get("enviada_plataforma"):
+            continue
+        if p.get("origem") not in (None, "ROBO"):
+            continue
+        p["cancelada_na_corretora"] = True
+        p["execucao_incerta"] = False
+        p["desfecho_incerto"] = False
+        if p.get("pnl_final") is None:
+            p["pnl_final"] = 0.0
+        p["desfecho_por"] = "plataforma_confirmou_zero"
+        p["motivo_desfecho"] = motivo or (
+            "plataforma confirmou zero ordem viva e posicao zerada")
+        n += 1
+    return n
+
+
+def sincronizar_incerto(maquina, conta, ativo, posicoes):
+    """Maquina de cenario acompanha o diario: sem incerto live que
+    congele, o estado em memoria limpa na mesma sessao, sem restart.
+    Com incerto live, marca e continua congelando. Devolve a lista."""
+    incertos = incertos_que_congelam(posicoes, conta_id=conta, ativo=ativo)
+    if incertos:
+        maquina.marcar_incerto(
+            conta, ativo,
+            f"{len(incertos)} registro(s) incerto(s) sem reconciliar")
+    else:
+        maquina.limpar_incerto(conta, ativo)
+    return incertos
