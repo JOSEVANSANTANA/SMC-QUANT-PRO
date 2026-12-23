@@ -359,3 +359,27 @@ def performance_sem_fantasma(registros):
         else:
             hipoteticos.append(r)
     return reais, hipoteticos
+
+
+def contratos_finais_envio(contratos_base, contratos_dimensionados=None):
+    """Tamanho que vai para a plataforma: nunca acima do dimensionado.
+
+    23/12 12:57: a sugestao dimensionou 19, o escudo Kelly reduziu
+    para 12 e o log anunciou 12, mas o registro da decisao recalculou
+    a base e enviou 19. Reducao de risco que nao chega ao envio nao e
+    reducao, e enfeite no relatorio. Com tamanho dimensionado
+    informado, o envio usa o MENOR entre base recalculada e ele.
+    """
+    try:
+        base = int(contratos_base)
+    except (TypeError, ValueError):
+        return 0
+    if contratos_dimensionados is None:
+        return base
+    try:
+        dim = int(contratos_dimensionados)
+    except (TypeError, ValueError):
+        return base
+    if dim <= 0:
+        return 0
+    return min(base, dim)

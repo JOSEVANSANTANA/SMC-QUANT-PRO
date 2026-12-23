@@ -24128,8 +24128,11 @@ class SmcQuantApp(ctk.CTk):
                 sinal_gate["entry"], sinal_gate["stop"],
                 sinal_gate.get("ativo", ativo), plano_gate)
                 if sinal_gate else {"contratos": contratos})
+            _contratos_gate = (contratos_finais_envio(
+                sizing_gate.get("contratos"), contratos)
+                if _pacote is not None else sizing_gate.get("contratos"))
             pode_gate, motivo_gate = gate_automatico_envio(
-                plano_gate, posicoes_gate, sizing_gate.get("contratos"),
+                plano_gate, posicoes_gate, _contratos_gate,
                 risco_proposto_usd=sizing_gate.get("risco_real_usd"),
                 drawdown_restante=drawdown_restante_hoje(
                     plano_gate, fail_closed=True),
@@ -24153,7 +24156,7 @@ class SmcQuantApp(ctk.CTk):
                  f"({contratos} ctr) — {motivo}.")
         # De volta à thread da interface: `_registrar_decisao` mexe no
         # dashboard, e Tk não aceita isso vindo da thread do motor.
-        self.after(0, lambda: self._registrar_decisao(sinal_id, decisao, origem_decisao="automatico"))
+        self.after(0, lambda: self._registrar_decisao(sinal_id, decisao, origem_decisao="automatico", contratos_dimensionados=contratos))
         return True
 
     def _varrer_prazo_de_execucao(self):
@@ -29917,7 +29920,7 @@ class SmcQuantApp(ctk.CTk):
             ctk.CTkButton(frame_botoes, text="❌ Não operei", width=120, fg_color="#555555",
                           command=lambda i=sinal_id: self._registrar_decisao(i, "NAO_OPEROU")).pack(side="left", padx=3)
 
-    def _registrar_decisao(self, sinal_id, decisao, origem_decisao="manual_acatado"):
+    def _registrar_decisao(self, sinal_id, decisao, origem_decisao="manual_acatado", contratos_dimensionados=None):
         atualizar_decisao_sinal(sinal_id, decisao)
 
         # "Não operei": marca o sinal como dispensado para o robô ENCERRAR o
@@ -29945,6 +29948,17 @@ class SmcQuantApp(ctk.CTk):
                     direcao = "BUY" if decisao == "ACATOU_COMPRA" else "SELL"
                     sizing = dimensionar_pelo_plano(
                         sinal["entry"], sinal["stop"], sinal.get("ativo", ""))
+                    if _pacote is not None and contratos_dimensionados is not None:
+                        _finais = contratos_finais_envio(
+                            sizing["contratos"], contratos_dimensionados)
+                        if _finais != sizing["contratos"]:
+                            self.log(
+                                f"\U0001f6e1\ufe0f Tamanho do envio: {_finais} ctr "
+                                f"(dimensionado com escudo), nao os "
+                                f"{sizing['contratos']} da base recalculada.")
+                            sizing["contratos"] = _finais
+                            sizing["risco_real_usd"] = round(
+                                _finais * float(sizing.get("risco_por_contrato") or 0), 2)
                     # ZERO CONTRATO É "NÃO OPERO", E NÃO "OPERO UM".
                     #
                     # Aqui estava `sizing["contratos"] or 1`. O dimensionamento
