@@ -74,6 +74,11 @@ try:
 except Exception:
     _intencao_estado = None
 
+try:
+    import atr_persistencia as _atr_persist
+except Exception:
+    _atr_persist = None
+
 SISTEMA = plataforma.SISTEMA
 E_MACOS = plataforma.E_MACOS
 E_WINDOWS = plataforma.E_WINDOWS
@@ -563,6 +568,7 @@ CONFIG_FILE = os.path.join(pasta_dados_usuario(), "config_smc.json")
 PERFORMANCE_FILE = os.path.join(pasta_dados_usuario(), "performance_db.json")
 SIGNALS_LOG_FILE = os.path.join(pasta_dados_usuario(), "signals_log.json")
 POSITIONS_FILE = os.path.join(pasta_dados_usuario(), "positions_db.json")
+ATR_ESTADO_FILE = os.path.join(pasta_dados_usuario(), "atr_estado.json")
 _trava_posicoes = threading.RLock()
 LICENCA_FILE = os.path.join(pasta_dados_usuario(), "licenca.json")
 # IA interativa: conversa persistida + lições que VOCÊ ensina ao robô.
@@ -587,6 +593,29 @@ LOG_APP_GUARDAR = 3
 LOG_APP_DEDUPE_SEG = 120
 _trava_log_app = threading.Lock()
 _log_app_ultima = {"msg": None, "quando": 0.0, "repetidas": 0}
+
+# INSTRUMENTACAO DE QUEDA (23/12): faulthandler so em falha fatal, em
+# arquivo datado por abertura. Nada de dump periodico de pilhas: o
+# lancador antigo despejava todas as threads a cada 45s e o ultimo
+# despejo ficou truncado no segundo da queda das 12:19, sem provar
+# causa. Quem abre pelo lancador ja traz SMC_CRASH_LOG_ATIVO e nao
+# duplica; abertura direta pelo atalho ganha o mesmo registro aqui.
+if not os.environ.get("SMC_CRASH_LOG_ATIVO"):
+    try:
+        import faulthandler as _faulthandler
+        os.makedirs(LOG_APP_DIR, exist_ok=True)
+        _crash_log = open(os.path.join(
+            LOG_APP_DIR,
+            "crash-%s-%d.log" % (datetime.datetime.now().strftime(
+                "%Y%m%d-%H%M%S"), os.getpid())), "a", encoding="utf-8")
+        _crash_log.write("inicio %s pid=%d argv=%r\n" % (
+            datetime.datetime.now().isoformat(timespec="seconds"),
+            os.getpid(), sys.argv))
+        _crash_log.flush()
+        _faulthandler.enable(file=_crash_log, all_threads=True)
+        os.environ["SMC_CRASH_LOG_ATIVO"] = _crash_log.name
+    except Exception:
+        pass
 
 def _rotacionar_log_app():
     try:
@@ -26113,6 +26142,44 @@ class SmcQuantApp(ctk.CTk):
                 tam = 0.0
             balde.append({"preco": preco, "tamanho": tam, "ts": agora})
 
+    def _pontos_preco_ciclo_para_atr(self, chave):
+        """Precos reais por ciclo de hoje e ontem, para semear o ATR."""
+        cache = getattr(self, "_atr_semente_cache", None)
+        agora = time.time()
+        if cache and cache[0] == chave and agora - cache[1] < 60:
+            return cache[2]
+        pontos = []
+        try:
+            for delta in (1, 0):
+                dia = datetime.date.today() - datetime.timedelta(days=delta)
+                caminho = caminho_do_log_de_preco(dia)
+                if not os.path.exists(caminho):
+                    continue
+                with open(caminho, encoding="utf-8") as fh:
+                    for linha in fh:
+                        try:
+                            reg = json.loads(linha)
+                        except Exception:
+                            continue
+                        simbolo = str(reg.get("simbolo") or "").upper()
+                        if (raiz_do_contrato(simbolo) or simbolo) != chave:
+                            continue
+                        pontos.append(reg)
+        except Exception:
+            pontos = []
+        self._atr_semente_cache = (chave, agora, pontos)
+        return pontos
+
+    def _estado_atr_persistido(self):
+        estado = getattr(self, "_atr_estado_cache", None)
+        if estado is None:
+            if _atr_persist is not None:
+                estado = _atr_persist.carregar_estado(ATR_ESTADO_FILE)
+            else:
+                estado = {"registros": {}}
+            self._atr_estado_cache = estado
+        return estado
+
     def _medir_atr_em_observacao(self, ativo, tempos_segundos=None):
         """Mede o ATR da fita DAQUELE ativo e diz que faixa de stop ele sugeriria.
 
@@ -26162,33 +26229,87 @@ class SmcQuantApp(ctk.CTk):
         if not hasattr(self, "_atr_por_ativo_tf"):
             self._atr_por_ativo_tf = {}
         atr = None
+        estado_atr = self._estado_atr_persistido()
+        pontos_semente = (self._pontos_preco_ciclo_para_atr(chave)
+                          if _atr_persist is not None else [])
+        preco_vivo = None
+        for _n in reversed(list(balde)):
+            if _n.get("preco"):
+                preco_vivo = float(_n["preco"])
+                break
         for seg in tempos:
             rotulo = rotulo_timeframe(seg) if rotulo_timeframe else f"{seg}s"
             try:
-                candles = agregar_candles(list(balde), minutos=seg / 60.0)
+                candles_vivos = agregar_candles(list(balde), minutos=seg / 60.0)
+                if _atr_persist is not None:
+                    reg_antigo = estado_atr.get("registros", {}).get(
+                        _atr_persist.chave_registro(chave, seg), {})
+                    candles = _atr_persist.mesclar_candles(
+                        reg_antigo.get("candles"),
+                        _atr_persist.candles_de_precos(pontos_semente, seg),
+                        candles_vivos)
+                else:
+                    candles = candles_vivos
                 atr_tf = atr_de_candles(candles, periodo=14)
             except Exception:
                 continue
+            fechado = (_atr_persist.ultimo_candle_fechado(candles, seg)
+                       if _atr_persist is not None else None)
+            motivo_sem_atr = None
+            if atr_tf is not None and _atr_persist is not None:
+                if not fechado:
+                    atr_tf, motivo_sem_atr = None, "sem candle fechado"
+                elif time.time() - (float(fechado["inicio"]) + seg) > \
+                        _atr_persist.validade_para_tf(seg):
+                    atr_tf, motivo_sem_atr = None, "ultimo candle fechado vencido"
+                elif preco_vivo and abs(preco_vivo - float(fechado["fechamento"])) \
+                        > 3.0 * float(atr_tf):
+                    atr_tf, motivo_sem_atr = None, "preco longe do ultimo fechamento"
+            fonte_atr = ("fita ao vivo" if len(candles_vivos) >= 16
+                         else "estado persistido e semente preco-ciclo, "
+                              "fita ao vivo assumindo")
+            if _atr_persist is not None:
+                try:
+                    _atr_persist.atualizar_registro(
+                        estado_atr, chave, seg, candles, atr_tf,
+                        fonte=fonte_atr)
+                    _atr_persist.salvar_estado(ATR_ESTADO_FILE, estado_atr)
+                except Exception:
+                    pass
             if atr_tf is None:
                 if seg == 300 and not getattr(self, "_avisou_atr_aquecendo", False):
                     faltam = max(0, 15 - max(0, len(candles) - 1))
-                    if faltam:
-                        self._avisou_atr_aquecendo = True
-                        self.log(f"📏 ATR: aquecendo — faltam {faltam} candle(s) de 5m "
-                                 "de fita para o primeiro número válido. Até lá, quem "
-                                 "manda no stop é a faixa fixa do contrato.")
+                    self._avisou_atr_aquecendo = True
+                    self.log(f"\U0001f4cf ATR: aquecendo \u2014 faltam {faltam} candle(s) de 5m "
+                             "para o primeiro numero valido"
+                             + (f" ({motivo_sem_atr})" if motivo_sem_atr else "")
+                             + ". Ate la, sem ordem nova pelo gate do ATR.")
                 continue
             self._atr_por_ativo_tf[(chave, seg)] = {
                 "atr": float(atr_tf), "ts": time.time(),
-                "timeframe_segundos": seg}
+                "timeframe_segundos": seg,
+                "ultimo_candle_fim": (float(fechado["inicio"]) + seg
+                                      if fechado else None),
+                "ultimo_fechamento": (float(fechado["fechamento"])
+                                      if fechado else None),
+                "fonte": fonte_atr}
             if seg == 300:
                 atr = atr_tf
             faixa_tf = faixa_de_stop_por_atr(atr_tf, tick)
-            self.log(f"📏 ATR(14) de {rotulo} pela fita do {chave}: "
+            validade_txt = ""
+            if fechado and _atr_persist is not None:
+                validade_txt = (" \u00b7 ultimo candle fechado "
+                    + time.strftime("%H:%M:%S", time.localtime(
+                        float(fechado["inicio"]) + seg))
+                    + ", validade ate "
+                    + time.strftime("%H:%M:%S", time.localtime(
+                        float(fechado["inicio"]) + seg
+                        + _atr_persist.validade_para_tf(seg))))
+            self.log(f"\U0001f4cf ATR(14) de {rotulo} do {chave}: "
                      f"{atr_tf:.2f} pts ({atr_tf / tick:.0f} ticks)"
-                     + (f" · faixa de stop sugerida {faixa_tf[0]}–{faixa_tf[1]} ticks"
+                     + (f" \u00b7 faixa de stop sugerida {faixa_tf[0]}\u2013{faixa_tf[1]} ticks"
                         if faixa_tf else "")
-                     + ".")
+                     + f" \u00b7 fonte: {fonte_atr}" + validade_txt + ".")
         if atr is None:
             return
         self._avisou_atr_aquecendo = False
@@ -33651,12 +33772,10 @@ class SmcQuantApp(ctk.CTk):
                                     try:
                                         _chave_atr = (raiz_do_contrato(ativo)
                                                       or str(ativo).upper())
-                                        _atr_gate = (getattr(self, "_atr_por_ativo_tf", {})
-                                                     or {}).get((_chave_atr, _tf_gatilho),
-                                                                {}).get("atr")
-                                        if _atr_gate is None and _tf_gatilho == 300:
-                                            _atr_gate = (getattr(self, "_atr_por_ativo", {})
-                                                         or {}).get(_chave_atr, {}).get("atr")
+                                        _atr_gate = (atr_do_gatilho(
+                                            getattr(self, "_atr_por_ativo_tf", None),
+                                            _chave_atr, _tf_gatilho)
+                                            if _pacote is not None else None)
                                     except Exception:
                                         _atr_gate = None
                                     _dist = avaliar_distancia(

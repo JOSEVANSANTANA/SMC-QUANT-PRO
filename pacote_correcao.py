@@ -194,15 +194,31 @@ def fator_volatilidade(atr_pts, atr_referencia_pts):
 
 
 def atr_do_gatilho(atr_por_ativo_tf, chave, timeframe_segundos, agora=None):
-    """ATR fresco SÓ do timeframe do gatilho. Outro timeframe não serve."""
+    """ATR fresco SO do timeframe do gatilho. Outro timeframe nao serve.
+
+    Frescor (23/12): a idade conta do fim do ultimo candle fechado,
+    quando o registro o traz, com validade de max(600s, 3 candles do
+    gatilho). E a regra que permite o ATR persistido atravessar uma
+    queda e reabertura sem virar numero velho: 5m vale ate 15 min
+    depois do ultimo candle fechado, nem um segundo alem. Registro
+    sem ultimo_candle_fim usa o carimbo da medicao, como antes.
+    """
     if not timeframe_segundos:
         return None
     reg = (atr_por_ativo_tf or {}).get((chave, timeframe_segundos))
     if not isinstance(reg, dict):
         return None
-    atr, ts = _f(reg.get("atr")), _f(reg.get("ts"))
+    tf_reg = _f(reg.get("timeframe_segundos"))
+    if tf_reg is not None and int(tf_reg) != int(float(timeframe_segundos)):
+        return None
+    atr = _f(reg.get("atr"))
+    referencia = _f(reg.get("ultimo_candle_fim")) or _f(reg.get("ts"))
     agora = time.time() if agora is None else float(agora)
-    if not atr or atr <= 0 or not ts or (agora - ts) > VALIDADE_ATR_S:
+    validade = max(VALIDADE_ATR_S, 3 * int(float(timeframe_segundos)))
+    if not atr or atr <= 0 or not referencia:
+        return None
+    idade = agora - referencia
+    if idade < -float(timeframe_segundos) or idade > validade:
         return None
     return atr
 
