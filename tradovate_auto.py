@@ -2459,8 +2459,13 @@ class TradovateAuto:
         var n=norm(t);
         var m=t.match(/-?[0-9][0-9.,]*/g); if(!m) continue;
         var v=num(m[m.length-1]); if(v===null) continue;
-        if(/(^| )capital( |$|:)/.test(n)&&achados.capital===undefined) achados.capital=v;
-        if(/rebaixamento/.test(n)&&achados.trailing===undefined) achados.trailing=v;
+        // 23/12: o bloco e "CAPITAL 51,987.60 USD ABRIR P/L 0.00 USD" e
+        // pegar o ultimo numero lia capital 0.00. Vale o numero logo
+        // depois do rotulo, nunca o do campo vizinho.
+        var mc=t.match(/capital\D{0,3}(-?[0-9][0-9.,]*)/i);
+        if(mc&&achados.capital===undefined){var vc=num(mc[1]); if(vc!==null&&vc>0) achados.capital=vc;}
+        var mt=t.match(/rebaixamento[^0-9-]{0,12}(-?[0-9][0-9.,]*)/i);
+        if(mt&&achados.trailing===undefined){var vt=num(mt[1]); if(vt!==null) achados.trailing=vt;}
         if(/limite de perdas do dia/.test(n)&&achados.limite_dia===undefined) achados.limite_dia=v;
       }
       return JSON.stringify(achados);
@@ -2476,16 +2481,30 @@ class TradovateAuto:
         import time as _time
         try:
             d = json.loads(self.avaliar_js(self._JS_FOLEGO) or "{}")
-        except Exception:
-            return {}
+        except Exception as e:
+            motivo = f"leitura CDP do folego falhou ({e})"
+            self.log(f"🫁 FÔLEGO NÃO LIDO: {motivo}.")
+            return {"folego_motivo": motivo}
         out = {}
-        if d.get("capital") is not None:
+        if d.get("capital") is not None and float(d["capital"]) > 0:
             out["capital_plataforma"] = float(d["capital"])
         if d.get("trailing") is not None:
             out["trailing_restante_plataforma"] = float(d["trailing"])
         if out:
             out["folego_ts"] = _time.time()
-        return out
+            faltando = [rot for rot, chave in
+                        (("CAPITAL", "capital_plataforma"),
+                         ("trailing", "trailing_restante_plataforma"))
+                        if chave not in out]
+            if faltando:
+                out["folego_motivo"] = ("tela nao expos " + " e ".join(faltando)
+                                         + " em bloco legivel")
+            return out
+        motivo = ("tela da Tradovate nao expos CAPITAL nem Tr. rebaixamento "
+                  "em bloco legivel, painel de conta fora da area visivel "
+                  "ou sessao sem conta selecionada")
+        self.log(f"🫁 FÔLEGO NÃO LIDO: {motivo}.")
+        return {"folego_motivo": motivo}
 
     def diagnosticar_posicoes(self):
         """Dump do que a leitura enxerga. Se a detecção não pegar na SUA tela,

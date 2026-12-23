@@ -283,7 +283,7 @@ except Exception as _e_tp:
 try:
     from preditivo import (MaquinaCenario, avaliar_distancia,
                            calibrar_probabilidade, gatilho_tatico,
-                           tentativas_do_dia, incertos_que_congelam, criar_evento_candidato,
+                           tentativas_do_dia, expiradas_recentes_conta, incertos_que_congelam, criar_evento_candidato,
                            reconciliar_cancelamento_confirmado, sincronizar_incerto,
                            validar_evento, FilaEventoUnico,
                            OrcamentoGeminiEvento, prompt_curto_evento,
@@ -291,7 +291,7 @@ try:
 except Exception:
     MaquinaCenario = None
     avaliar_distancia = calibrar_probabilidade = None
-    gatilho_tatico = tentativas_do_dia = incertos_que_congelam = None
+    gatilho_tatico = tentativas_do_dia = expiradas_recentes_conta = incertos_que_congelam = None
     reconciliar_cancelamento_confirmado = sincronizar_incerto = None
     criar_evento_candidato = validar_evento = None
     FilaEventoUnico = OrcamentoGeminiEvento = None
@@ -4669,7 +4669,7 @@ def avaliar_piso_de_qualidade(acao, entry, stop, tp1, tp2, rr_minimo,
 
 def dimensionar_pelo_plano(entry, stop, ativo, plano=None, restante_dia=None,
                           risco_usd_override=None, atr_pts=None,
-                          atr_referencia_pts=None):
+                          atr_referencia_pts=None, apenas_sugestao=False):
     """Dimensiona com tetos do perfil Apex e fôlego real (pacote 22/12).
 
     Com perfil Apex: risco, contratos e limite diário do perfil são
@@ -4704,7 +4704,8 @@ def dimensionar_pelo_plano(entry, stop, ativo, plano=None, restante_dia=None,
     risco_override, motivo_meta = risco_usd_override, None
     if tetos is not None:
         folego, motivo_folego = _folego_fn(plano)
-        if folego is None or folego <= 0:
+        _folego_nao_lido = folego is None or folego <= 0
+        if _folego_nao_lido and not apenas_sugestao:
             return {"contratos": 0, "risco_usd": 0, "risco_real_usd": 0,
                     "risco_por_contrato": 0, "valor_por_ponto": valor_por_ponto_do_ativo(ativo),
                     "pontos_risco": abs((entry or 0) - (stop or 0)),
@@ -4712,7 +4713,15 @@ def dimensionar_pelo_plano(entry, stop, ativo, plano=None, restante_dia=None,
                     "motivo_limite": f"SEM FÔLEGO REAL: {motivo_folego}. "
                                      "Ordem nova não sai dimensionada por "
                                      "drawdown interno do dia."}
-        restante_dia = folego
+        if _folego_nao_lido:
+            # So sugestao (23/12): tamanho pelo orcamento conhecido do
+            # plano e teto do perfil, com aviso explicito. CAPITAL nao
+            # e inventado e envio, manual ou automatico, continua
+            # exigindo folego real na porta de saida.
+            restante_dia = (tetos.get("drawdown")
+                            or plano.get("drawdown_maximo") or 0)
+        else:
+            restante_dia = folego
         # Teto de contratos do perfil manda sobre o plano editado.
         try:
             max_ctr = min(int(float(max_ctr or 0)) or tetos["max_contratos"],
@@ -4733,10 +4742,18 @@ def dimensionar_pelo_plano(entry, stop, ativo, plano=None, restante_dia=None,
         if _pacote is not None:
             orcamento *= _fator_fn(atr_pts, atr_referencia_pts)
         risco_override = orcamento
-        motivo_meta = (f"teto do perfil {tetos['perfil_id']}: risco "
-                       f"US${tetos['risco_trade_usd']:,.0f}, máx "
-                       f"{tetos['max_contratos']} contratos, fôlego real "
-                       f"US${folego:,.2f} ({motivo_folego})")
+        if _folego_nao_lido:
+            motivo_meta = (f"teto do perfil {tetos['perfil_id']}: risco "
+                           f"US${tetos['risco_trade_usd']:,.0f}, máx "
+                           f"{tetos['max_contratos']} contratos. "
+                           f"FÔLEGO NÃO LIDO ({motivo_folego}): tamanho "
+                           "sugerido pelo orçamento do plano, conferir "
+                           "CAPITAL e trailing na tela antes de acatar.")
+        else:
+            motivo_meta = (f"teto do perfil {tetos['perfil_id']}: risco "
+                           f"US${tetos['risco_trade_usd']:,.0f}, máx "
+                           f"{tetos['max_contratos']} contratos, fôlego real "
+                           f"US${folego:,.2f} ({motivo_folego})")
     else:
         if restante_dia is None:
             try:
@@ -28060,7 +28077,8 @@ class SmcQuantApp(ctk.CTk):
                 self._fila_evento_hibrido.oferecer(evento)
                 self._fila_evento_hibrido.retirar()
                 return False
-            _tent = tentativas_do_dia(posicoes, time.strftime("%d/%m/%Y"))
+            _tent = tentativas_do_dia(posicoes, time.strftime("%d/%m/%Y"),
+                                      conta_id=conta_ativa_id())
             _max_ops = int(float(plano_da_conta_ativa().get(
                 "max_operacoes_dia", 6) or 6))
             if _tent >= _max_ops:
@@ -33321,9 +33339,11 @@ class SmcQuantApp(ctk.CTk):
                         _contratos_prev = 0
                         if acao in ("BUY", "SELL") and _ep > 0 and _sl > 0:
                             try:
+                                _plano_prev = plano_da_conta_ativa()
                                 _contratos_prev = int(dimensionar_pelo_plano(
-                                    _ep, _sl, ativo,
-                                    plano_da_conta_ativa()).get("contratos") or 0)
+                                    _ep, _sl, ativo, _plano_prev,
+                                    apenas_sugestao=modo_execucao_e_sugestao(
+                                        _plano_prev)).get("contratos") or 0)
                             except Exception:
                                 _contratos_prev = 0
                         _piso = avaliar_piso_de_qualidade(
@@ -33864,10 +33884,9 @@ class SmcQuantApp(ctk.CTk):
                                                 "travas fixas de ticks e R:R intactas.")
                                         except Exception:
                                             pass
-                                    _exp_rec = len([x for x in _pos_gate
-                                                    if x.get("status") == "CANCELADA"
-                                                    and str(x.get("data_criacao", "")).startswith(
-                                                        time.strftime("%d/%m/%Y"))])
+                                    _exp_rec = expiradas_recentes_conta(
+                                        _pos_gate, time.strftime("%d/%m/%Y"),
+                                        conta_id=conta_ativa_id())
                                     _prob_cal, _det_cal = calibrar_probabilidade(
                                         probabilidade, distancia=_dist.get("distancia"),
                                         contradicao=bool(_reg.get("contradicao")),
@@ -33881,12 +33900,14 @@ class SmcQuantApp(ctk.CTk):
                                         self.log(f"🧭 CENÁRIO ARMADO SEM ORDEM: {_dist.get('motivo')}. "
                                                  "O loop tático vigia a zona na fita.")
                                     _tent = tentativas_do_dia(
-                                        _pos_gate, time.strftime("%d/%m/%Y"))
+                                        _pos_gate, time.strftime("%d/%m/%Y"),
+                                        conta_id=conta_ativa_id())
                                     _max_ops = int(float(plano_da_conta_ativa().get(
                                         "max_operacoes_dia", 6) or 6))
                                     if _tent >= _max_ops:
                                         repetido = True
-                                        self.log(f"🛑 FREIO DE TENTATIVAS: {_tent} tentativa(s) enviada(s) hoje "
+                                        self.log(f"🛑 FREIO DE TENTATIVAS da conta {nome_conta_ativa()}: "
+                                                 f"{_tent} tentativa(s) enviada(s) hoje nesta conta "
                                                  f"(expirada/cancelada conta) contra teto de {_max_ops}.")
                             except Exception as _e_pred:
                                 if not _tf_confirmado:
@@ -33952,8 +33973,16 @@ class SmcQuantApp(ctk.CTk):
                                                "trailing_restante_plataforma", "folego_ts"):
                                         if _folego_lido.get(_k) is not None:
                                             plano[_k] = _folego_lido[_k]
-                            except Exception:
-                                pass
+                                    if _folego_lido.get("folego_motivo"):
+                                        self.log("🫁 FÔLEGO NÃO LIDO: "
+                                                 + str(_folego_lido["folego_motivo"]))
+                                    elif _folego_lido:
+                                        self.log(
+                                            "🫁 Fôlego lido da plataforma: "
+                                            f"CAPITAL {_folego_lido.get('capital_plataforma')}, "
+                                            f"trailing restante {_folego_lido.get('trailing_restante_plataforma')}.")
+                            except Exception as _e_folego:
+                                self.log(f"🫁 FÔLEGO NÃO LIDO: leitura falhou ({_e_folego}).")
                             _atr_dim = (atr_do_gatilho(
                                 getattr(self, "_atr_por_ativo_tf", None),
                                 raiz_do_contrato(ativo) or str(ativo).upper(),
@@ -33961,7 +33990,8 @@ class SmcQuantApp(ctk.CTk):
                             sizing = dimensionar_pelo_plano(
                                 sinal_ativo["entry"], sinal_ativo["stop"], ativo, plano,
                                 atr_pts=_atr_dim,
-                                atr_referencia_pts=plano.get("atr_referencia_pts"))
+                                atr_referencia_pts=plano.get("atr_referencia_pts"),
+                                apenas_sugestao=modo_execucao_e_sugestao(plano))
 
                             # R:R do relatório é SEMPRE calculado dos preços reais (nunca
                             # vem do texto da IA), e agora do ALVO QUE DE FATO APROVOU.
@@ -34036,6 +34066,8 @@ class SmcQuantApp(ctk.CTk):
                                 )
                                 if sizing.get("motivo_limite"):
                                     linha_contratos += f"\n🔒 {sizing['motivo_limite']}"
+                                if sizing.get("motivo_meta"):
+                                    linha_contratos += f"\n🫁 {sizing['motivo_meta']}"
                             else:
                                 # O trader via "0 contratos" e três hipóteses. Agora vem
                                 # o motivo REAL, calculado — nunca uma lista de talvez.

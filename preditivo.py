@@ -301,12 +301,26 @@ def gatilho_tatico(acao, preco, entry, invalidacao, cvd_delta=None,
             "motivo": ("fora da zona" if not na_zona else "na zona sem CVD a favor")}
 
 
-def tentativas_do_dia(posicoes, hoje_prefixo):
+def _conta_do_registro(p, conta_legada="conta_1"):
+    """Conta dona do registro. Sem conta_id, registro antigo da legada."""
+    return p.get("conta_id") or conta_legada
+
+
+def tentativas_do_dia(posicoes, hoje_prefixo, conta_id=None,
+                      conta_legada="conta_1"):
     """Tentativa enviada conta no teto, inclusive expirada/cancelada.
-    Em 21/12 foram 34 envios em pernas e o freio so contou 6."""
+    Em 21/12 foram 34 envios em pernas e o freio so contou 6.
+
+    23/12: com conta_id, conta SO a conta ativa. Sem filtro, as 17
+    tentativas da legacy1 matavam a sugestao da Instant com teto 6
+    antes de ela nascer. Registro sem conta_id e da legada, nunca da
+    conta nova, para nao liberar a conta errada nem travar a certa.
+    """
     n = 0
     for p in posicoes or []:
         if not isinstance(p, dict):
+            continue
+        if conta_id and _conta_do_registro(p, conta_legada) != conta_id:
             continue
         if not str(p.get("data_criacao", "")).startswith(hoje_prefixo):
             continue
@@ -318,6 +332,25 @@ def tentativas_do_dia(posicoes, hoje_prefixo):
                     or str(p.get("ambiente") or "").lower() == "replay"
                     or p.get("status") in ("EXCLUIDA", "SUBSTITUIDA")):
                 continue
+            n += 1
+    return n
+
+
+def expiradas_recentes_conta(posicoes, hoje_prefixo, conta_id=None,
+                             conta_legada="conta_1"):
+    """Canceladas de hoje da conta ativa, para a calibracao.
+
+    Mesma regra do freio: expirada da outra conta nao desconta
+    probabilidade nesta. Sem conta_id no registro, e da legada.
+    """
+    n = 0
+    for p in posicoes or []:
+        if not isinstance(p, dict):
+            continue
+        if conta_id and _conta_do_registro(p, conta_legada) != conta_id:
+            continue
+        if p.get("status") == "CANCELADA" and str(
+                p.get("data_criacao", "")).startswith(hoje_prefixo):
             n += 1
     return n
 
