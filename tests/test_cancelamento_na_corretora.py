@@ -38,7 +38,8 @@ class TestQuandoEuPossoCancelarNaPlataforma(unittest.TestCase):
     def _decidir(self, **kw):
         base = dict(autonomo=True, modo_teste=False, permitido=True,
                     pendentes_na_corretora=[{"ativo": "MESU6"}],
-                    leitura_de_posicao_ok=True, posicao_aberta=False)
+                    leitura_de_posicao_ok=True, posicao_aberta=False,
+                    certeza_nao_executada=True)
         base.update(kw)
         ns = self._ns()
         return ns["decidir_cancelamento_na_corretora"](**base)
@@ -87,12 +88,12 @@ class TestQuandoEuPossoCancelarNaPlataforma(unittest.TestCase):
         self.assertEqual(decisao, "AVISA")
         self.assertIn("stop", motivo)
 
-    def test_com_posicao_aberta_e_inversao_autorizada_CANCELA(self):
-        """Quando o trader autoriza a virada de mão (Stop & Reverse), o robô
-        pode zerar a posição a mercado e cancelar ordens na corretora."""
+    def test_com_posicao_aberta_e_inversao_autorizada_NAO_CANCELA(self):
+        """24/12, condicao do Josevan: cenario morto nunca fecha posicao,
+        nem na virada. Posicionado executou, quem manda e stop e alvo."""
         decisao, motivo = self._decidir(posicao_aberta=True, permitir_liquidar_posicao=True)
-        self.assertEqual(decisao, "CANCELA")
-        self.assertIn("virada de cenário", motivo)
+        self.assertEqual(decisao, "AVISA")
+        self.assertIn("não clico", motivo)
 
 
 class TestPrazoDeExecucao(unittest.TestCase):

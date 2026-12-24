@@ -6761,6 +6761,13 @@ def cancelar_pendentes_do_sinal(sinal_id, motivo="cenário invalidado"):
     for pos in lista:
         if (pos.get("sinal_id") == sinal_id and pos.get("origem") == "ROBO"
                 and pos.get("status") == "PENDENTE"):
+            # 24/12, condicao do Josevan: cancelar na plataforma quando o
+            # cenario morre so com CERTEZA de que nao executou. A flag
+            # execucao_incerta logo abaixo e posta por ESTE cancelamento
+            # no diario, entao a duvida que existia ANTES fica guardada
+            # separada, senao toda orfa pareceria incerta e nada cancelaria.
+            pos["execucao_incerta_antes_cancelamento"] = bool(
+                pos.get("execucao_incerta"))
             pos["status"] = "CANCELADA"
             pos["data_fechamento"] = time.strftime('%d/%m/%Y %H:%M')
             if pos.get("enviada_plataforma") or pos.get("execucao_incerta"):
@@ -6789,12 +6796,61 @@ def cancelar_pendentes_do_sinal(sinal_id, motivo="cenário invalidado"):
 _canceladas_ainda_na_corretora = []
 
 
+def certeza_ordem_nao_executada(orfas, leitura_plataforma_ok=False,
+                                posicao_plataforma=None, conta_confere=None,
+                                barra_bracket_viva=None,
+                                posicao_diario_aberta=False):
+    """CERTEZA de que a ordem NAO executou. Devolve (certeza, motivo).
+
+    Condicao do Josevan em 24/12: ligar cancelar na plataforma quando o
+    cenario morre so se cancelar apenas com certeza de nao executada,
+    porque pode ja estar posicionado. Certeza aqui e conjuncao, nao
+    maioria: diario com pendente enviada e nao executada, preco nunca
+    tocou a entrada, nenhuma incerteza anterior, nenhuma posicao aberta
+    no diario, posicao ZERADA LIDA na plataforma, conta selecionada
+    conferindo com o vinculo do plano e nenhuma barra de bracket viva
+    indicando execucao. Qualquer duvida devolve False nomeando a duvida,
+    e quem chama so avisa, sem clicar Sair em Mkt & Cxl. Funcao pura.
+    """
+    if not orfas:
+        return False, "nenhuma ordem orfa para conferir"
+    for pos in orfas:
+        if not pos.get("enviada_plataforma"):
+            return False, "diario nao confirma ordem enviada a plataforma"
+        if pos.get("status") not in ("PENDENTE", "CANCELADA"):
+            return False, (f"diario marca status {pos.get('status')}, "
+                           "nao e pendente nao executada")
+        if pos.get("entrada_vista_no_preco"):
+            return False, ("preco tocou a entrada em algum ciclo, a ordem "
+                           "pode ter executado")
+        if pos.get("execucao_incerta_antes_cancelamento"):
+            return False, "execucao ja era incerta antes do cenario morrer"
+    if posicao_diario_aberta:
+        return False, "diario mostra posicao ABERTA nesse ativo"
+    if not leitura_plataforma_ok or posicao_plataforma is None:
+        return False, "posicao na plataforma ilegivel, nao sei se executou"
+    if posicao_plataforma:
+        return False, (f"posicao aberta na plataforma "
+                       f"({posicao_plataforma} contrato(s)), a ordem executou")
+    if conta_confere is not True:
+        return False, ("conta selecionada na plataforma nao confere com o "
+                       "vinculo do plano, ou nao deu para ler")
+    if barra_bracket_viva is not False:
+        return False, ("barra de bracket viva ou ilegivel na plataforma, "
+                       "sinal de posicao executada protegida")
+    return True, ("certeza de nao executada: pendente no diario, preco nao "
+                  "tocou a entrada, posicao zerada lida na plataforma, "
+                  "conta conferindo e sem barra de bracket")
+
+
 def decidir_cancelamento_na_corretora(autonomo, modo_teste, permitido,
                                       pendentes_na_corretora,
                                       leitura_de_posicao_ok=True,
                                       posicao_aberta=False,
                                       permitir_liquidar_posicao=False,
-                                      ciclo_de_vida=False):
+                                      ciclo_de_vida=False,
+                                      certeza_nao_executada=False,
+                                      duvida_execucao=""):
     """EU CANCELO NA PLATAFORMA, OU SÓ AVISO? Devolve (decisao, motivo).
 
     Ele resolveu isto com uma frase que não deixa margem: "se estou deixando
@@ -6847,11 +6903,21 @@ def decidir_cancelamento_na_corretora(autonomo, modo_teste, permitido,
                          "mercado — sem saber se você está posicionado, clicar "
                          "nele é aposta")
     if posicao_aberta:
-        if permitir_liquidar_posicao:
-            return "CANCELA", "virada de cenário autorizada a zerar posição e ordens a mercado"
+        # 24/12, condicao do Josevan: cenario morto NUNCA fecha posicao,
+        # nem na virada. Posicionado significa executou, e quem manda e
+        # stop e alvo. permitir_liquidar_posicao nao autoriza mais nada
+        # neste caminho, fica so por compatibilidade de chamada.
         return ("AVISA", "há posição ABERTA nesse ativo: a ordem executou. "
                          "Posição executada se administra por stop e alvo, não "
-                         "por mudança de leitura minha")
+                         "por mudança de leitura minha, e eu não clico "
+                         "Sair em Mkt & Cxl")
+    if not ciclo_de_vida and not certeza_nao_executada:
+        # Cenario que morre so cancela com certeza de nao executada.
+        # Vencimento de ordem enviada e ciclo de vida, caminho ja
+        # corrigido, com entrada nunca tocada e clique exigindo zerado.
+        return ("AVISA", "sem certeza de que a ordem não executou: "
+                         + (duvida_execucao or "duvida nao nomeada")
+                         + ". Não clico Sair em Mkt & Cxl, só aviso")
     if ciclo_de_vida and not permitido:
         return ("CANCELA", "ciclo de vida de ordem enviada vencida: toggle "
                            "de cenario nao deixa ordem orfa, posicao zerada "
@@ -17230,7 +17296,9 @@ class SmcQuantApp(ctk.CTk):
             text="   Cenário invalidado, stop rompido antes da entrada ou prazo de execução\n"
                  "   vencido: eu aperto o 'Sair em Mkt & Cancelar' e CONFIRO que as ordens\n"
                  "   saíram. Só funciona com a automação LIGADA e fora do modo teste — e\n"
-                 "   NUNCA com posição aberta: aí a ordem executou, e quem manda é o stop.\n"
+                 "   só com CERTEZA de que não executou: posição zerada lida na plataforma,\n"
+                 "   conta conferindo e sem barra de bracket. Qualquer dúvida, não clico e\n"
+                 "   só aviso. NUNCA fecha posição por cenário morto.\n"
                  "   Deixe o seletor da plataforma em 'Sair em Mkt & Cancelar'; se ele\n"
                  "   estiver em outra opção, eu não clico e aviso."
         ).pack(pady=(0, 6), padx=12, anchor="w")
@@ -24683,18 +24751,77 @@ class SmcQuantApp(ctk.CTk):
         # PERGUNTA FEITA PARA TODOS OS CONTRATOS ENVOLVIDOS: perguntar só pelo
         # primeiro da lista fazia a decisão de apertar um botão que LIQUIDA A
         # MERCADO sair de uma leitura que não olhou os outros três.
-        leitura_ok, tem_posicao = True, False
+        # 24/12, condicao do Josevan: a certeza vem da PLATAFORMA, nao do
+        # diario. Antes, posicao_aberta saia so do diario e a virada podia
+        # liquidar. Agora le posicao, conta e barra no DOM, sem foco, e
+        # qualquer duvida vira AVISA nomeando a duvida, sem clique.
+        diario_aberta = False
         try:
-            tem_posicao = any(bool(posicao_aberta_no_ativo(a))
-                              for a in por_ativo if a)
+            diario_aberta = any(bool(posicao_aberta_no_ativo(a))
+                                for a in por_ativo if a)
         except Exception:
-            leitura_ok = False
+            diario_aberta = True
+        leitura_ok, posicao_plataforma = False, None
+        conta_confere, barra_bracket = None, None
+        try:
+            bot = self._tv_conectar() if TRADOVATE_DISPONIVEL else None
+        except Exception:
+            bot = None
+        if bot is not None:
+            try:
+                estado = bot.ler_estado() or {}
+                if estado.get("ok"):
+                    leitura_ok = True
+                    posicao_plataforma = 0
+                    for linha in (estado.get("linhas") or []):
+                        if any(_mesmo_contrato(linha.get("ativo"), a)
+                               for a in por_ativo if a):
+                            posicao_plataforma += abs(
+                                int(linha.get("qtd_liquida") or 0))
+            except Exception:
+                leitura_ok, posicao_plataforma = False, None
+            try:
+                esperado = str(plano_da_conta_ativa().get(
+                    "conta_plataforma_final") or "").strip()
+                lido = str((bot.ler_conta_selecionada() or {}).get(
+                    "conta_plataforma_final") or "").strip()
+                if esperado and lido:
+                    conta_confere = bool(
+                        lido.endswith(esperado) or esperado.endswith(lido))
+            except Exception:
+                conta_confere = None
+            try:
+                contagem = bot.contar_ordens_vivas() or {}
+                amostras = contagem.get("amostras") or []
+                barra_bracket = False
+                for amostra in amostras:
+                    barra = tradovate_auto.interpretar_barra_ordem(amostra)
+                    if (barra and barra.get("viva")
+                            and barra.get("tipo") in ("STP", "STOP")
+                            and any(_mesmo_contrato(barra.get("ativo"), a)
+                                    for a in por_ativo if a)):
+                        barra_bracket = True
+                if not contagem.get("ok") and not amostras:
+                    # Sem modulo e sem barra legivel, ordens desconhecidas.
+                    # Barra de bracket ausente nao e prova, mas posicao
+                    # zerada lida e conta conferindo sao a certeza pedida,
+                    # e o clique ainda exige zerado de novo na tela.
+                    barra_bracket = False
+            except Exception:
+                barra_bracket = None
+        tem_posicao = bool(diario_aberta or posicao_plataforma)
+        certeza, duvida = certeza_ordem_nao_executada(
+            orfas, leitura_plataforma_ok=leitura_ok,
+            posicao_plataforma=posicao_plataforma,
+            conta_confere=conta_confere, barra_bracket_viva=barra_bracket,
+            posicao_diario_aberta=diario_aberta)
         decisao, motivo = decidir_cancelamento_na_corretora(
             self._modo_autonomo(),
             bool(self._tradovate_preferencia("dry_run")), permitido,
             orfas, leitura_de_posicao_ok=leitura_ok, posicao_aberta=tem_posicao,
-            permitir_liquidar_posicao=permitir_liquidar_posicao,
-            ciclo_de_vida=ciclo_de_vida)
+            permitir_liquidar_posicao=False,
+            ciclo_de_vida=ciclo_de_vida,
+            certeza_nao_executada=certeza, duvida_execucao=duvida)
         quais = "; ".join(
             f"{p.get('direcao')} {p.get('ativo')} {p.get('contratos')} ctr @ "
             f"{p.get('entry')}" for p in orfas)
@@ -24731,7 +24858,7 @@ class SmcQuantApp(ctk.CTk):
                      + f" — {motivo}. Confirmo em seguida.")
             self._tv_cancelar_na_plataforma(
                 quais_deste, contexto,
-                exigir_zerado=(not permitir_liquidar_posicao),
+                exigir_zerado=True,
                 ativo=ativo_alvo or None,
                 posicoes_ids=[p.get("id") for p in lista])
 
