@@ -2281,8 +2281,9 @@ NUCLEO_IA_LOCAL_TIGER = (
     "Cota Gemini: max 2 modelos livres por ciclo, cooldown cota 900s, sobrecarga 120s, modelo em "
     "cooldown nao e tentado.\n"
     "CANCELAMENTO: ordem cancela pelo botao Sair em Mkt & Cxl da Tradovate, do jeito original que "
-    "funcionava. Nao invente rota nova de cancelamento. Parciais reais: TP1 mais runner, Auto Trail so "
-    "no runner, parcial com stop simples, RR combinado minimo 2R no envio.\n"
+    "funcionava. Nao invente rota nova de cancelamento. Parciais sao configuraveis pelo Josevan: ligado, "
+    "parcial TP1 com stop simples mais runner TP2 com Auto Trail e RR combinado minimo 2R; desligado, ordem "
+    "unica sem parciais com todos os contratos no TP2 valido e Auto Trail normalmente.\n"
     "MOTOR INDEPENDENTE: ninguem bloqueia a Tiger. Conferencia de captura, conta, CAPITAL e WhatsApp e "
     "informacao para o Josevan decidir, nunca trava. Nunca reinicie, mude horario ou toque licenca de "
     "motor preparado sem ordem expressa dele naquele momento. Tradovate so no Chrome local dele, nunca "
@@ -4517,7 +4518,7 @@ def avisos_do_plano(plano):
                     f"orçamento de risco, não este teto.")
     return avisos
 
-def plano_de_parciais(acao, entry, stop, tp1, tp2, contratos):
+def plano_de_parciais(acao, entry, stop, tp1, tp2, contratos, parciais=True):
     """Como a posição sai: parcial no TP1 + runner no TP2. Função PURA.
 
     Decisão do trader em 16/12/2026: a sugestão sempre anunciou parcial no
@@ -4532,6 +4533,11 @@ def plano_de_parciais(acao, entry, stop, tp1, tp2, contratos):
 
     rr_combinado é o R:R real da operação inteira: retorno ponderado das
     pernas dividido pelo risco total. É contra ele que o piso mede.
+
+    24/12, Josevan: parciais são opção liga e desliga. Desligado
+    (parciais=False) é ordem única sem parciais, todos os contratos no
+    alvo que a regra do contrato único já escolhia: TP2 válido, senão
+    TP1. O R:R passa a ser o desse alvo único, sem ponderação.
     """
     entry = entry or 0
     stop = stop or 0
@@ -4550,10 +4556,11 @@ def plano_de_parciais(acao, entry, stop, tp1, tp2, contratos):
     rr_tp1 = (abs(tp1 - entry) / risco) if (risco and tp1_ok) else 0.0
     rr_tp2 = (abs(tp2 - entry) / risco) if (risco and tp2_ok) else 0.0
 
-    if n >= 2 and tp1_ok and tp2_ok:
+    if parciais and n >= 2 and tp1_ok and tp2_ok:
         parcial = n // 2
         runner = n - parcial
         return {
+            "parciais_ligadas": True,
             "tem_parcial": True,
             "contratos": n,
             "contratos_tp1": parcial,
@@ -4567,6 +4574,8 @@ def plano_de_parciais(acao, entry, stop, tp1, tp2, contratos):
         }
     if tp2_ok:
         return {
+            "parciais_ligadas": bool(parciais),
+            "alvo_unico_rotulo": "TP2",
             "tem_parcial": False, "contratos": n,
             "contratos_tp1": 0, "contratos_runner": n,
             "alvo_tp1": tp1 if tp1_ok else None, "alvo_runner": tp2,
@@ -4575,6 +4584,8 @@ def plano_de_parciais(acao, entry, stop, tp1, tp2, contratos):
         }
     if tp1_ok:
         return {
+            "parciais_ligadas": bool(parciais),
+            "alvo_unico_rotulo": "TP1",
             "tem_parcial": False, "contratos": n,
             "contratos_tp1": n, "contratos_runner": 0,
             "alvo_tp1": tp1, "alvo_runner": None,
@@ -4582,6 +4593,8 @@ def plano_de_parciais(acao, entry, stop, tp1, tp2, contratos):
             "rr_combinado": rr_tp1,
         }
     return {
+        "parciais_ligadas": bool(parciais),
+        "alvo_unico_rotulo": None,
         "tem_parcial": False, "contratos": n,
         "contratos_tp1": 0, "contratos_runner": 0,
         "alvo_tp1": None, "alvo_runner": None, "alvo_unico": None,
@@ -4621,7 +4634,7 @@ def agregar_resultados_pernas(resultados):
 
 def avaliar_piso_de_qualidade(acao, entry, stop, tp1, tp2, rr_minimo,
                               probabilidade, probabilidade_minima,
-                              contratos=None):
+                              contratos=None, parciais=True):
     """O cenário passa no piso da casa? Função PURA — é ela que decide se uma
     leitura vira sugestão, então precisa ser testável fora da interface.
 
@@ -4660,13 +4673,15 @@ def avaliar_piso_de_qualidade(acao, entry, stop, tp1, tp2, rr_minimo,
             "alvo_do_piso": 1,
             "rr_tp1": 0.0,
             "rr_tp2": rr_tp2,
-            "plano": plano_de_parciais(acao, entry, stop, 0, tp2, contratos or 2),
+            "plano": plano_de_parciais(acao, entry, stop, 0, tp2, contratos or 2,
+                                       parciais=parciais),
         }
 
     # Sem tamanho conhecido, assume a divisão mais conservadora (1 + 1):
     # quem chama com o dimensionamento na mão passa os contratos exatos.
     plano = plano_de_parciais(acao, entry, stop, tp1, tp2,
-                              contratos if contratos else 2)
+                              contratos if contratos else 2,
+                              parciais=parciais)
     rr = plano["rr_combinado"]
     if plano["tem_parcial"]:
         alvo_do_piso = 3
@@ -16045,6 +16060,13 @@ class SmcQuantApp(ctk.CTk):
         # DESLIGADO: ao ligar a automação, ela envia de verdade. Fica como opção
         # pra quem quiser só pré-visualizar antes de mandar.
         self.tv_dry_var = tk.BooleanVar(value=tv_cfg.get("dry_run", False))
+        # enviar_duas_ordens_parciais: ligado divide parcial TP1 mais
+        # runner TP2 como sempre; desligado manda ordem única sem
+        # parciais, todos os contratos no TP2 válido, com Auto Trail
+        # normalmente. Padrão LIGADO para não mudar o comportamento de
+        # quem nunca tocou nesta opção (24/12, Josevan).
+        self.tv_parciais_var = tk.BooleanVar(
+            value=tv_cfg.get("enviar_duas_ordens_parciais", True))
         # sync_posicoes: lê o painel de posições da corretora a cada ciclo para
         # descobrir se você já está posicionado (inclusive fora da sugestão).
         self.tv_sync_var = tk.BooleanVar(value=tv_cfg.get("sync_posicoes", False))
@@ -16293,6 +16315,11 @@ class SmcQuantApp(ctk.CTk):
             return carregar_config().get("tradovate", {}).get(chave, padrao)
         except Exception:
             return padrao
+
+    def _enviar_duas_ordens(self):
+        """Parciais ligadas? Padrão ligado, como sempre foi."""
+        return bool(self._tradovate_preferencia(
+            "enviar_duas_ordens_parciais", True))
 
     # ------------------------------------------------------------------
     # ABA 1: MOTOR / WHATSAPP / SETUP
@@ -17127,6 +17154,22 @@ class SmcQuantApp(ctk.CTk):
                         text_color=COR["texto"], fg_color="#1f8b4c",
                         border_color="#63b3ed", hover_color="#25a35a"
                         ).pack(pady=3, padx=12, anchor="w")
+        ctk.CTkCheckBox(
+            frame,
+            text="Enviar em duas ordens (parcial no TP1 + runner no TP2)",
+            variable=self.tv_parciais_var, command=self._tv_salvar_prefs,
+            text_color=COR["texto"], fg_color="#1f8b4c",
+            border_color="#63b3ed", hover_color="#25a35a"
+            ).pack(pady=3, padx=12, anchor="w")
+        ctk.CTkLabel(
+            frame, justify="left", text_color=COR["dim"],
+            font=ctk.CTkFont(size=11),
+            text="   Ligado: metade dos contratos realiza no Objetivo 1 (TP1) com stop simples e o resto\n"
+                 "   corre como runner até o Objetivo 2 (TP2) com Auto Trail.\n"
+                 "   Desligado: SEM parciais, ordem única com TODOS os contratos no Objetivo 2 (TP2 válido;\n"
+                 "   sem TP2 válido, no TP1), stop único e Auto Trail normalmente, como o runner tem hoje.\n"
+                 "   Sem Auto Trail confirmado no ticket, a ordem única não é enviada."
+        ).pack(pady=(0, 6), padx=12, anchor="w")
         frame_trail = ctk.CTkFrame(frame, fg_color="transparent")
         frame_trail.pack(pady=3, padx=12, fill="x", anchor="w")
         ctk.CTkCheckBox(frame_trail,
@@ -17917,6 +17960,8 @@ class SmcQuantApp(ctk.CTk):
         ).pack(side="left", padx=(8, 0))
 
     def _tv_salvar_prefs(self):
+        _parciais_antes = bool(carregar_config().get("tradovate", {}).get(
+            "enviar_duas_ordens_parciais", True))
         salvar_config({"tradovate": {
             "auto_ativo": self.tv_auto_var.get(),
             "dry_run": self.tv_dry_var.get(),
@@ -17926,7 +17971,20 @@ class SmcQuantApp(ctk.CTk):
             "protecao_lucro_dinamica": bool(getattr(self, "tv_protecao_lucro_var", None) and self.tv_protecao_lucro_var.get()),
             "multicontas_simultaneas": bool(getattr(self, "tv_multicontas_var", None) and self.tv_multicontas_var.get()),
             "cancelar_na_corretora": self.tv_cancelar_var.get(),
+            "enviar_duas_ordens_parciais": bool(
+                getattr(self, "tv_parciais_var", None) is None
+                or self.tv_parciais_var.get()),
         }})
+        _parciais_agora = bool(
+            getattr(self, "tv_parciais_var", None) is None
+            or self.tv_parciais_var.get())
+        if _parciais_agora != _parciais_antes:
+            self.log(
+                "🧩 Envio em duas ordens LIGADO: parcial no TP1 mais "
+                "runner no TP2." if _parciais_agora else
+                "🧩 Envio em duas ordens DESLIGADO: sem parciais, ordem "
+                "única com todos os contratos no TP2 válido e Auto Trail "
+                "normalmente.")
         if self.tv_auto_var.get() and not getattr(self, "_tv_auto_avisado", False):
             self._tv_auto_avisado = True
             modo = "TESTE (não envia)" if self.tv_dry_var.get() else "REAL (envia ordem)"
@@ -25038,7 +25096,8 @@ class SmcQuantApp(ctk.CTk):
 
     def _tv_enviar_bracket(self, direcao, entry, stop, alvo, qtd, ativo=None,
                            sinal_id=None, probabilidade=None,
-                           qtd_parcial=None, alvo_runner=None):
+                           qtd_parcial=None, alvo_runner=None,
+                           exigir_trail=False):
         """Dispara o envio em thread separada (não trava a GUI). Usa dry-run
         conforme o interruptor. direcao: 'BUY'/'SELL'.
 
@@ -25067,7 +25126,11 @@ class SmcQuantApp(ctk.CTk):
             return
         dry = bool(self._tradovate_preferencia("dry_run"))
         tick = tick_do_ativo(ativo or getattr(self, "_ultimo_ativo_lido", "") or "")
-        usar_trail = bool(self._tradovate_preferencia("trailing"))
+        # Sem parciais (24/12): ordem única leva Auto Trail normalmente,
+        # como o runner. exigir_trail liga o plano de trail nesta ordem
+        # mesmo se a caixinha geral estiver desmarcada, e a confirmação
+        # no ticket continua obrigatória: sem confirmar, não envia.
+        usar_trail = bool(self._tradovate_preferencia("trailing")) or bool(exigir_trail)
         # OS DADOS QUE O TRAIL INTELIGENTE PRECISA, LIDOS AQUI NA THREAD DA
         # INTERFACE. Dentro de `tarefa()` estamos noutra thread, e ler plano e
         # diário de lá seria pedir corrida de dados justamente no caminho que
@@ -25215,12 +25278,35 @@ class SmcQuantApp(ctk.CTk):
                             # ninguem soube, porque a preferencia trailing
                             # estava desligada na config e o log calou.
                             # Runner sem trail agora grita o motivo.
+                            _rotulo_perna = ("ordem única sem parciais"
+                                             if perna == "UNICA" else "runner")
                             self.log(
-                                "⚠️ SEM AUTO TRAIL no runner: preferencia "
+                                f"⚠️ SEM AUTO TRAIL no {_rotulo_perna}: preferencia "
                                 f"trailing={'ligada' if usar_trail else 'DESLIGADA'} "
                                 "na config, stop puro nesta perna. Ligue o "
                                 "trailing nas preferencias para o runner "
                                 "perseguir o preco.")
+                        if exigir_trail and perna == "UNICA" and not trailing:
+                            # Sem parciais com stop puro silencioso, nunca:
+                            # ou Auto Trail montado e confirmado no ticket,
+                            # ou recusa nomeada antes do clique.
+                            res_perna = {
+                                "ok": False,
+                                "erro": ("AUTO TRAIL obrigatório na ordem "
+                                         "única sem parciais não foi montado; "
+                                         "ordem não enviada com stop puro"),
+                            }
+                            registrar_evento(
+                                "ordem_resultado_envio", ativo=ativo,
+                                direcao=direcao, contratos=qtd_perna,
+                                entry=entry, stop=stop, alvo=alvo_perna,
+                                perna=perna, ok=False, incerto=False,
+                                exposto=False, teste=bool(dry),
+                                erro=res_perna["erro"],
+                                probabilidade=probabilidade,
+                                sinal_id=sinal_id, rr=_rr_perna)
+                            resultados.append(res_perna)
+                            break
                         res_perna = bot.enviar_ordem_com_atm(
                             direcao, entry, stop, alvo_perna, tick,
                             qtd=qtd_perna, enviar=not dry, trailing=trailing,
@@ -25496,7 +25582,8 @@ class SmcQuantApp(ctk.CTk):
             """Mesma divisão da conta principal, no tamanho DESTA conta."""
             if alvo_runner:
                 _pl = plano_de_parciais(direcao, entry, stop, alvo,
-                                        alvo_runner, qtd_total)
+                                        alvo_runner, qtd_total,
+                                        parciais=self._enviar_duas_ordens())
                 if _pl["tem_parcial"]:
                     return [("PARCIAL_TP1", _pl["contratos_tp1"], alvo),
                             ("RUNNER_TP2", _pl["contratos_runner"],
@@ -30468,10 +30555,11 @@ class SmcQuantApp(ctk.CTk):
                     # O tamanho pode ter mudado desde a sugestão (drawdown,
                     # Kelly), então a conferência se repete aqui, na porta
                     # do envio, com os contratos exatos.
+                    _parciais_ligadas = self._enviar_duas_ordens()
                     _plano_parc = plano_de_parciais(
                         direcao, sinal["entry"], sinal["stop"],
                         sinal.get("tp1"), sinal.get("tp2"),
-                        sizing["contratos"])
+                        sizing["contratos"], parciais=_parciais_ligadas)
                     try:
                         _rr_min_acatar = float(
                             plano_da_conta_ativa().get("rr_minimo", 2.0))
@@ -30488,8 +30576,13 @@ class SmcQuantApp(ctk.CTk):
                                 f"Proximo passo: aguardar cenario novo com "
                                 f"alvo valido")
                         else:
+                            _rotulo_rr = (
+                                "R:R combinado parcial+runner"
+                                if _plano_parc["tem_parcial"] else
+                                "R:R da ordem única sem parciais no "
+                                f"{_plano_parc.get('alvo_unico_rotulo') or 'alvo único'}")
                             _motivo_rr = (
-                                f"R:R combinado parcial+runner "
+                                f"{_rotulo_rr} "
                                 f"1:{_plano_parc['rr_combinado']:.2f} abaixo do "
                                 f"piso 1:{_rr_min_acatar:g} do plano "
                                 f"(TP1 1:{_plano_parc['rr_tp1']:.2f} · "
@@ -30525,6 +30618,10 @@ class SmcQuantApp(ctk.CTk):
                             "contratos_tp1": _plano_parc["contratos_tp1"],
                             "contratos_runner": _plano_parc["contratos_runner"],
                             "rr_combinado": _plano_parc["rr_combinado"],
+                            "enviar_duas_ordens_parciais": _parciais_ligadas,
+                            "alvo_unico": _plano_parc.get("alvo_unico"),
+                            "alvo_unico_rotulo": _plano_parc.get(
+                                "alvo_unico_rotulo"),
                         },
                     )
                     # vincula ao sinal para não duplicar
@@ -30565,7 +30662,10 @@ class SmcQuantApp(ctk.CTk):
                             # merece corda comprida.
                             probabilidade=sinal.get("probabilidade"),
                             qtd_parcial=_qtd_parcial,
-                            alvo_runner=_alvo_runner
+                            alvo_runner=_alvo_runner,
+                            exigir_trail=bool(
+                                not _parciais_ligadas
+                                and not _plano_parc["tem_parcial"])
                         )
         self._atualizar_dashboard()
 
@@ -33858,7 +33958,8 @@ class SmcQuantApp(ctk.CTk):
                         _piso = avaliar_piso_de_qualidade(
                             acao, _ep, _sl, _tp1, _tp2, RR_MINIMO,
                             probabilidade, PROBABILIDADE_MINIMA,
-                            contratos=_contratos_prev or None)
+                            contratos=_contratos_prev or None,
+                            parciais=self._enviar_duas_ordens())
                         qualidade_ok = _piso["ok"]
                         rr_sinal = _piso["rr"]
                         rr_tp1, rr_tp2 = _piso["rr_tp1"], _piso["rr_tp2"]
@@ -34537,13 +34638,22 @@ class SmcQuantApp(ctk.CTk):
                                     _pl_run = plano_de_parciais(
                                         acao, sinal_ativo["entry"], sinal_ativo["stop"],
                                         sinal_ativo["tp1"], sinal_ativo.get("tp2"),
-                                        sizing["contratos"])
+                                        sizing["contratos"],
+                                        parciais=self._enviar_duas_ordens())
                                     if _pl_run.get("tem_parcial"):
                                         _nota_runner = (
                                             f"\n🚀 Parcial + runner: {_pl_run['contratos_tp1']} ctr "
                                             f"no TP1 ({_pl_run['alvo_tp1']:g}) + "
                                             f"{_pl_run['contratos_runner']} ctr runner no TP2 "
                                             f"({_pl_run['alvo_runner']:g}) · R:R combinado "
+                                            f"1:{_pl_run['rr_combinado']:.2f}")
+                                    elif not self._enviar_duas_ordens():
+                                        _nota_runner = (
+                                            f"\n🚀 Sem parciais: ordem única com "
+                                            f"{sizing['contratos']} ctr no "
+                                            f"{_pl_run.get('alvo_unico_rotulo') or 'alvo único'} "
+                                            f"({_pl_run['alvo_unico']:g}), stop único "
+                                            f"com Auto Trail normalmente · R:R "
                                             f"1:{_pl_run['rr_combinado']:.2f}")
                                 except Exception:
                                     pass
@@ -34596,7 +34706,28 @@ class SmcQuantApp(ctk.CTk):
                             # devolver o lucro. Parcial no 1º alvo, risco zerado, e o
                             # restante corre até o alvo institucional.
                             n_ctr = sizing["contratos"]
-                            if n_ctr >= 2:
+                            if not self._enviar_duas_ordens():
+                                _pl_gestao = plano_de_parciais(
+                                    acao, sinal_ativo["entry"],
+                                    sinal_ativo["stop"], sinal_ativo["tp1"],
+                                    sinal_ativo.get("tp2"), max(n_ctr, 1),
+                                    parciais=False)
+                                _alvo_unico = _pl_gestao.get("alvo_unico")
+                                _rotulo_unico = (
+                                    "Objetivo 2" if _pl_gestao.get(
+                                        "alvo_unico_rotulo") == "TP2"
+                                    else "Objetivo 1")
+                                bloco_gestao = (
+                                    f"\n\n🎯 *Gestão (sem parciais):*\n"
+                                    f"• Ordem única com {n_ctr} contrato(s) até o "
+                                    f"{_rotulo_unico} ({_alvo_unico}), sem realização "
+                                    f"no Objetivo 1.\n"
+                                    f"• Stop único com Auto Trail normalmente, como o "
+                                    f"runner tem hoje.\n"
+                                    f"• Só saia antes se a estrutura virar contra "
+                                    f"(CHoCH oposto)."
+                                )
+                            elif n_ctr >= 2:
                                 parcial = max(1, n_ctr // 2)
                                 runner = n_ctr - parcial
                                 bloco_gestao = (

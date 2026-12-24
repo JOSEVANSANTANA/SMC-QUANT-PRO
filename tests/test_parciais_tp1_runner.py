@@ -103,7 +103,7 @@ class TestEnvioEmDuasPernasNoCodigo(unittest.TestCase):
     def test_bracket_envia_pernas_sequenciais_e_para_na_recusa(self):
         fonte = fonte_do_arquivo()
         i = fonte.index("def _tv_enviar_bracket")
-        bloco = fonte[i:i + 16000]
+        bloco = fonte[i:i + 24000]
         self.assertIn('"PARCIAL_TP1"', bloco)
         self.assertIn('"RUNNER_TP2"', bloco)
         self.assertIn("agregar_resultados_pernas(resultados)", bloco)
