@@ -34335,7 +34335,7 @@ class SmcQuantApp(ctk.CTk):
                                                 "CANCELADO_STOP", "INVALIDADO"):
                                     continue
                                 if (str(_pos_ant.get("status") or "").upper()
-                                        in ("CANCELADA", "EXPIRADA")
+                                        in ("CANCELADA", "EXPIRADA", "CANCELADA_NAO_EXECUTOU")
                                         and not _pos_ant.get("execucao_incerta")
                                         and not _pos_ant.get("data_abertura")):
                                     continue
