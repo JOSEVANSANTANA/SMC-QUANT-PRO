@@ -23808,10 +23808,20 @@ class SmcQuantApp(ctk.CTk):
                                 self.log(f"⌛ Notificação vencida: essa sugestão já está "
                                           f"como [{estado}]. Nada foi alterado.")
                                 return
+                            _antes = len(carregar_posicoes())
                             self._registrar_decisao(sinal_id, dec)
-                            rotulo = ("ACATADA" if dec.startswith("ACATOU")
-                                      else "dispensada")
-                            self.log(f"🔔 Sugestão {rotulo} pela notificação da tela.")
+                            _depois = carregar_posicoes()
+                            _nova = next((p for p in _depois
+                                          if p.get("sinal_id") == sinal_id
+                                          and p.get("status") == "PENDENTE"), None)
+                            if dec.startswith("ACATOU") and _nova is None:
+                                self.log("🔔 Clique Acatar recusado por gate "
+                                         "nomeado acima; nenhuma ordem foi "
+                                         "para a plataforma.")
+                            else:
+                                rotulo = ("ACATADA" if dec.startswith("ACATOU")
+                                          else "dispensada")
+                                self.log(f"🔔 Sugestão {rotulo} pela notificação da tela.")
                         except Exception as e:
                             self.log(f"⚠️ Não consegui registrar a decisão: {e}")
                         finally:
@@ -24748,6 +24758,31 @@ class SmcQuantApp(ctk.CTk):
         if mexeu:
             salvar_posicoes(lista)
 
+    def _marcar_nao_enviada(self, sinal_id, motivo=""):
+        """Envio recusado de forma provada ANTES do clique: o registro
+        PENDENTE do diario nao existe na plataforma e nao pode ficar
+        pendurado como ordem viva (23/12 23:51 e 23:59, painel
+        ilegivel, pendente fantasma contando como exposicao)."""
+        if not sinal_id:
+            return
+        lista = carregar_posicoes()
+        mexeu = False
+        for p in lista:
+            if (p.get("sinal_id") == sinal_id
+                    and p.get("status") == "PENDENTE"
+                    and not p.get("execucao_incerta")):
+                p["status"] = "CANCELADA_NAO_EXECUTOU"
+                p["enviada_plataforma"] = False
+                p["motivo_nao_envio"] = str(motivo or "")[:300]
+                p["data_fechamento"] = time.strftime("%d/%m/%Y %H:%M")
+                p["pnl_final"] = 0.0
+                mexeu = True
+        if mexeu:
+            salvar_posicoes(lista)
+            self.log("🧾 Registro encerrado como nao enviado: a ordem "
+                     "nao chegou a plataforma, diario nao fica com "
+                     "pendente fantasma.")
+
     def _desmarcar_ordem_na_corretora(self, sinal_id):
         """Desfaz o carimbo — SÓ quando o envio falhou de forma provada.
 
@@ -24927,7 +24962,8 @@ class SmcQuantApp(ctk.CTk):
                         resultado="falha_conexao_antes_do_clique",
                         probabilidade=probabilidade, sinal_id=sinal_id)
                     if not dry:
-                        self.after(0, lambda: self._desmarcar_ordem_na_corretora(sinal_id))
+                        self.after(0, lambda: self._marcar_nao_enviada(
+                            sinal_id, "sem conexao com o Chrome antes do clique"))
                     self.log("❌ Tradovate: sem conexão. Abra o Chrome pelo botão e faça login.")
                     return
                 # A CORRETORA TEM A ÚLTIMA PALAVRA. Ver
@@ -24950,7 +24986,7 @@ class SmcQuantApp(ctk.CTk):
                         tipo_recusa = ("ordem_bloqueada_news_trading" if _recusa_news
                                        else "ordem_recusada_pela_plataforma")
                         try:
-                            self._desmarcar_ordem_na_corretora(sinal_id)
+                            self.after(0, lambda m=_porque: self._marcar_nao_enviada(sinal_id, m))
                         except Exception:
                             pass
                         registrar_evento(
@@ -25083,7 +25119,7 @@ class SmcQuantApp(ctk.CTk):
                 if (not dry and not res.get("ok")
                         and not res.get("envio_parcial")
                         and not res.get("incerto") and not res.get("exposto")):
-                    self.after(0, lambda: self._desmarcar_ordem_na_corretora(sinal_id))
+                    self.after(0, lambda e=str(res.get("erro") or "falha provada antes do clique"): self._marcar_nao_enviada(sinal_id, e))
 
                 # ---- A CONFIRMAÇÃO. O QUE ACONTECEU DE VERDADE. ----
                 # 19/08, ele: "nao pode falar que fez e nao ter feito". A
@@ -30170,10 +30206,16 @@ class SmcQuantApp(ctk.CTk):
             frame_botoes = ctk.CTkFrame(linha, fg_color="transparent")
             frame_botoes.pack(side="top", pady=(2, 6))
             sinal_id = s["id"]
-            ctk.CTkButton(frame_botoes, text="✅ Acatei (Comprei)", width=140, fg_color="#1f8b4c",
-                          command=lambda i=sinal_id: self._registrar_decisao(i, "ACATOU_COMPRA")).pack(side="left", padx=3)
-            ctk.CTkButton(frame_botoes, text="✅ Acatei (Vendi)", width=140, fg_color="#8b1f1f",
-                          command=lambda i=sinal_id: self._registrar_decisao(i, "ACATOU_VENDA")).pack(side="left", padx=3)
+            # 24/12: um botao so, na direcao DO SINAL. Os dois botoes
+            # (Comprei/Vendi) permitiam acatar SELL como BUY e o R:R
+            # combinado saia 1:0.00 com alvo valido do outro lado.
+            _dir_sinal = str(s.get("direcao") or "").upper()
+            _dec_sinal = "ACATOU_VENDA" if _dir_sinal == "SELL" else "ACATOU_COMPRA"
+            ctk.CTkButton(frame_botoes,
+                          text=f"✅ Acatar {_dir_sinal or 'sinal'}",
+                          width=170,
+                          fg_color="#8b1f1f" if _dir_sinal == "SELL" else "#1f8b4c",
+                          command=lambda i=sinal_id, d=_dec_sinal: self._registrar_decisao(i, d)).pack(side="left", padx=3)
             ctk.CTkButton(frame_botoes, text="❌ Não operei", width=120, fg_color="#555555",
                           command=lambda i=sinal_id: self._registrar_decisao(i, "NAO_OPEROU")).pack(side="left", padx=3)
 
@@ -30196,6 +30238,20 @@ class SmcQuantApp(ctk.CTk):
         if decisao in ("ACATOU_COMPRA", "ACATOU_VENDA"):
             sinal = next((s for s in carregar_sinais_log() if s["id"] == sinal_id), None)
             if sinal:
+                # 24/12: a direcao e a DO SINAL, nunca a do botao clicado.
+                # Clique oposto gerava plano de parciais invertido e
+                # R:R combinado 1:0.00 com TP1/TP2 validos.
+                _dir_sinal = str(sinal.get("direcao") or "").upper()
+                _dec_certa = ("ACATOU_VENDA" if _dir_sinal == "SELL"
+                              else "ACATOU_COMPRA")
+                if _dir_sinal in ("BUY", "SELL") and decisao != _dec_certa:
+                    self.log(
+                        f"↔️ Acatar corrigido para a direcao do sinal: "
+                        f"sinal {_dir_sinal} {sinal.get('ativo','')} "
+                        f"entrada {sinal.get('entry')}, clique veio como "
+                        f"{decisao}. Vale o sinal.")
+                    decisao = _dec_certa
+                    atualizar_decisao_sinal(sinal_id, decisao)
                 # Evita duplicar posição se clicar duas vezes no mesmo sinal
                 ja_aberta = any(
                     p.get("origem") == "ROBO" and p.get("sinal_id") == sinal_id
@@ -30274,12 +30330,22 @@ class SmcQuantApp(ctk.CTk):
                     except (TypeError, ValueError):
                         _rr_min_acatar = 2.0
                     if _plano_parc["rr_combinado"] < _rr_min_acatar:
-                        _motivo_rr = (
-                            f"R:R combinado parcial+runner "
-                            f"1:{_plano_parc['rr_combinado']:.2f} abaixo do "
-                            f"piso 1:{_rr_min_acatar:g} do plano "
-                            f"(TP1 1:{_plano_parc['rr_tp1']:.2f} · "
-                            f"TP2 1:{_plano_parc['rr_tp2']:.2f})")
+                        if _plano_parc["rr_combinado"] <= 0:
+                            _motivo_rr = (
+                                f"alvo invalido para {direcao}: entrada "
+                                f"{sinal.get('entry')}, stop {sinal.get('stop')}, "
+                                f"TP1 {sinal.get('tp1')}, TP2 {sinal.get('tp2')} "
+                                f"nao pagam do lado certo da entrada; "
+                                f"nenhuma ordem foi para a plataforma. "
+                                f"Proximo passo: aguardar cenario novo com "
+                                f"alvo valido")
+                        else:
+                            _motivo_rr = (
+                                f"R:R combinado parcial+runner "
+                                f"1:{_plano_parc['rr_combinado']:.2f} abaixo do "
+                                f"piso 1:{_rr_min_acatar:g} do plano "
+                                f"(TP1 1:{_plano_parc['rr_tp1']:.2f} · "
+                                f"TP2 1:{_plano_parc['rr_tp2']:.2f})")
                         registrar_evento(
                             "cenario_sem_rr_combinado",
                             ativo=sinal.get("ativo"), direcao=direcao,
@@ -34451,6 +34517,26 @@ class SmcQuantApp(ctk.CTk):
                                     and (sizing.get("contratos") or 0) > 0))
                             _bloqueio_autonomo = bool(
                                 _autonomo and not _autonomo_anuncio)
+                            # 24/12: automacao ligada nao pede ACATAR.
+                            # Virada de lado e aumento sao gates de
+                            # seguranca: seguram, informam a causa e o
+                            # proximo ciclo reavalia. Popup de acatar com
+                            # automacao ligada foi a queixa dele.
+                            _seguranca_autonomo = bool(
+                                self._modo_autonomo()
+                                and not _autonomo_anuncio
+                                and (_e_aumento
+                                     or (_virada_recente and not _fuga_virada)))
+                            if _seguranca_autonomo and not _bloqueio_autonomo:
+                                _bloqueio_autonomo = True
+                                _motivo_gate_previo = (
+                                    "aumento de posicao aberta nao sai "
+                                    "sozinho; somar risco e decisao sua"
+                                    if _e_aumento else
+                                    "cenario acabou de virar de lado nos "
+                                    f"ultimos {JANELA_VIRADA_SEG // 60} min; "
+                                    "nao entro sozinha no ciclo da virada, "
+                                    "proximo ciclo reavalia")
                             _dry_teste = bool(
                                 self._tradovate_preferencia("dry_run"))
                             if _pacote is not None:
@@ -34592,7 +34678,7 @@ class SmcQuantApp(ctk.CTk):
                                 # No autônomo não há o que decidir: os botões
                                 # de ACATAR/NÃO OPEREI num aviso de ordem que
                                 # JÁ foi enviada só serviriam para confundir.
-                                sinal_id=None if _autonomo_anuncio else novo_sinal_id,
+                                sinal_id=None if (_autonomo_anuncio or _bloqueio_autonomo) else novo_sinal_id,
                                 direcao=acao)
 
                             # ---- A FERRAMENTA ACATA SOZINHA ----
