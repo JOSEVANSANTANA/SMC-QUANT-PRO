@@ -112,6 +112,10 @@ class TestFiacaoNoCiclo(unittest.TestCase):
         corpo = fonte[i:i + 6000]
         self.assertIn("tentativas_reconciliacao", corpo)
         self.assertIn("_tv_cancelar_na_plataforma", corpo)
+        # Espacamento de 5 minutos congelava cerca de 10 minutos mesmo
+        # sem idade minima. Tentativa a cada ciclo de 1 minuto.
+        self.assertIn("throttle.get(str(p.get(\"id\")), 0) >= 60", corpo)
+        self.assertNotIn("throttle.get(str(p.get(\"id\")), 0) >= 300", corpo)
 
 
 if __name__ == "__main__":

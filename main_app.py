@@ -24541,7 +24541,7 @@ class SmcQuantApp(ctk.CTk):
         Agora, a cada ciclo: incerto live da conta ativa, de ordem enviada
         pelo robo, com posicao zerada LIDA na plataforma, recebe nova
         tentativa de cancelamento pela rota Sair em Mkt & Cxl, no maximo
-        3, espacadas de 5 minutos. Ordens conhecidas em zero reconciliam
+        3, espacadas de 1 minuto. Ordens conhecidas em zero reconciliam
         na hora. Esgotadas as tentativas, com posicao zerada e barra
         ausente, o incerto expira reconciliado logo, sem espera de idade,
         com o limite nomeado, em vez de silenciar o motor. Posicao viva
@@ -24629,9 +24629,14 @@ class SmcQuantApp(ctk.CTk):
                     self.log(aviso)
                     self._chat_feed(aviso)
                 continue
+            # 24/12 12:06, auditoria pedida por Josevan: espacar as
+            # tentativas de 5 em 5 minutos mantinha o congelamento por
+            # cerca de 10 minutos mesmo depois de tirar a idade minima.
+            # Um minuto entre cliques de cancelamento com posicao zerada
+            # conferida e o ciclo normal do motor, sem clique em rajada.
             tentaveis = [p for p in lista
                          if int(p.get("tentativas_reconciliacao") or 0) < 3
-                         and agora - throttle.get(str(p.get("id")), 0) >= 300]
+                         and agora - throttle.get(str(p.get("id")), 0) >= 60]
             if not tentaveis:
                 continue
             for p in tentaveis:
