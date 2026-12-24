@@ -8731,7 +8731,8 @@ def exposicao_do_diario_no_ativo(posicoes, ativo, ignorar_sinal_id=None):
 
 
 def decidir_envio_contra_a_plataforma(ativo, leitura_ok, posicao_na_tela,
-                                      ordens_na_tela, exposicao_do_diario):
+                                      ordens_na_tela, exposicao_do_diario,
+                                      ordens_conhecidas=True):
     """A CORRETORA TEM A ÚLTIMA PALAVRA ANTES DE UMA ORDEM NOVA SAIR.
 
     O CASO (31/08, MBTU6). Na tela dele havia, ao mesmo tempo, uma compra de 6
@@ -8754,21 +8755,21 @@ def decidir_envio_contra_a_plataforma(ativo, leitura_ok, posicao_na_tela,
     marcou como AUMENTO, que ele acata na mão. Não é papel desta função
     revisar aquela decisão; é papel dela enxergar o que ninguém enxergou.
 
-    E "NÃO CONSEGUI LER" NÃO É PERMISSÃO. É a mesma regra que
-    `contar_ordens_vivas` já escreve na própria docstring: "zero ordens
-    libera; não sei só permite avisar". Aqui, avisar é recusar — porque do
-    outro lado desta função sai uma ordem de verdade.
+    24/12, ordem do Josevan: sempre funcionou sem módulo de ordens.
+    Ordens desconhecidas por falta de módulo NÃO bloqueiam quando a
+    posição foi lida zerada e o diário está limpo, viram aviso honesto.
+    Bloqueio só com prova positiva de posição ou pendente viva
+    conflitante. Posição ilegível continua bloqueando, porque sem ler
+    posição não dá para provar flat.
 
     Devolve (pode_enviar, motivo). FUNÇÃO PURA.
     """
     if not leitura_ok:
         return False, (
-            "não consegui LER a posição e as ordens de "
-            f"{str(ativo or '?').upper()} na tela da Tradovate. Mandar uma "
-            "ordem agora seria mandar no escuro: se já houver posição ou "
-            "ordem viva nesse contrato, esta entrada empilharia risco que o "
-            "seu Plano não dimensionou. Deixe o painel de ordens e a posição "
-            "visíveis na janela desse ativo e eu mando no próximo ciclo.")
+            "não consegui LER a posição de "
+            f"{str(ativo or '?').upper()} na tela da Tradovate, então não "
+            "posso provar flat antes de mandar. Confira a aba de execução; "
+            "módulo de ordens não é exigido.")
 
     try:
         posicao_na_tela = abs(int(posicao_na_tela or 0))
@@ -8779,6 +8780,11 @@ def decidir_envio_contra_a_plataforma(ativo, leitura_ok, posicao_na_tela,
     except (TypeError, ValueError):
         ordens_na_tela = 0
     if not posicao_na_tela and not ordens_na_tela:
+        if not ordens_conhecidas:
+            return True, (
+                "aviso: ordens não listadas na tela, sem módulo de ordens, "
+                "posição lida zerada e diário limpo, seguindo como sempre "
+                "funcionou, sem exigir módulo novo.")
         return True, ""
 
     ctr_diario, ordens_diario = exposicao_do_diario or (0, 0)
@@ -24656,9 +24662,10 @@ class SmcQuantApp(ctk.CTk):
 
         A decisão em si é de `decidir_envio_contra_a_plataforma`, que é pura e
         testável. Aqui só se COLHEM os fatos — e colher fato é onde as coisas
-        dão errado em silêncio, então cada falha vira `leitura_ok=False`, que
-        recusa, em vez de virar zero, que liberaria."""
+        dão errado em silêncio, falha de posição vira `leitura_ok=False` e recusa; ordens
+        sem módulo viram aviso quando posição está zerada e diário limpo."""
         leitura_ok = True
+        ordens_conhecidas = True
         posicao, ordens = 0, 0
         try:
             estado = bot.ler_estado() or {}
@@ -24676,14 +24683,18 @@ class SmcQuantApp(ctk.CTk):
             contagem = bot.contar_ordens_vivas() or {}
             do_ativo = bot._vivas_do_ativo(contagem, ativo)
             if do_ativo is None:
-                # `contar_ordens_vivas` não soube ler, ou leu sem ticker
-                # nenhum. Nos dois casos eu não sei responder "há ordem viva
-                # de MBTU6?", e não saber não pode virar zero.
-                leitura_ok = False
+                # 24/12: sem módulo de ordens, ordens desconhecidas viram
+                # aviso, não bloqueio, quando posição está zerada e o
+                # diário está limpo. Barra superior e marcadores da
+                # própria plataforma, quando legíveis, contam como prova
+                # positiva em contar_ordens_vivas.
+                ordens_conhecidas = False
+                ordens = 0
             else:
                 ordens = do_ativo
         except Exception:
-            leitura_ok = False
+            ordens_conhecidas = False
+            ordens = 0
 
         try:
             exposicao = exposicao_do_diario_no_ativo(
@@ -24693,7 +24704,10 @@ class SmcQuantApp(ctk.CTk):
             exposicao = (0, 0)
 
         pode, motivo = decidir_envio_contra_a_plataforma(
-            ativo, leitura_ok, posicao, ordens, exposicao)
+            ativo, leitura_ok, posicao, ordens, exposicao,
+            ordens_conhecidas=ordens_conhecidas)
+        if pode and motivo:
+            self.log(f"ℹ️ {motivo}")
         if pode and (posicao or ordens):
             self.log(f"🔎 Conferi {str(ativo or '?').upper()} na plataforma antes "
                      f"de mandar: {posicao} contrato(s) em posição e {ordens} "

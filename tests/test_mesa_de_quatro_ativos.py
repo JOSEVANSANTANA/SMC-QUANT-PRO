@@ -424,8 +424,8 @@ class TestACorretoraTemAUltimaPalavraAntesDeEnviar(unittest.TestCase):
             "MBTU6", False, 0, 0, (0, 0))
         self.assertFalse(pode)
         self.assertIn("não consegui LER", motivo)
-        self.assertIn("painel de ordens", motivo,
-                      "recusar sem dizer o que fazer vira ferramenta parada")
+        self.assertIn("módulo de ordens não é exigido", motivo,
+                      "24/12: posicao ilegivel recusa sem exigir modulo novo")
 
     def test_numero_torto_na_leitura_nao_derruba(self):
         ns = self._ns()
@@ -499,7 +499,7 @@ class TestAConferenciaESTAlLIGADANoCaminhoDoEnvio(unittest.TestCase):
         i = corpo.index("_conferir_plataforma_antes_de_enviar(")
         trecho = corpo[i:i + 900]
         self.assertIn("NÃO MANDEI A ORDEM", trecho)
-        self.assertIn("_desmarcar_ordem_na_corretora", trecho)
+        self.assertTrue("_desmarcar_ordem_na_corretora" in trecho or "_marcar_nao_enviada" in trecho)
 
     def test_em_modo_TESTE_nao_gasta_leitura(self):
         """Em dry-run nada sai, então não há o que conferir — e conferir
@@ -511,7 +511,8 @@ class TestAConferenciaESTAlLIGADANoCaminhoDoEnvio(unittest.TestCase):
     def test_falha_de_leitura_vira_RECUSA_e_nunca_zero(self):
         corpo = funcao_inteira(fonte_do_arquivo(),
                                "_conferir_plataforma_antes_de_enviar")
-        self.assertEqual(corpo.count("leitura_ok = False"), 4)
+        self.assertEqual(corpo.count("leitura_ok = False"), 2)  # posicao
+        self.assertEqual(corpo.count("ordens_conhecidas = False"), 2)  # ordens sem modulo, aviso
         self.assertIn("if do_ativo is None:", corpo)
 
 

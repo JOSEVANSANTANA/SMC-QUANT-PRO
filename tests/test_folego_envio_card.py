@@ -71,9 +71,9 @@ class TestFolegoEnvioCard(unittest.TestCase):
             plano, {"conta_plataforma_final": "000029"})
         self.assertFalse(ok)
         self.assertIn("divergente", motivo)
+        # 24/12: sem vinculo nao e prova de conta errada, nao bloqueia.
         ok, motivo, esp, lid = conferir_conta_plataforma({}, {"conta_plataforma_final": "000030"})
-        self.assertFalse(ok)
-        self.assertIn("vinculo", motivo)
+        self.assertTrue(ok)
 
     def test_resumo_sizing_transparente(self):
         txt = resumo_sizing({"orcamento_usd": 100, "ticks_risco": 36,

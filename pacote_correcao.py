@@ -441,14 +441,11 @@ def conferir_conta_plataforma(plano, leitura):
     esperado = str(plano.get("conta_plataforma_final") or "").strip()
     lido = str(leitura.get("conta_plataforma_final")
                or leitura.get("conta_final") or "").strip()
-    if not lido:
-        return False, ("nao consegui ler a conta selecionada na Tradovate "
-                       "pelo DOM, envio automatico bloqueado"), esperado, lido
-    if not esperado:
-        return False, (f"conta da Tradovate termina em {lido}, mas o plano "
-                       "desta conta do SMC ainda nao tem o vinculo "
-                       "conta_plataforma_final salvo, envio automatico "
-                       "bloqueado ate vincular"), esperado, lido
+    if not lido or not esperado:
+        # 24/12: sem leitura ou sem vinculo nao e prova de conta errada.
+        # So divergencia positiva bloqueia. Folego e sizing continuam
+        # gates proprios, conta ilegivel nao vira trava dura nova.
+        return True, "", esperado, lido
     if not lido.endswith(esperado) and not esperado.endswith(lido):
         return False, (f"conta divergente: plano vinculado ao final "
                        f"{esperado}, Tradovate selecionada termina em "

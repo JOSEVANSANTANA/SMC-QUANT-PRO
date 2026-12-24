@@ -497,6 +497,38 @@ class _WebSocketMinimo:
 # ============================================================================
 #  Automação da Tradovate via CDP.
 # ============================================================================
+
+def interpretar_barra_ordem(texto):
+    """Barra superior da Tradovate: 'Comprar 4 MESH7 STP em 7464.25 - Suspenso'.
+
+    Fonte da própria plataforma, sem módulo Orders. Devolve dict com
+    lado, quantidade, ativo, tipo, preço, estado e viva, ou None.
+    Cancelado, preenchido, rejeitado e expirado não são ordem viva.
+    """
+    import re as _re
+    t = " ".join(str(texto or "").split())
+    m = _re.search(
+        r"\b(Comprar|Vender|Buy|Sell)\s+(\d+)\s+"
+        r"([A-Z]{2,4}[FGHJKMNQUVXZ]\d{1,2})\s+"
+        r"(STP|LMT|MKT|STOP|LIMITE|LIMIT|MARKET)\b[^0-9]*"
+        r"([0-9][0-9.,]*)\s*-\s*([A-Za-zÀ-ÿ ]+)$", t, _re.I)
+    if not m:
+        return None
+    estado = m.group(6).strip()
+    vivo = bool(_re.search(r"suspenso|suspended|funcionando|working|aceito|accepted|pendente|pending",
+                           estado, _re.I))
+    morto = bool(_re.search(r"cancelad|preenchid|filled|executad|rejeitad|rejected|expirad|expired",
+                            estado, _re.I))
+    try:
+        preco = float(m.group(5).replace(",", ""))
+    except ValueError:
+        preco = None
+    return {"lado": "BUY" if m.group(1).lower() in ("comprar", "buy") else "SELL",
+            "quantidade": int(m.group(2)), "ativo": m.group(3).upper(),
+            "tipo": m.group(4).upper(), "preco": preco, "estado": estado,
+            "viva": bool(vivo and not morto), "texto": t}
+
+
 class TradovateAuto:
     def __init__(self, porta=PORTA_DEBUG_PADRAO, log=print, arquivo_calib=None):
         self.porta = porta
@@ -2624,6 +2656,23 @@ class TradovateAuto:
           if(amostras.length<8) amostras.push(t.slice(0,140));
         }
       }
+      // Barra superior da propria plataforma, sem modulo Orders:
+      // "Comprar 4 MESH7 STP em 7464.25 - Suspenso" e prova positiva de
+      // pendente viva. "Vender 4 MESH7 LMT em 7460.25 - Cancelado" nao e.
+      var reBarra=/(Comprar|Vender|Buy|Sell)\s+(\d+)\s+([A-Z]{2,4}[FGHJKMNQUVXZ]\d{1,2})\s+(STP|LMT|MKT|STOP|LIMITE|LIMIT|MARKET)\b[^0-9]*([0-9][0-9.,]*)\s*-\s*([A-Za-zÀ-ÿ ]+)$/i;
+      for(var b=0;b<els.length;b++){
+        var elb=els[b]; if(!vis(elb)) continue; var tb=txt(elb);
+        if(!tb||tb.length>180) continue;
+        var mb=tb.match(reBarra); if(!mb) continue;
+        var estb=norm(mb[6]);
+        if(reMorto.test(estb)) continue;
+        if(!reVivo.test(estb)) continue;
+        viuPainel=true;
+        var idb='barra:'+mb[3].toUpperCase()+':'+mb[5]+':'+mb[4].toUpperCase();
+        if(!vivas[idb]){ vivas[idb]=mb[3].toUpperCase();
+          porAtivo[mb[3].toUpperCase()]=(porAtivo[mb[3].toUpperCase()]+1)||1;
+          if(amostras.length<8) amostras.push(tb.slice(0,140)); }
+      }
       if(!viuPainel){
         // Nem uma linha de ordem na tela. Pode ser conta limpa COM o painel
         // aberto, ou painel fechado — e as duas leituras são idênticas daqui.
@@ -2636,7 +2685,7 @@ class TradovateAuto:
           }
         }
         return JSON.stringify({ok:false, vivas:null, painel_ordens_visto:false,
-          motivo:'painel de ordens sem nenhuma linha de ordem visivel no DOM, nao da para provar zero ordem viva, deixe o modulo de ordens visivel na aba de execucao'});
+          motivo:'ordens nao listadas na tela, sem modulo de ordens e sem barra ou marcador legivel, ordens desconhecidas, nao e prova de zero nem de pendente'});
       }
       // 23/12 13:21: sem nenhuma linha de ordem no DOM (painel de ordens
       // fora do workspace), o contador devolvia ok:true e vivas:0 pelo
