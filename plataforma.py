@@ -1499,6 +1499,23 @@ def janela_existe(handle):
     return False
 
 
+def titulo_da_janela(handle):
+    """Titulo VIVO da janela agora, ou vazio. Sem foco, sem clique.
+
+    O nome guardado na lista pode carregar o preco do momento em que a
+    janela foi incluida. Quem prova preco vivo e o titulo de agora.
+    """
+    if handle is None or (isinstance(handle, str)
+                           and handle.startswith(_PREFIXO_CDP)):
+        return ""
+    if E_WINDOWS and PYWIN32_DISPONIVEL:
+        try:
+            return win32gui.GetWindowText(handle) or ""
+        except Exception:
+            return ""
+    return ""
+
+
 def preparar_janela(handle, restaurar_se_minimizada=True):
     """Deixa a janela em condição de ser capturada COM CONTEÚDO ATUAL, sem
     roubar o foco do trader.

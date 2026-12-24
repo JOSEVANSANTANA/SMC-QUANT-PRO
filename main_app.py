@@ -9292,6 +9292,101 @@ def indicadores_congelados(historico, minimo=LEITURAS_PARA_CONGELADO):
     return True, len(recentes), numeros
 
 
+def normalizar_simbolo_contrato(ativo):
+    """MESH2027 e MESH27 sao o mesmo contrato que MESH7. FUNCAO PURA.
+
+    23/12 20:22: a janela do TradingView chamava-se 'MESH2027 7.463,00' e a
+    leitura devolveu o ativo como MESH2027, enquanto nos ciclos vizinhos a
+    mesma janela devolveu MESH7. Sem normalizar, o mesmo contrato vira dois
+    ativos no historico, na memoria de preco e no aviso ao trader.
+    """
+    s = re.sub(r"[^A-Z0-9]", "", str(ativo or "").strip().upper())
+    m = re.fullmatch(r"([A-Z]{2,4})([FGHJKMNQUVXZ])(\d{4}|\d{2}|\d)", s)
+    if m:
+        return m.group(1) + m.group(2) + m.group(3)[-1]
+    return s
+
+
+def avaliar_preco_repetido(historico, minimo=3):
+    """Preco lido repetido e tela parada? FUNCAO PURA.
+
+    `historico` e lista de dicts do mais antigo ao mais novo, com ativo,
+    preco (o que a IA leu), hash_captura, preco_vivo (titulo vivo da janela
+    ou DOM, quando existe) e captura_fresca.
+
+    23/12, tres episodios provados no log e nas memorias preco-ciclo:
+    15:24-15:26 MESH7 7419.0 tres vezes com captura CDP nova a cada minuto,
+    20:20-20:22 MESH2027 7461.75 e 20:50-20:52 MESH7 7455.25 com
+    PrintWindow novo a cada minuto. No ciclo seguinte o preco andou nos
+    tres casos. A guarda antiga comparava SO o preco que a IA leu e
+    declarava a tela parada. Preco igual em tres amostras de um minuto e
+    consolidacao possivel, nao prova de tela congelada.
+
+    Regra: so congela com prova independente da leitura da IA.
+    - hashes identicos nas leituras: captura velha, congela.
+    - preco vivo (titulo/DOM) identico nas leituras E captura fresca
+      provada (hashes diferentes): preco parado confirmado, congela.
+    - preco da IA repetido com captura nova e sem preco vivo parado:
+      nao congela e nao declara tela parada.
+    - sem hash e sem preco vivo: sem prova, nao congela.
+    A protecao contra tela congelada de verdade continua nas camadas
+    anteriores: hash identico pula o ciclo antes da IA e o preco do DOM
+    pelo CDP pula o ciclo da janela principal antes da IA.
+    """
+    hist = [h for h in (historico or []) if isinstance(h, dict)]
+    if not hist:
+        return {"estado": "variou", "congelado": False, "quantas": 0,
+                "motivo": "sem historico"}
+    ultimo = hist[-1]
+    ativo = normalizar_simbolo_contrato(ultimo.get("ativo"))
+    try:
+        preco = float(ultimo.get("preco"))
+    except (TypeError, ValueError):
+        return {"estado": "variou", "congelado": False, "quantas": 0,
+                "motivo": "sem preco lido"}
+    seguidas = []
+    for h in reversed(hist):
+        try:
+            p = float(h.get("preco"))
+        except (TypeError, ValueError):
+            break
+        if normalizar_simbolo_contrato(h.get("ativo")) != ativo or p != preco:
+            break
+        seguidas.append(h)
+    seguidas.reverse()
+    quantas = len(seguidas)
+    if quantas < minimo:
+        return {"estado": "variou", "congelado": False, "quantas": quantas,
+                "motivo": "preco nao repetiu o minimo"}
+    recentes = seguidas[-minimo:]
+    hashes = [h.get("hash_captura") for h in recentes]
+    if all(hashes) and len(set(hashes)) == 1:
+        return {"estado": "captura_velha", "congelado": True,
+                "quantas": quantas,
+                "motivo": "imagem identica nas leituras"}
+    captura_fresca = bool(
+        all(hashes) and len(set(hashes)) > 1
+        or all(h.get("captura_fresca") for h in recentes))
+    vivos = []
+    for h in recentes:
+        try:
+            vivos.append(float(h.get("preco_vivo")))
+        except (TypeError, ValueError):
+            vivos.append(None)
+    if captura_fresca and all(v is not None for v in vivos) \
+            and len(set(vivos)) == 1:
+        return {"estado": "preco_parado_confirmado", "congelado": True,
+                "quantas": quantas,
+                "motivo": "preco vivo do titulo ou DOM identico com captura nova"}
+    if captura_fresca:
+        return {"estado": "repetido_captura_nova", "congelado": False,
+                "quantas": quantas,
+                "motivo": "preco lido repetido com captura nova"}
+    return {"estado": "repetido_sem_prova", "congelado": False,
+            "quantas": quantas,
+            "motivo": "sem hash de captura nem preco vivo para provar"}
+
+
 def aprendizado_pode_vetar(total_fechados, minimo=AMOSTRA_MINIMA_ACERTO):
     """A correção por histórico já pode ser a ÚNICA razão de recusar? FUNÇÃO PURA.
 
@@ -31394,6 +31489,7 @@ class SmcQuantApp(ctk.CTk):
                 "capturas_congeladas": 0,
                 "preco_anterior_lido": None,
                 "ciclos_preco_igual": 0,
+                "historico_preco": [],
                 # Quantos ciclos seguidos esta janela devolveu algo que não é
                 # gráfico. Por janela, nunca global: uma janela errada não pode
                 # calar o alerta da outra, que pode estar certa.
@@ -31658,6 +31754,10 @@ class SmcQuantApp(ctk.CTk):
                     capturas_congeladas = est["capturas_congeladas"]
                     preco_anterior_lido = est["preco_anterior_lido"]
                     ciclos_preco_igual = est["ciclos_preco_igual"]
+                    historico_preco = est.setdefault("historico_preco", [])
+                    _hash_captura_ciclo = None
+                    _preco_vivo_ciclo = None
+                    _captura_fresca_ciclo = False
                     ciclos_sem_grafico = est["ciclos_sem_grafico"]
                     ledger_text_memory = est["ledger_text_memory"]
                     try:
@@ -31803,6 +31903,15 @@ class SmcQuantApp(ctk.CTk):
                         if capturas_congeladas > 0:
                             self.log("✅ Captura voltou a atualizar — retomando as análises.")
                             capturas_congeladas = 0
+                        _captura_fresca_ciclo = bool(
+                            hash_atual and hash_atual != hash_captura_anterior)
+                        _hash_captura_ciclo = hash_atual
+                        try:
+                            _titulo_vivo = (plataforma.titulo_da_janela(hwnd)
+                                            if nome_janela else "")
+                        except Exception:
+                            _titulo_vivo = ""
+                        _preco_vivo_ciclo = preco_do_titulo(_titulo_vivo)
                         hash_captura_anterior = hash_atual
                         self.log(f"🖼️ Imagem atual obtida via: {metodo}")
 
@@ -31856,6 +31965,8 @@ class SmcQuantApp(ctk.CTk):
                         # apareceram com "cota esgotada" no seu log.
                         if janela_principal:
                             _congelado, _p_cdp, _n_cong = self._tela_parada_pelo_cdp()
+                            if _preco_vivo_ciclo is None and _p_cdp is not None:
+                                _preco_vivo_ciclo = _p_cdp
                             if _congelado:
                                 if not getattr(self, "_avisou_congelado_cdp", False):
                                     self._avisou_congelado_cdp = True
@@ -32540,7 +32651,9 @@ class SmcQuantApp(ctk.CTk):
                         confianca = sinal.get("confidence_score", 0)
                         probabilidade = sinal.get("probabilidade", 0)
                         confluencias = sinal.get("confluence_factors", []) or []
-                        ativo = sinal.get("asset_symbol", "DESCONHECIDO")
+                        ativo = normalizar_simbolo_contrato(
+                            sinal.get("asset_symbol", "DESCONHECIDO"))
+                        sinal["asset_symbol"] = ativo
 
                         # LOG DE PREÇO POR CICLO (diagnóstico de stops):
                         # uma linha por ciclo com o preço lido agora — é
@@ -32736,56 +32849,92 @@ class SmcQuantApp(ctk.CTk):
                         self.log(f"📊 Ativo: {ativo} | Leitura IA: {acao} | Confiança: {confianca}% | "
                                   f"Probabilidade: {probabilidade}% | Preço: {preco}{_marca_janela}")
 
-                        # Segunda camada de defesa: mesmo com a imagem mudando (relógio,
-                        # cursor), o PREÇO não deveria ficar idêntico por vários ciclos
-                        # com o mercado aberto. Se ficar, algo está errado na leitura.
-                        if preco is not None and preco == preco_anterior_lido:
-                            ciclos_preco_igual += 1
-                            if ciclos_preco_igual >= 2:
-                                self.log(f"⚠️ ATENÇÃO: o preço lido ({preco}) não muda há {ciclos_preco_igual + 1} ciclos. "
-                                          f"Verifique se o gráfico está realmente atualizando na tela e se o mercado "
-                                          f"está aberto. Os relatórios podem estar refletindo dados defasados.")
-                        else:
-                            ciclos_preco_igual = 0
+                        # PRECO LIDO REPETIDO NAO E TELA PARADA.
+                        # 23/12: 7419.0 as 15:24-15:26, 7461.75 as
+                        # 20:20-20:22 e 7455.25 as 20:50-20:52, sempre com
+                        # captura nova a cada minuto e o preco andando no
+                        # ciclo seguinte. A guarda antiga comparava so o
+                        # preco que a IA leu e declarava a tela parada.
+                        # Agora quem decide e avaliar_preco_repetido, com
+                        # hash da captura e preco vivo do titulo ou DOM.
+                        historico_preco.append({
+                            "ativo": ativo, "preco": preco,
+                            "hash_captura": _hash_captura_ciclo,
+                            "preco_vivo": _preco_vivo_ciclo,
+                            "captura_fresca": _captura_fresca_ciclo,
+                            "quando": time.time()})
+                        del historico_preco[:-12]
+                        _aval_preco = avaliar_preco_repetido(
+                            historico_preco,
+                            minimo=CICLOS_PARA_PRECO_CONGELADO)
+                        ciclos_preco_igual = max(
+                            0, _aval_preco["quantas"] - 1)
                         preco_anterior_lido = preco
-
-                        # ---- LEITURA CONGELADA NÃO GERA SUGESTÃO ----
-                        # Este é o defeito que explica "nenhuma entrada de hoje foi
-                        # válida". No log de 11/08, das 18:01 às 18:11, o preço ficou
-                        # travado em 7753,25 por TREZE ciclos — e o motor seguiu
-                        # despejando cenário em cima da MESMA imagem parada, virando
-                        # de SELL para BUY e de volta para SELL:
-                        #     18:05 BUY · 18:06 SELL · 18:07 SELL · 18:10 BUY · 18:11 BUY
-                        # Não era leitura de mercado: era o modelo inventando estrutura
-                        # numa figura que não mudava. O aviso existia e não impedia
-                        # nada — avisar sem agir é o mesmo que não avisar.
-                        leitura_congelada = (
-                            ciclos_preco_igual + 1 >= CICLOS_PARA_PRECO_CONGELADO)
+                        leitura_congelada = bool(_aval_preco["congelado"])
                         if leitura_congelada and acao in ("BUY", "SELL"):
                             _dd = getattr(self, "_dedupe_avisos", None)
                             if _dd is None and _intencao_estado:
                                 _dd = self._dedupe_avisos = DedupeAvisos()
                             _avisar_cong = (_dd.deve_avisar(
-                                f"preco_parado:{ativo}", f"preco parado {preco}",
+                                f"preco_parado:{ativo}",
+                                f"{_aval_preco['estado']} {preco}",
                                 cooldown_s=3600) if _dd else
                                 not getattr(self, "_avisou_congelado", False))
                             if _avisar_cong:
                                 self._avisou_congelado = True
-                                self.log(
-                                    f"🧊 SUGESTÕES SUSPENSAS: o preço de {ativo} está "
-                                    f"parado em {preco} há {ciclos_preco_igual + 1} "
-                                    "leituras. Uma tela que não muda não é análise — "
-                                    "qualquer cenário daqui seria o modelo inventando "
-                                    "estrutura numa figura parada. Volto a sugerir no "
-                                    "instante em que o preço se mexer. Se o mercado "
-                                    "está aberto, confira se a janela do gráfico é a "
-                                    "certa e se ela está atualizando.")
-                                self._chat_feed(
-                                    f"🧊 Parei de sugerir: o preço de {ativo} não se "
-                                    f"mexe há {ciclos_preco_igual + 1} leituras. "
-                                    "Volto sozinha quando a tela atualizar.")
-                        elif not leitura_congelada:
+                                if _aval_preco["estado"] == "captura_velha":
+                                    _msg_log = (
+                                        f"🧊 SUGESTÕES SUSPENSAS: captura velha "
+                                        f"de {ativo}, imagem idêntica há "
+                                        f"{_aval_preco['quantas']} leituras em "
+                                        f"{preco}. Não analiso imagem repetida. "
+                                        "Volto a sugerir quando a captura "
+                                        "mudar.")
+                                    _msg_chat = (
+                                        f"🧊 Parei de sugerir: a captura de "
+                                        f"{ativo} veio idêntica há "
+                                        f"{_aval_preco['quantas']} leituras. "
+                                        "Volto sozinha quando a imagem mudar.")
+                                else:
+                                    _msg_log = (
+                                        f"🧊 SUGESTÕES SUSPENSAS: o preço vivo "
+                                        f"de {ativo} está parado em {preco} há "
+                                        f"{_aval_preco['quantas']} leituras, com "
+                                        "captura nova a cada ciclo e preço do "
+                                        "título ou DOM idêntico. Volto a "
+                                        "sugerir no instante em que o preço "
+                                        "vivo se mexer.")
+                                    _msg_chat = (
+                                        f"🧊 Parei de sugerir: o preço vivo de "
+                                        f"{ativo} não se mexe há "
+                                        f"{_aval_preco['quantas']} leituras, com "
+                                        "captura nova. Volto sozinha quando ele "
+                                        "andar.")
+                                self.log(_msg_log)
+                                self._chat_feed(_msg_chat)
+                        elif _aval_preco["estado"] in (
+                                "repetido_captura_nova", "repetido_sem_prova"):
                             self._avisou_congelado = False
+                            _dd = getattr(self, "_dedupe_avisos", None)
+                            if _dd is None and _intencao_estado:
+                                _dd = self._dedupe_avisos = DedupeAvisos()
+                            _avisar_rep = (_dd.deve_avisar(
+                                f"preco_repetido:{ativo}",
+                                f"repetido {preco}",
+                                cooldown_s=3600) if _dd else
+                                not getattr(self, "_avisou_repetido", False))
+                            if _avisar_rep:
+                                self._avisou_repetido = True
+                                self.log(
+                                    f"ℹ️ Preço lido de {ativo} repetido em "
+                                    f"{preco} há {_aval_preco['quantas']} "
+                                    "leituras, com captura nova. Isso é "
+                                    "consolidação possível, não prova de tela "
+                                    "parada, então não suspendo sugestões por "
+                                    "isso.")
+                        else:
+                            self._avisou_congelado = False
+                            self._avisou_repetido = False
                         if confluencias:
                             self.log("🔎 Confluências identificadas:")
                             for c in confluencias:
@@ -34461,6 +34610,7 @@ class SmcQuantApp(ctk.CTk):
                         est["capturas_congeladas"] = capturas_congeladas
                         est["preco_anterior_lido"] = preco_anterior_lido
                         est["ciclos_preco_igual"] = ciclos_preco_igual
+                        est["historico_preco"] = historico_preco
                         est["ciclos_sem_grafico"] = ciclos_sem_grafico
                         est["ledger_text_memory"] = ledger_text_memory
             except Exception as e:
