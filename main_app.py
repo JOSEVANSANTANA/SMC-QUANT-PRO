@@ -287,6 +287,7 @@ try:
                            calibrar_probabilidade, gatilho_tatico,
                            tentativas_do_dia, expiradas_recentes_conta, incertos_que_congelam, criar_evento_candidato,
                            reconciliar_cancelamento_confirmado, sincronizar_incerto,
+                           incerto_orfao_expirado, reconciliar_incerto_expirado,
                            validar_evento, FilaEventoUnico,
                            OrcamentoGeminiEvento, prompt_curto_evento,
                            interpretar_resposta_local_evento)
@@ -295,6 +296,7 @@ except Exception:
     avaliar_distancia = calibrar_probabilidade = None
     gatilho_tatico = tentativas_do_dia = expiradas_recentes_conta = incertos_que_congelam = None
     reconciliar_cancelamento_confirmado = sincronizar_incerto = None
+    incerto_orfao_expirado = reconciliar_incerto_expirado = None
     criar_evento_candidato = validar_evento = None
     FilaEventoUnico = OrcamentoGeminiEvento = None
     prompt_curto_evento = interpretar_resposta_local_evento = None
@@ -6750,6 +6752,7 @@ def cancelar_pendentes_do_sinal(sinal_id, motivo="cenário invalidado"):
                 pos["pnl_final"] = None
                 pos["desfecho_incerto"] = True
                 pos["execucao_incerta"] = True
+                pos.setdefault("ts_incerto", time.time())
             else:
                 pos["pnl_final"] = 0.0
             pos["motivo_cancelamento"] = motivo
@@ -6775,7 +6778,8 @@ def decidir_cancelamento_na_corretora(autonomo, modo_teste, permitido,
                                       pendentes_na_corretora,
                                       leitura_de_posicao_ok=True,
                                       posicao_aberta=False,
-                                      permitir_liquidar_posicao=False):
+                                      permitir_liquidar_posicao=False,
+                                      ciclo_de_vida=False):
     """EU CANCELO NA PLATAFORMA, OU SÓ AVISO? Devolve (decisao, motivo).
 
     Ele resolveu isto com uma frase que não deixa margem: "se estou deixando
@@ -6813,9 +6817,15 @@ def decidir_cancelamento_na_corretora(autonomo, modo_teste, permitido,
     if modo_teste:
         return ("AVISA", "MODO TESTE: eu não encosto na plataforma neste modo, "
                          "nem para enviar nem para cancelar")
-    if not permitido:
+    if not permitido and not ciclo_de_vida:
         return ("AVISA", "o cancelamento automático na plataforma está "
                          "desmarcado nas configurações da Tradovate")
+    # 24/12: vencimento de ordem JA ENVIADA e ciclo de vida da ordem, nao
+    # cenario que morreu. O toggle desmarcado deixou a BUY das 00:27 orfa,
+    # o registro incerto congelou 119 ciclos e a madrugada inteira ficou
+    # sem operacao. Toggle governa cenario; ordem enviada que venceu o
+    # prazo cancela na plataforma com autonomo ligado, modo real e
+    # posicao zerada lida. Autonomo desligado e modo teste seguem AVISA.
     if not leitura_de_posicao_ok:
         return ("AVISA", "não consegui LER a posição na plataforma, e o botão "
                          "'Sair em Mkt & Cancelar' também zera posição a "
@@ -6827,6 +6837,10 @@ def decidir_cancelamento_na_corretora(autonomo, modo_teste, permitido,
         return ("AVISA", "há posição ABERTA nesse ativo: a ordem executou. "
                          "Posição executada se administra por stop e alvo, não "
                          "por mudança de leitura minha")
+    if ciclo_de_vida and not permitido:
+        return ("CANCELA", "ciclo de vida de ordem enviada vencida: toggle "
+                           "de cenario nao deixa ordem orfa, posicao zerada "
+                           "conferida na tela")
     return "CANCELA", "automação ligada, posição zerada conferida na tela"
 
 
@@ -24458,10 +24472,126 @@ class SmcQuantApp(ctk.CTk):
                      "diário (é o mesmo prazo do 'Prazo p/ acatar' do seu "
                      "Plano de Trading).")
             self._resolver_ordens_orfas_na_corretora(
-                f"prazo de execução vencido — {motivo}")
+                f"prazo de execução vencido — {motivo}", ciclo_de_vida=True)
         return len(vencidas)
 
-    def _resolver_ordens_orfas_na_corretora(self, contexto="", permitir_liquidar_posicao=False):
+    def _reconciliar_incertos_orfaos(self):
+        """Incerto orfao nao congela a madrugada: tenta, limita e expira.
+
+        24/12: a ordem vencida das 00:27 saiu do diario, nao cancelou na
+        plataforma por causa do toggle e o incerto congelou 119 ciclos.
+        Agora, a cada ciclo: incerto live da conta ativa, de ordem enviada
+        pelo robo, com posicao zerada LIDA na plataforma, recebe nova
+        tentativa de cancelamento pela rota Sair em Mkt & Cxl, no maximo
+        3, espacadas de 5 minutos. Ordens conhecidas em zero reconciliam
+        na hora. Esgotadas as tentativas, com incerto velho, posicao
+        zerada e barra ausente, o incerto expira reconciliado com o limite
+        nomeado, em vez de silenciar o motor para sempre. Posicao viva ou
+        ilegivel nunca reconcilia. Cobre tambem o orfao que ja existia na
+        subida, porque roda em todo ciclo."""
+        if incertos_que_congelam is None or not TRADOVATE_DISPONIVEL:
+            return 0
+        if not self._modo_autonomo() or self._tradovate_preferencia("dry_run"):
+            return 0
+        posicoes = carregar_posicoes()
+        incertos = [p for p in incertos_que_congelam(
+            posicoes, conta_id=conta_ativa_id())
+            if p.get("enviada_plataforma")
+            and p.get("status") in ("PENDENTE", "CANCELADA")
+            and p.get("origem") in (None, "ROBO")]
+        if not incertos:
+            return 0
+        agora = time.time()
+        throttle = getattr(self, "_incerto_tentativa_em", None)
+        if throttle is None:
+            throttle = self._incerto_tentativa_em = {}
+        por_ativo = {}
+        for p in incertos:
+            por_ativo.setdefault(str(p.get("ativo") or "").upper(), []).append(p)
+        bot = self._tv_conectar()
+        if not bot:
+            return 0
+        feitos = 0
+        for ativo, lista in por_ativo.items():
+            leitura_ok, tem_posicao = True, False
+            try:
+                estado = bot.ler_estado() or {}
+                if not estado.get("ok"):
+                    leitura_ok = False
+                for linha in (estado.get("linhas") or []):
+                    if _mesmo_contrato(linha.get("ativo"), ativo):
+                        tem_posicao = tem_posicao or bool(
+                            int(linha.get("qtd_liquida") or 0))
+            except Exception:
+                leitura_ok = False
+            if not leitura_ok or tem_posicao:
+                continue
+            ordens_conhecidas, vivas = True, 0
+            try:
+                contagem = bot.contar_ordens_vivas() or {}
+                do_ativo = bot._vivas_do_ativo(contagem, ativo)
+                if do_ativo is None:
+                    ordens_conhecidas, vivas = False, 0
+                else:
+                    vivas = do_ativo
+            except Exception:
+                ordens_conhecidas, vivas = False, 0
+            ids = [p.get("id") for p in lista]
+            if ordens_conhecidas and vivas == 0:
+                lista2 = carregar_posicoes()
+                n = reconciliar_cancelamento_confirmado(
+                    lista2, ids, confirmado_zero=True, posicao_viva=False,
+                    motivo="plataforma confirmou zero ordem viva e posicao zerada")
+                if n:
+                    salvar_posicoes(lista2)
+                    feitos += n
+                    self.log(f"🧾 INCERTO RECONCILIADO: {n} registro(s) de "
+                             f"{ativo} limpos, plataforma em zero e posicao "
+                             "zerada. Entrada liberada.")
+                continue
+            expirados = [p for p in lista
+                         if incerto_orfao_expirado is not None
+                         and incerto_orfao_expirado(
+                             p, agora, posicao_zero=True,
+                             barra_ausente=not ordens_conhecidas)]
+            if expirados and not ordens_conhecidas:
+                lista2 = carregar_posicoes()
+                n = reconciliar_incerto_expirado(
+                    lista2, [p.get("id") for p in expirados],
+                    posicao_zero=True, barra_ausente=True, agora=agora)
+                if n:
+                    salvar_posicoes(lista2)
+                    feitos += n
+                    aviso = (f"⚠️ INCERTO EXPIRADO E RECONCILIADO: {n} "
+                             f"registro(s) de {ativo} apos tentativas de "
+                             "cancelamento, posicao zerada e barra ausente. "
+                             "Sem modulo de ordens isso nao e prova de zero "
+                             "na corretora, e o limite fica nomeado. Entrada "
+                             "liberada, sem congelar a madrugada.")
+                    self.log(aviso)
+                    self._chat_feed(aviso)
+                continue
+            tentaveis = [p for p in lista
+                         if int(p.get("tentativas_reconciliacao") or 0) < 3
+                         and agora - throttle.get(str(p.get("id")), 0) >= 300]
+            if not tentaveis:
+                continue
+            for p in tentaveis:
+                throttle[str(p.get("id"))] = agora
+            quais = "; ".join(
+                f"{p.get('direcao')} {p.get('ativo')} {p.get('contratos')} "
+                f"ctr @ {p.get('entry')}" for p in tentaveis)
+            self.log(f"🧹 INCERTO ORFAO: nova tentativa de cancelamento na "
+                     f"plataforma de {quais}, posicao zerada conferida.")
+            self._tv_cancelar_na_plataforma(
+                quais, "incerto orfao de ordem vencida",
+                exigir_zerado=True, ativo=ativo or None,
+                posicoes_ids=[p.get("id") for p in tentaveis])
+            feitos += len(tentaveis)
+        return feitos
+
+    def _resolver_ordens_orfas_na_corretora(self, contexto="", permitir_liquidar_posicao=False,
+                                            ciclo_de_vida=False):
         """As ordens que saíram do meu diário mas ficaram vivas na Tradovate.
 
         UM LUGAR SÓ, e por um motivo concreto: até aqui só o ramo de "cenário
@@ -24500,7 +24630,8 @@ class SmcQuantApp(ctk.CTk):
             self._modo_autonomo(),
             bool(self._tradovate_preferencia("dry_run")), permitido,
             orfas, leitura_de_posicao_ok=leitura_ok, posicao_aberta=tem_posicao,
-            permitir_liquidar_posicao=permitir_liquidar_posicao)
+            permitir_liquidar_posicao=permitir_liquidar_posicao,
+            ciclo_de_vida=ciclo_de_vida)
         quais = "; ".join(
             f"{p.get('direcao')} {p.get('ativo')} {p.get('contratos')} ctr @ "
             f"{p.get('entry')}" for p in orfas)
@@ -24608,7 +24739,7 @@ class SmcQuantApp(ctk.CTk):
                 aviso=aviso)
             # Writeback do cancelamento na corretora, sem inventar PnL.
             try:
-                if isinstance(res, dict) and (res.get("ok") or res.get("incerto")):
+                if isinstance(res, dict):
                     lista_c = carregar_posicoes(); mudou_c = False
                     ids_alvo = {str(i) for i in (posicoes_ids or []) if i is not None}
                     for pos_c in lista_c:
@@ -24625,6 +24756,9 @@ class SmcQuantApp(ctk.CTk):
                                 and pos_c.get("enviada_plataforma") \
                                 and (not ativo or pos_c.get("ativo") == ativo) \
                                 and pos_c.get("origem") in (None, "ROBO"):
+                            pos_c["tentativas_reconciliacao"] = int(
+                                pos_c.get("tentativas_reconciliacao") or 0) + 1
+                            pos_c["ts_ultima_tentativa_reconciliacao"] = time.time()
                             if res.get("ok"):
                                 pos_c["cancelada_na_corretora"] = True
                                 pos_c["status"] = ("CANCELADA_NAO_EXECUTOU"
@@ -33302,6 +33436,8 @@ class SmcQuantApp(ctk.CTk):
                         # duas pontas do mesmo problema: cenário que envelheceu.
                         try:
                             if self._varrer_prazo_de_execucao():
+                                self.after(0, self._atualizar_dashboard)
+                            if self._reconciliar_incertos_orfaos():
                                 self.after(0, self._atualizar_dashboard)
                         except Exception as _e_prazo:
                             self.log(f"⚠️ prazo de execução: não consegui varrer "

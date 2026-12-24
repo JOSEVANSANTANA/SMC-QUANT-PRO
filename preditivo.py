@@ -647,6 +647,70 @@ def reconciliar_cancelamento_confirmado(posicoes, ids, confirmado_zero,
     return n
 
 
+def _idade_incerto_seg(pos, agora):
+    for campo in ("ts_incerto", "ts_fechamento"):
+        try:
+            return float(agora) - float(pos.get(campo))
+        except (TypeError, ValueError):
+            pass
+    # Registro antigo sem ts_incerto: data_fechamento dd/mm/aaaa hh:mm.
+    import datetime as _dt
+    try:
+        quando = _dt.datetime.strptime(
+            str(pos.get("data_fechamento") or "").strip(), "%d/%m/%Y %H:%M")
+        return float(agora) - quando.timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def incerto_orfao_expirado(pos, agora, posicao_zero=False,
+                           barra_ausente=False, idade_minima_seg=1800,
+                           tentativas_minimas=3):
+    """Incerto orfao pode expirar sem congelar o motor para sempre?
+
+    24/12: ordem vencida nao cancelada pelo toggle gerou incerto que
+    congelou 119 ciclos. Expirar exige tudo junto: tentativas de
+    cancelamento esgotadas, incerto velho, posicao zerada LIDA e barra
+    ausente. Sem qualquer um, continua congelando, isso e protecao."""
+    if not posicao_zero or not barra_ausente:
+        return False
+    if int((pos or {}).get("tentativas_reconciliacao") or 0) < tentativas_minimas:
+        return False
+    idade = _idade_incerto_seg(pos or {}, agora)
+    return idade is not None and idade >= idade_minima_seg
+
+
+def reconciliar_incerto_expirado(posicoes, ids, posicao_zero=False,
+                                 barra_ausente=False, agora=None):
+    """Reconcilia SO os IDs expirados, nomeando o limite da leitura."""
+    agora = time.time() if agora is None else agora
+    alvo = {str(i) for i in (ids or []) if i is not None}
+    n = 0
+    for p in posicoes or []:
+        if not isinstance(p, dict) or str(p.get("id")) not in alvo:
+            continue
+        if not incerto_orfao_expirado(p, agora, posicao_zero=posicao_zero,
+                                      barra_ausente=barra_ausente):
+            continue
+        if p.get("status") not in ("PENDENTE", "CANCELADA"):
+            continue
+        if not p.get("enviada_plataforma"):
+            continue
+        if p.get("origem") not in (None, "ROBO"):
+            continue
+        p["execucao_incerta"] = False
+        p["desfecho_incerto"] = False
+        if p.get("pnl_final") is None:
+            p["pnl_final"] = 0.0
+        p["desfecho_por"] = "incerto_expirado_posicao_zero_barra_ausente"
+        p["motivo_desfecho"] = (
+            "incerto expirado apos tentativas de cancelamento, posicao "
+            "zerada lida e barra ausente, sem modulo de ordens nao e "
+            "prova de zero na corretora")
+        n += 1
+    return n
+
+
 def sincronizar_incerto(maquina, conta, ativo, posicoes):
     """Maquina de cenario acompanha o diario: sem incerto live que
     congele, o estado em memoria limpa na mesma sessao, sem restart.
