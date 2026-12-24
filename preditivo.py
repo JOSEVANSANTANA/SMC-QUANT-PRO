@@ -664,20 +664,30 @@ def _idade_incerto_seg(pos, agora):
 
 
 def incerto_orfao_expirado(pos, agora, posicao_zero=False,
-                           barra_ausente=False, idade_minima_seg=1800,
+                           barra_ausente=False, idade_minima_seg=0,
                            tentativas_minimas=3):
     """Incerto orfao pode expirar sem congelar o motor para sempre?
 
     24/12: ordem vencida nao cancelada pelo toggle gerou incerto que
     congelou 119 ciclos. Expirar exige tudo junto: tentativas de
-    cancelamento esgotadas, incerto velho, posicao zerada LIDA e barra
-    ausente. Sem qualquer um, continua congelando, isso e protecao."""
+    cancelamento esgotadas, posicao zerada LIDA e barra ausente. Sem
+    qualquer um, continua congelando, isso e protecao.
+
+    24/12 11:52, ordem de Josevan: sem espera de idade. A idade minima
+    de 30 minutos congelou 15 ciclos de BUY com confluencia depois das
+    tentativas ja esgotadas. Esgotou tentativa, posicao zerada lida e
+    barra ausente, expira logo, com o limite nomeado de que sem modulo
+    de ordens isso nao prova zero na corretora. Posicao aberta ou
+    ilegivel e barra viva presente continuam bloqueando, porque quem
+    chama so passa posicao_zero e barra_ausente com leitura positiva."""
     if not posicao_zero or not barra_ausente:
         return False
     if int((pos or {}).get("tentativas_reconciliacao") or 0) < tentativas_minimas:
         return False
-    idade = _idade_incerto_seg(pos or {}, agora)
-    return idade is not None and idade >= idade_minima_seg
+    if idade_minima_seg and idade_minima_seg > 0:
+        idade = _idade_incerto_seg(pos or {}, agora)
+        return idade is not None and idade >= idade_minima_seg
+    return True
 
 
 def reconciliar_incerto_expirado(posicoes, ids, posicao_zero=False,

@@ -24542,11 +24542,11 @@ class SmcQuantApp(ctk.CTk):
         pelo robo, com posicao zerada LIDA na plataforma, recebe nova
         tentativa de cancelamento pela rota Sair em Mkt & Cxl, no maximo
         3, espacadas de 5 minutos. Ordens conhecidas em zero reconciliam
-        na hora. Esgotadas as tentativas, com incerto velho, posicao
-        zerada e barra ausente, o incerto expira reconciliado com o limite
-        nomeado, em vez de silenciar o motor para sempre. Posicao viva ou
-        ilegivel nunca reconcilia. Cobre tambem o orfao que ja existia na
-        subida, porque roda em todo ciclo."""
+        na hora. Esgotadas as tentativas, com posicao zerada e barra
+        ausente, o incerto expira reconciliado logo, sem espera de idade,
+        com o limite nomeado, em vez de silenciar o motor. Posicao viva
+        ou ilegivel e barra viva presente nunca reconciliam. Cobre tambem
+        o orfao que ja existia na subida, porque roda em todo ciclo."""
         if incertos_que_congelam is None or not TRADOVATE_DISPONIVEL:
             return 0
         if not self._modo_autonomo() or self._tradovate_preferencia("dry_run"):

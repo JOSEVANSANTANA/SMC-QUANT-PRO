@@ -55,7 +55,7 @@ class TestIncertoOrfaoExpira(unittest.TestCase):
         p.update(kw)
         return p
 
-    def test_expira_com_tentativas_idade_posicao_zero_e_barra_ausente(self):
+    def test_expira_com_tentativas_posicao_zero_e_barra_ausente(self):
         p = self._pos()
         self.assertTrue(incerto_orfao_expirado(
             p, time.time(), posicao_zero=True, barra_ausente=True))
@@ -67,13 +67,26 @@ class TestIncertoOrfaoExpira(unittest.TestCase):
         self.assertEqual(pos[0]["desfecho_por"],
                          "incerto_expirado_posicao_zero_barra_ausente")
 
-    def test_sem_tentativas_ou_novo_ou_posicao_viva_nao_expira(self):
+    def test_novo_com_tentativas_esgotadas_expira_sem_espera(self):
+        # Caminho exato 24/12 11:16 a 11:51: venceu 11:27, cancelou,
+        # 3 tentativas esgotadas, posicao zerada, barra ausente, e a
+        # idade minima de 30 minutos congelou 15 ciclos. Sem espera.
+        agora = time.time()
+        p = self._pos(ts_incerto=agora - 60, tentativas_reconciliacao=3)
+        self.assertTrue(incerto_orfao_expirado(
+            p, agora, posicao_zero=True, barra_ausente=True))
+        pos = [p]
+        n = reconciliar_incerto_expirado(
+            pos, [1], posicao_zero=True, barra_ausente=True, agora=agora)
+        self.assertEqual(n, 1)
+        self.assertEqual(incertos_que_congelam(pos, "conta_1", "MESH7"), [])
+        self.assertIn("nao e prova de zero na corretora",
+                      pos[0]["motivo_desfecho"])
+
+    def test_sem_tentativas_posicao_viva_ou_barra_viva_nao_expira(self):
         agora = time.time()
         self.assertFalse(incerto_orfao_expirado(
             self._pos(tentativas_reconciliacao=2), agora,
-            posicao_zero=True, barra_ausente=True))
-        self.assertFalse(incerto_orfao_expirado(
-            self._pos(ts_incerto=agora - 60), agora,
             posicao_zero=True, barra_ausente=True))
         self.assertFalse(incerto_orfao_expirado(
             self._pos(), agora, posicao_zero=False, barra_ausente=True))
