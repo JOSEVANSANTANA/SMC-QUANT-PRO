@@ -93,6 +93,26 @@ def avaliar_distancia(acao, preco, entry, atr=None, timeframe_segundos=300):
                        "cenario fica ARMADO sem ordem ate o preco chegar na zona")}
 
 
+def instrucao_geometria_fresca(acao, preco, entry, atr=None,
+                               timeframe_segundos=300):
+    """Instrucao deterministica apos entrada velha/longe barrada.
+
+    Nao inventa nivel: manda redesenhar da estrutura ATUAL perto do preco,
+    com teto de distancia e sem perseguir. Sem estrutura fresca, HOLD.
+    """
+    teto = distancia_maxima_pullback(atr, timeframe_segundos)
+    return (
+        f"A entrada anterior {entry} ficou velha/longe do preco {preco} "
+        f"e esse cenario morreu. Nao repita a mesma zona. Redesenhe do zero "
+        f"a partir da estrutura ATUAL perto do preco: VWAP, Order Block "
+        f"recente nao mitigado, FVG recente ou reteste de rompimento, com "
+        f"entrada a no maximo {teto:.2f} pontos do preco atual e nunca "
+        f"perseguindo alem de 12 pontos. Stop atras da estrutura dentro da "
+        f"faixa por ATR, R:R minimo 2 e probabilidade minima preservados. "
+        f"Se nao houver estrutura fresca perto do preco, retorne HOLD. "
+        f"Nunca invente entrada a mercado sem estrutura.")
+
+
 def calibrar_probabilidade(probabilidade, bonus_aprendizado=0.0,
                            distancia=None, contradicao=False,
                            expiradas_recentes=0, modelo_reserva=False):
@@ -235,6 +255,18 @@ class MaquinaCenario:
             if c["acao"] == "SELL" and preco >= inv:
                 c["estado"] = "INVALIDADO"
                 return {"valido": False, "motivo": f"preco {preco} cruzou invalidacao {inv}"}
+        # 24/12: preco afastou alem do teto, zona velha morre. Cenario
+        # armado esperando pullback nao fica vivo ancorado longe enquanto
+        # o mercado anda; nasce geometria nova da estrutura atual.
+        _dist_frescor = avaliar_distancia(
+            c["acao"], preco, c.get("entry"),
+            timeframe_segundos=c.get("timeframe_segundos") or 300)
+        if _dist_frescor.get("modo") in ("pullback_longe", "preco_passou"):
+            c["estado"] = "EXPIRADO_INVALIDACAO"
+            return {"valido": False,
+                    "motivo": ("zona velha morreu por distancia: "
+                               + str(_dist_frescor.get("motivo") or "")
+                               + "; redesenhar geometria fresca perto do preco")}
         if agora > c.get("validade_ate", 0):
             c["estado"] = "EXPIRADO_INVALIDACAO"
             return {"valido": False, "motivo": "teto de validade do cenario (9 velas do gatilho, max 45 min)"}

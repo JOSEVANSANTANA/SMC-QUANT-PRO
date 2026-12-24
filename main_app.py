@@ -290,7 +290,7 @@ try:
                            incerto_orfao_expirado, reconciliar_incerto_expirado,
                            validar_evento, FilaEventoUnico,
                            OrcamentoGeminiEvento, prompt_curto_evento,
-                           interpretar_resposta_local_evento)
+                           interpretar_resposta_local_evento, instrucao_geometria_fresca)
 except Exception:
     MaquinaCenario = None
     avaliar_distancia = calibrar_probabilidade = None
@@ -300,6 +300,7 @@ except Exception:
     criar_evento_candidato = validar_evento = None
     FilaEventoUnico = OrcamentoGeminiEvento = None
     prompt_curto_evento = interpretar_resposta_local_evento = None
+    instrucao_geometria_fresca = None
 
 try:
     from timeframe_grafico import (parse_timeframe_manual,
@@ -32804,6 +32805,13 @@ class SmcQuantApp(ctk.CTk):
                             "perna de impulso), ou o meio do FVG. Se o preço já está MUITO perto do POI "
                             "(a menos de ~20% da distância do stop), o setup perdeu a assimetria — "
                             "retorne HOLD em vez de forçar uma entrada colada no preço atual.\n"
+                            "4d) FRESCOR DA ENTRADA (24/12): entrada tem validade. Se o preco ja "
+                            "afastou da zona alem do teto de distancia, aquela zona MORREU, nao "
+                            "repita Order Block velho longe do preco ciclo apos ciclo. Redesenhe "
+                            "da estrutura ATUAL perto do preco, VWAP, Order Block recente, FVG "
+                            "recente ou reteste de rompimento, entrada dentro do teto e nunca "
+                            "perseguindo alem de 12 pontos. Sem estrutura fresca perto do preco, "
+                            "HOLD. Nunca invente entrada a mercado sem estrutura.\n"
                             "4c) ASSERTIVIDADE NOS EXTREMOS: priorize POIs que estejam em EXTREMOS "
                             "REAIS de liquidez — máxima/mínima do dia anterior, extremos da sessão, "
                             "topos/fundos iguais (equal highs/lows), abertura semanal, POIs de "
@@ -34262,6 +34270,16 @@ class SmcQuantApp(ctk.CTk):
                                 repetido = True
                                 self._contar_motivo_do_descarte(
                                     acao, ativo, "entrada longe demais do preço")
+                                if getattr(self, "memoria_evolutiva", None) is not None \
+                                        and instrucao_geometria_fresca is not None:
+                                    try:
+                                        self.memoria_evolutiva.registrar_feedback_ciclo(
+                                            ativo, "entrada velha/longe demais do preco",
+                                            instrucao_geometria_fresca(
+                                                acao, preco, _ep,
+                                                timeframe_segundos=_tf_gatilho or 300))
+                                    except Exception:
+                                        pass
                                 self.log(
                                     f"📏 {acao} {ativo} @ {_ep} descartado: a entrada "
                                     f"está a {_dist_r:.1f}× o risco de distância do "
@@ -34301,7 +34319,26 @@ class SmcQuantApp(ctk.CTk):
                         repetido_por_semelhanca = False
                         if not repetido and acao in ("BUY", "SELL") and _ep > 0 and _risco:
                             limite_rep = (time.time() - JANELA_ANTI_REPETICAO_SEG) * 1000
+                            _pos_por_sinal = {}
+                            try:
+                                for _pp in carregar_posicoes():
+                                    if _pp.get("sinal_id") is not None:
+                                        _pos_por_sinal[_pp.get("sinal_id")] = _pp
+                            except Exception:
+                                _pos_por_sinal = {}
                             for s_ant in sinais_da_conta_ativa():
+                                # 24/12: sinal cancelado/vencido sem executar
+                                # nao bloqueia rearmar com leitura fresca.
+                                _dec_ant = str(s_ant.get("decisao") or "").upper()
+                                _pos_ant = _pos_por_sinal.get(s_ant.get("id")) or {}
+                                if _dec_ant in ("EXPIRADO", "CANCELADO",
+                                                "CANCELADO_STOP", "INVALIDADO"):
+                                    continue
+                                if (str(_pos_ant.get("status") or "").upper()
+                                        in ("CANCELADA", "EXPIRADA")
+                                        and not _pos_ant.get("execucao_incerta")
+                                        and not _pos_ant.get("data_abertura")):
+                                    continue
                                 if s_ant.get("id", 0) < limite_rep:
                                     continue
                                 if (s_ant.get("direcao") == acao
@@ -34323,7 +34360,10 @@ class SmcQuantApp(ctk.CTk):
                                     {"direcao": acao, "ativo": ativo, "entry": _ep,
                                      "stop": _sl, "tp1": _tp1},
                                     carregar_posicoes(), preco_atual=preco,
-                                    gatilho_novo=_gat_novo)
+                                    gatilho_novo=_gat_novo,
+                                    leitura_fresca=bool(
+                                        qualidade_ok and probabilidade
+                                        >= PROBABILIDADE_MINIMA))
                                 if not _pode_geo:
                                     repetido = True
                                     self.log(f"🔁 {acao} {ativo}: {_motivo_geo}.")
@@ -34639,6 +34679,18 @@ class SmcQuantApp(ctk.CTk):
                                         probabilidade = _prob_cal
                                     if not _dist.get("pode_pendente"):
                                         repetido = True
+                                        if getattr(self, "memoria_evolutiva", None) is not None \
+                                                and instrucao_geometria_fresca is not None:
+                                            try:
+                                                self.memoria_evolutiva.registrar_feedback_ciclo(
+                                                    ativo, "entrada velha/longe, cenario armado sem ordem",
+                                                    instrucao_geometria_fresca(
+                                                        acao, preco,
+                                                        sinal.get("entry_price"),
+                                                        atr=_atr_gate,
+                                                        timeframe_segundos=_tf_gatilho or 300))
+                                            except Exception:
+                                                pass
                                         self.log(f"🧭 CENÁRIO ARMADO SEM ORDEM: {_dist.get('motivo')}. "
                                                  "O loop tático vigia a zona na fita.")
                                     _tent = tentativas_do_dia(

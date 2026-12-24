@@ -206,7 +206,7 @@ def geometria_identica_recente(nova, anteriores, agora=None, janela_h=12):
 
 
 def pode_rearmar_geometria(nova, anteriores, preco_atual, gatilho_novo=False,
-                           agora=None):
+                           agora=None, leitura_fresca=False):
     """Geometria identica so rearma com gatilho novo de fita/CVD ou com o
     preco de volta a zona da entrada com leitura fresca. Longe da zona e
     sem gatilho, e cenario reciclado. Devolve (pode, motivo)."""
@@ -234,6 +234,23 @@ def pode_rearmar_geometria(nova, anteriores, preco_atual, gatilho_novo=False,
                        f"{nova.get('stop')}, alvo {nova.get('tp1')}); sem retorno "
                        "a zona com gatilho novo de fita/CVD nao rearma, "
                        "cenario reciclado")
+    # 24/12: geometria CANCELADA ou VENCIDA sem executar nao e cenario
+    # reciclado eterno. Com gatilho novo de fita/CVD ou leitura fresca
+    # calibrada deste ciclo, rearma. A distancia da entrada continua
+    # julgada depois: rearmar nao autoriza entrada velha longe do preco.
+    _status_ant = str(anterior.get("status") or "").upper()
+    _desfecho_ant = str(anterior.get("desfecho") or anterior.get("resultado")
+                        or "").upper()
+    cancelada_sem_executar = (
+        _status_ant in ("CANCELADA", "EXPIRADA", "CANCELADA_NAO_EXECUTOU")
+        or "NAO_EXECUTOU" in _desfecho_ant or "NÃO_EXECUTOU" in _desfecho_ant)
+    if cancelada_sem_executar and not anterior.get("execucao_incerta"):
+        if gatilho_novo:
+            return True, ("geometria cancelada sem executar rearmando com "
+                          "gatilho novo de fita/CVD")
+        if leitura_fresca:
+            return True, ("geometria cancelada sem executar rearmando com "
+                          "leitura fresca calibrada")
     if gatilho_novo:
         return True, "geometria repetida com gatilho novo de fita/CVD"
     if na_zona:
