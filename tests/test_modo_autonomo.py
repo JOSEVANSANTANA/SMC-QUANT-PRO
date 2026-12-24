@@ -142,8 +142,8 @@ class TestOQueEleVEQuandoElaOperaSozinha(unittest.TestCase):
         fonte = self._fonte()
         # O texto mudou de tempo verbal na v2.46.2: ele sai ANTES do envio, e
         # dizer "EXECUTADO" ali era afirmar um fato que ainda não existia.
-        self.assertIn("EXECUTANDO SOZINHA", fonte)
-        i = fonte.index("EXECUTANDO SOZINHA")
+        self.assertIn("VAI EXECUTAR SOZINHA", fonte)
+        i = fonte.index("VAI EXECUTAR SOZINHA")
         bloco = fonte[i - 900:i + 900]
         self.assertIn("_modo_autonomo()", bloco)
         self.assertIn("Deseja acatar este cenário", bloco,
@@ -175,7 +175,7 @@ class TestOQueEleVEQuandoElaOperaSozinha(unittest.TestCase):
 
     def test_o_aviso_de_tela_nao_oferece_botao_de_decidir_o_que_ja_foi(self):
         fonte = self._fonte()
-        self.assertIn("sinal_id=None if _autonomo else novo_sinal_id", fonte)
+        self.assertIn("sinal_id=None if _autonomo_anuncio else novo_sinal_id", fonte)
 
     def test_ela_avisa_ANTES_de_mandar_a_ordem(self):
         """Se o envio falhar, o aviso já existe. O contrário deixaria ordem na
@@ -458,7 +458,7 @@ class TestElaNaoPodeDizerQueFezOQueNaoFEZ(unittest.TestCase):
     # ---- as mensagens do modo autônomo ----
     def test_a_mensagem_ANTES_do_envio_fala_no_FUTURO(self):
         fonte = self._fonte()
-        self.assertIn("EXECUTANDO SOZINHA", fonte)
+        self.assertIn("VAI EXECUTAR SOZINHA", fonte)
         self.assertIn("Vou executar sozinha", fonte)
         self.assertNotIn("Stop e alvo foram anexados à ordem.", fonte)
         self.assertNotIn("EXECUTADO AUTOMATICAMENTE", fonte)

@@ -57,6 +57,8 @@ from perfis_apex import (
 try:
     import pacote_correcao as _pacote
     from pacote_correcao import (tetos_do_perfil, folego_real,
+        mesclar_folego_no_plano, anuncio_execucao_permitido,
+        conferir_conta_plataforma, resumo_sizing,
         faixa_stop_simetrica, multiplo_atr_ok, fator_volatilidade,
         atr_do_gatilho, virada_pode_liquidar, virada_cancela_pendente,
         selo_qualidade_contexto,
@@ -1050,7 +1052,14 @@ def salvar_config(dados: dict, substituir: bool = False):
                 if base and novo and all(isinstance(x, dict) and x.get("id")
                                          for x in base + novo):
                     por_id = {x["id"]: x for x in base}
-                    return [_mesclar(por_id.get(x["id"], {}), x) for x in novo]
+                    mescladas = [_mesclar(por_id.get(x["id"], {}), x)
+                                 for x in novo]
+                    ids_novos = {x["id"] for x in novo}
+                    # Conta ausente da lista nova NAO foi excluida por
+                    # isso: save parcial nao apaga cadastro. Exclusao
+                    # de conta usa substituir=True, explicito.
+                    mescladas += [x for x in base if x["id"] not in ids_novos]
+                    return mescladas
                 return novo
             return novo
         atual = _mesclar(atual, dados)
@@ -1426,6 +1435,12 @@ def carregar_contas():
     contas = cfg.get("contas")
     if isinstance(contas, list) and contas:
         return [c for c in contas if isinstance(c, dict) and c.get("id")]
+    if not cfg and os.path.exists(CONFIG_FILE) and os.path.getsize(CONFIG_FILE) > 2:
+        # Arquivo existe mas nao leu (escrita externa parcial, por
+        # exemplo). Migrar aqui apagava todas as contas e criava
+        # Conta 1 por cima. Sem leitura, nao salva nada.
+        print("⚠️ config_smc.json existe mas nao foi lido, contas nao migradas nem salvas.")
+        return []
     # ---- MIGRAÇÃO: o plano único vira a "Conta 1", preservando tudo ----
     plano_legado = dict(PLANO_PADRAO)
     plano_legado.update(cfg.get("plano_trading") or {})
@@ -1437,6 +1452,8 @@ def conta_ativa_id():
     """ID da conta selecionada. Se a salva não existir mais, cai na primeira."""
     cfg = carregar_config()
     contas = carregar_contas()
+    if not contas:
+        return ID_CONTA_LEGADA
     ids = [c["id"] for c in contas]
     cid = cfg.get("conta_ativa")
     if cid in ids:
@@ -4704,12 +4721,27 @@ def dimensionar_pelo_plano(entry, stop, ativo, plano=None, restante_dia=None,
     risco_override, motivo_meta = risco_usd_override, None
     if tetos is not None:
         folego, motivo_folego = _folego_fn(plano)
+        if plano.get("folego_motivo"):
+            motivo_folego = f"{motivo_folego} ({plano['folego_motivo']})"
         _folego_nao_lido = folego is None or folego <= 0
         if _folego_nao_lido and not apenas_sugestao:
-            return {"contratos": 0, "risco_usd": 0, "risco_real_usd": 0,
-                    "risco_por_contrato": 0, "valor_por_ponto": valor_por_ponto_do_ativo(ativo),
-                    "pontos_risco": abs((entry or 0) - (stop or 0)),
-                    "ticks_risco": None,
+            _vpp0 = valor_por_ponto_do_ativo(ativo)
+            _pts0 = abs((entry or 0) - (stop or 0))
+            _tick0 = tick_do_ativo(ativo)
+            _orc0 = min(tetos["risco_trade_usd"],
+                        float(plano.get("margem", 0) or 0)
+                        * float(plano.get("risco_pct", 0) or 0) / 100.0
+                        or tetos["risco_trade_usd"])
+            return {"contratos": 0, "risco_usd": round(_orc0, 2),
+                    "orcamento_usd": round(_orc0, 2), "risco_real_usd": 0,
+                    "risco_por_contrato": round(_pts0 * _vpp0, 2),
+                    "valor_por_ponto": _vpp0,
+                    "pontos_risco": round(_pts0, 2),
+                    "ticks_risco": (round(_pts0 / _tick0, 1) if _tick0 else None),
+                    "teto_que_cortou": "folego real nao lido, envio exige CAPITAL e trailing da conta ativa",
+                    "capital_plataforma": plano.get("capital_plataforma"),
+                    "trailing_restante_plataforma": plano.get("trailing_restante_plataforma"),
+                    "folego_ts": plano.get("folego_ts"),
                     "motivo_limite": f"SEM FÔLEGO REAL: {motivo_folego}. "
                                      "Ordem nova não sai dimensionada por "
                                      "drawdown interno do dia."}
@@ -4778,6 +4810,14 @@ def dimensionar_pelo_plano(entry, stop, ativo, plano=None, restante_dia=None,
     )
     if motivo_meta:
         r["motivo_meta"] = motivo_meta
+    r["orcamento_usd"] = r.get("risco_usd")
+    r["teto_que_cortou"] = (r.get("motivo_limite") or motivo_meta
+                            or "orcamento do plano")
+    r["capital_plataforma"] = plano.get("capital_plataforma")
+    r["trailing_restante_plataforma"] = plano.get(
+        "trailing_restante_plataforma")
+    r["folego_ts"] = plano.get("folego_ts")
+    r["conta_plataforma_final"] = plano.get("conta_plataforma_final")
     return r
 
 def calcular_r_multiplo(direcao, entry, stop, preco_saida):
@@ -24176,6 +24216,113 @@ class SmcQuantApp(ctk.CTk):
         except Exception:
             return False
 
+    def _plano_com_folego_lido(self, plano=None, bot=None,
+                               guardar_cache=True, registrar_log=True):
+        # Le CAPITAL/trailing da aba ativa e devolve copia do plano com a
+        # leitura mesclada. Cache curto por conta cobre o acatar manual
+        # minutos depois; validade continua sendo a de folego_real, 600s.
+        plano = dict(plano or plano_da_conta_ativa())
+        bot = bot or getattr(self, "_tv_bot", None)
+        leitura = {}
+        if bot is not None and hasattr(bot, "ler_conta_folego"):
+            try:
+                leitura = bot.ler_conta_folego() or {}
+            except Exception as e:
+                leitura = {"folego_motivo": f"leitura CDP do folego falhou ({e})"}
+        tem_valor = any(leitura.get(k) is not None for k in
+                        ("capital_plataforma", "trailing_restante_plataforma"))
+        _esperado_final = str(plano.get("conta_plataforma_final") or "")
+        _lido_final = str(leitura.get("conta_plataforma_final") or "")
+        if (tem_valor and _esperado_final and _lido_final
+                and not _lido_final.endswith(_esperado_final)):
+            leitura = {"conta_plataforma_final": _lido_final,
+                       "folego_motivo": (
+                           f"conta divergente: plano vinculado ao final "
+                           f"{_esperado_final}, Tradovate selecionada "
+                           f"termina em {_lido_final}, folego da outra "
+                           "conta nao dimensiona esta")}
+            tem_valor = False
+        if tem_valor and guardar_cache:
+            self._ultimo_folego_lido = dict(leitura)
+            self._ultimo_folego_conta_id = conta_ativa_id()
+        if not tem_valor and guardar_cache:
+            cache = getattr(self, "_ultimo_folego_lido", None) or {}
+            try:
+                idade = time.time() - float(cache.get("folego_ts") or 0)
+            except (TypeError, ValueError):
+                idade = 999999
+            if (cache and idade <= 600
+                    and getattr(self, "_ultimo_folego_conta_id", None)
+                    == conta_ativa_id()):
+                leitura = dict(cache)
+                tem_valor = True
+        if _pacote is not None:
+            plano = mesclar_folego_no_plano(plano, leitura)
+        else:
+            for campo in ("capital_plataforma", "piso_plataforma",
+                          "trailing_restante_plataforma", "folego_ts",
+                          "folego_motivo"):
+                if leitura.get(campo) is not None:
+                    plano[campo] = leitura[campo]
+        if registrar_log:
+            if tem_valor:
+                _idade = max(0, int(time.time()
+                                    - float(leitura.get("folego_ts") or time.time())))
+                self.log(
+                    "🫁 Fôlego lido da plataforma: "
+                    f"CAPITAL {leitura.get('capital_plataforma')}, "
+                    f"trailing restante {leitura.get('trailing_restante_plataforma')}, "
+                    f"conta final {leitura.get('conta_plataforma_final') or '?'}, "
+                    f"idade {_idade}s.")
+            elif leitura.get("folego_motivo"):
+                self.log("🫁 FÔLEGO NÃO LIDO: " + str(leitura["folego_motivo"]))
+        return plano, leitura
+
+    def _validar_gate_automatico(self, sinal_id, ativo, contratos):
+        # Mesma revalidacao do envio, reutilizavel antes do anuncio para o
+        # card nao dizer EXECUTANDO quando o gate vai barrar. Le folego
+        # fresco aqui; plano fresco sem CAPITAL era o zero de 23/12 22:47.
+        sinal_gate = next((x for x in carregar_sinais_log()
+                           if x.get("id") == sinal_id), None)
+        plano_gate, _leitura = self._plano_com_folego_lido()
+        if _pacote is not None:
+            _conta_ok, _conta_motivo, _esp, _lid = conferir_conta_plataforma(
+                plano_gate, _leitura)
+            if not _conta_ok:
+                raise RuntimeError(_conta_motivo)
+        pode_freio, motivo_freio = freio_de_sugestoes(plano_gate)
+        if not pode_freio:
+            raise RuntimeError(motivo_freio or "freio de sugestões ativo")
+        posicoes_gate = [p for p in carregar_posicoes()
+                         if _e_da_conta_ativa(p)]
+        try:
+            with open(POSITIONS_FILE, encoding="utf-8") as _fh:
+                _bruto_gate = json.load(_fh)
+            legivel_gate = isinstance(_bruto_gate, list)
+        except FileNotFoundError:
+            legivel_gate = True
+        except Exception:
+            legivel_gate = False
+        sizing_gate = (dimensionar_pelo_plano(
+            sinal_gate["entry"], sinal_gate["stop"],
+            sinal_gate.get("ativo", ativo), plano_gate)
+            if sinal_gate else {"contratos": contratos})
+        contratos_gate = (contratos_finais_envio(
+            sizing_gate.get("contratos"), contratos)
+            if _pacote is not None else sizing_gate.get("contratos"))
+        pode_gate, motivo_gate = gate_automatico_envio(
+            plano_gate, posicoes_gate, contratos_gate,
+            risco_proposto_usd=sizing_gate.get("risco_real_usd"),
+            drawdown_restante=drawdown_restante_hoje(
+                plano_gate, fail_closed=True),
+            posicoes_legiveis=legivel_gate)
+        if not pode_gate:
+            detalhe = sizing_gate.get("motivo_limite")
+            raise RuntimeError(
+                (motivo_gate or "gate automático bloqueou")
+                + (f": {detalhe}" if detalhe else ""))
+        return sizing_gate, contratos_gate, plano_gate
+
     def _acatar_sozinha(self, sinal_id, direcao, ativo, contratos,
                         motivo_limite=None, virada_recente=False,
                         probabilidade=None, rr=None):
@@ -24218,43 +24365,14 @@ class SmcQuantApp(ctk.CTk):
             return False
         # GATE DURO DO AUTOMÁTICO: a sugestão pode ter nascido minutos atrás;
         # entre ela e o clique, drawdown/cooldown/teto podem ter virado.
-        # Revalida freio, sizing recalculado, operações comprometidas e
-        # exposição. Manual não passa por aqui.
+        # Revalida freio, sizing recalculado com fôlego fresco, operações
+        # comprometidas e exposição. Manual não passa por aqui.
         try:
-            sinal_gate = next((x for x in carregar_sinais_log()
-                               if x.get("id") == sinal_id), None)
-            plano_gate = plano_da_conta_ativa()
-            pode_freio, motivo_freio = freio_de_sugestoes(plano_gate)
-            if not pode_freio:
-                raise RuntimeError(motivo_freio or "freio de sugestões ativo")
-            posicoes_gate = [p for p in carregar_posicoes()
-                             if _e_da_conta_ativa(p)]
-            # Leitura ilegível não vira lista vazia liberando envio.
-            try:
-                with open(POSITIONS_FILE, encoding="utf-8") as _fh:
-                    _bruto_gate = json.load(_fh)
-                legivel_gate = isinstance(_bruto_gate, list)
-            except FileNotFoundError:
-                legivel_gate = True
-            except Exception:
-                legivel_gate = False
-            sizing_gate = (dimensionar_pelo_plano(
-                sinal_gate["entry"], sinal_gate["stop"],
-                sinal_gate.get("ativo", ativo), plano_gate)
-                if sinal_gate else {"contratos": contratos})
-            _contratos_gate = (contratos_finais_envio(
-                sizing_gate.get("contratos"), contratos)
-                if _pacote is not None else sizing_gate.get("contratos"))
-            pode_gate, motivo_gate = gate_automatico_envio(
-                plano_gate, posicoes_gate, _contratos_gate,
-                risco_proposto_usd=sizing_gate.get("risco_real_usd"),
-                drawdown_restante=drawdown_restante_hoje(
-                    plano_gate, fail_closed=True),
-                posicoes_legiveis=legivel_gate)
-            if not pode_gate:
-                raise RuntimeError(motivo_gate or "gate automático bloqueou")
+            _sizing_gate, contratos, _plano_gate = \
+                self._validar_gate_automatico(sinal_id, ativo, contratos)
         except Exception as _e_gate:
             motivo_bloqueio = str(_e_gate)
+            self._ultimo_motivo_gate = motivo_bloqueio
             self.log(f"🤖 NÃO executei sozinha: {motivo_bloqueio}.")
             self._chat_feed(f"🤖 Não executei este cenário: {motivo_bloqueio}.")
             registrar_evento(
@@ -24973,6 +25091,27 @@ class SmcQuantApp(ctk.CTk):
                 # esta aqui é a que diz se foi. Sem ela, a única frase que ele
                 # lia era a do futuro do pretérito, e ordem nenhuma desmentia.
                 rotulo = f"{direcao} {ativo or ''} {qtd} ctr @ {entry}".strip()
+                _ids_ordem = []
+                if not dry and res.get("ok"):
+                    try:
+                        _cont = bot.contar_ordens_vivas() or {}
+                        _ids_ordem = ((_cont.get("ids_por_ativo") or {})
+                                      .get(str(ativo or "").upper()) or [])
+                    except Exception:
+                        _ids_ordem = []
+                    if _ids_ordem and sinal_id:
+                        try:
+                            _lista = carregar_posicoes()
+                            for _pp in _lista:
+                                if _pp.get("sinal_id") == sinal_id:
+                                    _pp["ordem_id"] = _ids_ordem[0]
+                                    _pp["ordens_ids"] = list(_ids_ordem)
+                            salvar_posicoes(_lista)
+                        except Exception:
+                            pass
+                _txt_ids = (f" ID da ordem: {', '.join(_ids_ordem)}."
+                            if _ids_ordem else
+                            " ID da ordem ainda nao lido no painel.")
                 if dry:
                     aviso = (f"🧪 MODO TESTE: preenchi o ticket de {rotulo} e "
                              "NÃO enviei. Nenhuma ordem foi para a plataforma.")
@@ -24985,13 +25124,14 @@ class SmcQuantApp(ctk.CTk):
                              f"parcial {pernas[0][1]} ctr no TP1 {pernas[0][2]} + "
                              f"runner {pernas[1][1]} ctr no TP2 {pernas[1][2]}. "
                              "Stop e alvos foram anexados pela Tradovate, "
-                             "cada perna com seu OCO.")
+                             "cada perna com seu OCO." + _txt_ids)
                 elif res.get("ok"):
                     aviso = (f"✅ ORDEM ENVIADA: {rotulo} · stop {stop} · alvo "
                              f"{alvo}"
                              + (f" ({res['ticks_stop']}/{res['ticks_alvo']} ticks)"
                                 if res.get("ticks_stop") else "")
-                             + ". Stop e alvo foram anexados pela Tradovate.")
+                             + ". Stop e alvo foram anexados pela Tradovate."
+                             + _txt_ids)
                 elif res.get("envio_parcial"):
                     aviso = (f"⚠️ ENVIO PARCIAL: {rotulo} · a perna "
                              f"{pernas[0][0]} ({pernas[0][1]} ctr, alvo "
@@ -25203,7 +25343,9 @@ class SmcQuantApp(ctk.CTk):
                 if not _pode:
                     self.log(f"⛔ Multi-Contas ({titulo_aba}): ordem segurada — {_motivo}")
                     continue
-                plano_aba = plano_da_conta_ativa()
+                plano_aba, _leitura_aba = self._plano_com_folego_lido(
+                    plano_da_conta_ativa(), bot=bot_extra,
+                    guardar_cache=False)
                 pode_aba, motivo_aba = freio_de_sugestoes(plano_aba)
                 if not pode_aba:
                     registrar_evento(
@@ -30061,8 +30203,10 @@ class SmcQuantApp(ctk.CTk):
                 )
                 if not ja_aberta:
                     direcao = "BUY" if decisao == "ACATOU_COMPRA" else "SELL"
+                    _plano_reg, _leitura_reg = self._plano_com_folego_lido()
                     sizing = dimensionar_pelo_plano(
-                        sinal["entry"], sinal["stop"], sinal.get("ativo", ""))
+                        sinal["entry"], sinal["stop"], sinal.get("ativo", ""),
+                        _plano_reg)
                     if _pacote is not None and contratos_dimensionados is not None:
                         _finais = contratos_finais_envio(
                             sizing["contratos"], contratos_dimensionados)
@@ -34110,28 +34254,8 @@ class SmcQuantApp(ctk.CTk):
                             # Dimensionamento de posição com base no Plano da Mesa
                             # (Margem, Risco%, Drawdown) e no valor por ponto do
                             # ativo identificado no gráfico, na CONTA SELECIONADA.
-                            plano = plano_da_conta_ativa()
-                            # FÔLEGO REAL: lê CAPITAL/trailing da plataforma
-                            # antes de dimensionar; sem leitura, o
-                            # dimensionamento com perfil devolve 0.
-                            try:
-                                _bot_f = getattr(self, "_tv_bot", None)
-                                if _bot_f is not None and hasattr(_bot_f, "ler_conta_folego"):
-                                    _folego_lido = _bot_f.ler_conta_folego() or {}
-                                    for _k in ("capital_plataforma", "piso_plataforma",
-                                               "trailing_restante_plataforma", "folego_ts"):
-                                        if _folego_lido.get(_k) is not None:
-                                            plano[_k] = _folego_lido[_k]
-                                    if _folego_lido.get("folego_motivo"):
-                                        self.log("🫁 FÔLEGO NÃO LIDO: "
-                                                 + str(_folego_lido["folego_motivo"]))
-                                    elif _folego_lido:
-                                        self.log(
-                                            "🫁 Fôlego lido da plataforma: "
-                                            f"CAPITAL {_folego_lido.get('capital_plataforma')}, "
-                                            f"trailing restante {_folego_lido.get('trailing_restante_plataforma')}.")
-                            except Exception as _e_folego:
-                                self.log(f"🫁 FÔLEGO NÃO LIDO: leitura falhou ({_e_folego}).")
+                            plano, _folego_lido = \
+                                self._plano_com_folego_lido()
                             _atr_dim = (atr_do_gatilho(
                                 getattr(self, "_atr_por_ativo_tf", None),
                                 raiz_do_contrato(ativo) or str(ativo).upper(),
@@ -34209,8 +34333,9 @@ class SmcQuantApp(ctk.CTk):
                                     pass
                                 linha_contratos = (
                                     f"\n📐 *Contratos (plano da mesa): {sizing['contratos']}* ({ativo})\n"
-                                    f"Risco: US${sizing['risco_real_usd']} "
-                                    f"(US${sizing['risco_por_contrato']}/contrato · teto US${sizing['risco_usd']})"
+                                    + (resumo_sizing(sizing) if _pacote is not None else
+                                       f"Risco: US${sizing['risco_real_usd']} "
+                                       f"(US${sizing['risco_por_contrato']}/contrato)")
                                     + _nota_kelly + _nota_runner
                                 )
                                 if sizing.get("motivo_limite"):
@@ -34224,6 +34349,8 @@ class SmcQuantApp(ctk.CTk):
                                     "\n⚠️ *0 contratos* — "
                                     + (sizing.get("motivo_limite")
                                        or "Margem/Risco% não configurados no Plano de Trading.")
+                                    + ("\n" + resumo_sizing(sizing)
+                                       if _pacote is not None else "")
                                 )
 
                             bloco_confluencias = ""
@@ -34301,6 +34428,63 @@ class SmcQuantApp(ctk.CTk):
                                 probabilidade >= PROB_MINIMA_FUGA_VIRADA
                                 and rr_sinal >= RR_MINIMO_FUGA_VIRADA)
                             _autonomo = self._modo_autonomo() and not _e_aumento and (not _virada_recente or _fuga_virada)
+                            # ANUNCIO HONESTO (23/12 22:47): card dizia
+                            # EXECUTANDO com 2 ctr e o gate do envio barrou
+                            # no sizing recalculado. Agora o gate roda ANTES
+                            # do anuncio; EXECUTANDO so com tamanho e gate ok.
+                            _gate_ok_previo = True
+                            _motivo_gate_previo = None
+                            if _autonomo:
+                                try:
+                                    self._validar_gate_automatico(
+                                        novo_sinal_id, ativo,
+                                        sizing.get("contratos"))
+                                except Exception as _e_gate_previo:
+                                    _gate_ok_previo = False
+                                    _motivo_gate_previo = str(_e_gate_previo)
+                            _autonomo_anuncio = (
+                                anuncio_execucao_permitido(
+                                    _autonomo, sizing.get("contratos"),
+                                    _gate_ok_previo)
+                                if _pacote is not None else bool(
+                                    _autonomo and _gate_ok_previo
+                                    and (sizing.get("contratos") or 0) > 0))
+                            _bloqueio_autonomo = bool(
+                                _autonomo and not _autonomo_anuncio)
+                            _dry_teste = bool(
+                                self._tradovate_preferencia("dry_run"))
+                            if _pacote is not None:
+                                self.log("📐 " + resumo_sizing(sizing))
+                            if _bloqueio_autonomo and not _motivo_gate_previo:
+                                _motivo_gate_previo = (
+                                    sizing.get("motivo_limite")
+                                    or "o plano dimensionou zero contrato")
+                            if _autonomo_anuncio:
+                                _bloco_execucao_wpp = (
+                                    ("🧪 *ENSAIO SOZINHA, SEM ENVIO* — modo "
+                                     "teste ligado, nenhuma ordem vai para "
+                                     "a plataforma.\n"
+                                     if _dry_teste else
+                                     "🤖 *VAI EXECUTAR SOZINHA* — preparando "
+                                     "o envio, ainda nao enviada.\n"
+                                     "Confirmo em seguida com o ID se ela "
+                                     "for aceita.\n") +
+                                    "Para voltar a decidir você mesmo, desligue "
+                                    "'Ligar automação' em Configurações.\n\n")
+                            elif _bloqueio_autonomo:
+                                _bloco_execucao_wpp = (
+                                    "🚫 *NÃO EXECUTEI sozinha* — "
+                                    f"{_motivo_gate_previo}.\n"
+                                    "Nenhuma ordem foi enviada. "
+                                    "A sugestão fica no diário.\n\n")
+                            else:
+                                _bloco_execucao_wpp = (
+                                    (("⚠️ VIRADA DE LADO: o cenário acabou de inverter — por isso "
+                                      "não executei sozinha; decida você.\n\n")
+                                     if _virada_recente and self._modo_autonomo() else "")
+                                    + "❓ *Deseja acatar este cenário?*\n"
+                                    "Responda *ACATAR* para eu registrar e plotar as ordens (entrada, "
+                                    "stop e alvo) na plataforma, ou *NÃO ACATAR* para dispensar.\n\n")
                             mensagem_wpp = (
                                 f"📘 *Estudo de Cenário — {ativo} · {_tf_rotulo}*\n"
                                 f"🕐 {time.strftime('%d/%m/%Y %H:%M:%S')}\n"
@@ -34328,18 +34512,7 @@ class SmcQuantApp(ctk.CTk):
                                 # para a plataforma. Agora ela diz o que vai
                                 # FAZER, e a confirmação vem numa segunda
                                 # mensagem, depois de o envio responder.
-                                + (("🤖 *EXECUTANDO SOZINHA* — estou mandando a "
-                                    "ordem agora, com stop e alvo anexados.\n"
-                                    "Confirmo em seguida se ela foi aceita.\n"
-                                    "Para voltar a decidir você mesmo, desligue "
-                                    "'Ligar automação' em Configurações.\n\n")
-                                   if _autonomo else
-                                   (("⚠️ VIRADA DE LADO: o cenário acabou de inverter — por isso "
-                                     "não executei sozinha; decida você.\n\n"
-                                     if _virada_recente and self._modo_autonomo() else "")
-                                    + "❓ *Deseja acatar este cenário?*\n"
-                                    "Responda *ACATAR* para eu registrar e plotar as ordens (entrada, "
-                                    "stop e alvo) na plataforma, ou *NÃO ACATAR* para dispensar.\n\n"))
+                                + _bloco_execucao_wpp
                                 + "_Material educacional. A decisão de operar é sua._"
                             )
                             enviar_relatorio_whatsapp(mensagem_wpp, screenshot, self.log)
@@ -34347,11 +34520,15 @@ class SmcQuantApp(ctk.CTk):
                             # WhatsApp acima, para a mensagem anunciar o que
                             # VAI acontecer (ver o comentário lá).
                             falar(
-                                (f"Mandando ordem sozinha: {acao} em {ativo}, "
-                                 f"probabilidade {probabilidade:.0f} por cento."
-                                 if _autonomo else
-                                 f"Novo cenário de {acao} em {ativo}, "
-                                 f"probabilidade {probabilidade:.0f} por cento."))
+                                ((f"Ensaio sem envio: {acao} em {ativo}, "
+                                  if _dry_teste else
+                                  f"Preparando envio sozinha: {acao} em {ativo}, ") +
+                                 f"probabilidade {probabilidade:.0f} por cento.")
+                                 if _autonomo_anuncio else
+                                 (f"Não executei sozinha: {_motivo_gate_previo}."
+                                  if _bloqueio_autonomo else
+                                  f"Novo cenário de {acao} em {ativo}, "
+                                  f"probabilidade {probabilidade:.0f} por cento."))
 
                             # Alerta na tela do computador (além do WhatsApp).
                             self._sinais_notificados.add(novo_sinal_id)
@@ -34369,8 +34546,14 @@ class SmcQuantApp(ctk.CTk):
                                                  stop=sinal_ativo['stop'],
                                                  validade_min=TIMEOUT_ACATAR_SEG // 60)
                                     if _intencao_estado else "")
-                                 + " Mandando a ordem agora — confirmo aqui se ela foi aceita.")
-                                if _autonomo else
+                                 + (" Ensaio em modo teste, nenhuma ordem enviada."
+                                    if _dry_teste else
+                                    " Preparando o envio, ainda nao enviada, confirmo aqui com o ID se for aceita."))
+                                if _autonomo_anuncio else
+                                (f"🚫 Não executei sozinha: {acao} {ativo} — "
+                                 f"{_motivo_gate_previo}. Nenhuma ordem foi "
+                                 "enviada; a sugestão fica no diário.")
+                                if _bloqueio_autonomo else
                                 (f"📘 Nova sugestão: {acao} {ativo} — entrada "
                                  f"{sinal_ativo['entry']}, stop {sinal_ativo['stop']}, alvo "
                                  f"{sinal_ativo['tp1']}"
@@ -34384,15 +34567,24 @@ class SmcQuantApp(ctk.CTk):
                                     if _intencao_estado else "")
                                  + " Quer conversar sobre o cenário? Ou diga 'acatar' / 'dispensar'."))
                             self._notificar_desktop(
-                                (f"🤖 EXECUTANDO — {acao} {ativo}" if _autonomo
-                                 else f"📘 Nova sugestão — {acao} {ativo}"),
+                                ((f"🧪 ENSAIO SEM ENVIO — {acao} {ativo}"
+                                  if _dry_teste else
+                                  f"🤖 PREPARANDO ENVIO — {acao} {ativo}")
+                                 if _autonomo_anuncio else
+                                 (f"🚫 NÃO EXECUTEI — {acao} {ativo}"
+                                  if _bloqueio_autonomo else
+                                  f"📘 Nova sugestão — {acao} {ativo}")),
                                 [f"Entrada {sinal_ativo['entry']}  ·  Stop {sinal_ativo['stop']}",
                                  f"Alvo {sinal_ativo['tp1']}" + (f"  ·  R:R {rr1}" if rr1 else ""),
                                  f"Probabilidade {probabilidade:.0f}%  ·  {sizing['contratos']} ctr"
                                  f"  ·  conta {nome_conta_ativa()}",
-                                 ("Mandando a ordem agora — confirmo em seguida."
-                                  if _autonomo else
-                                  f"Decida aqui ou no app (prazo {TIMEOUT_ACATAR_SEG // 60} min).")],
+                                  (("Modo teste: nenhuma ordem sera enviada."
+                                    if _dry_teste else
+                                    "Ainda nao enviada, confirmo com o ID quando a corretora aceitar.")
+                                   if _autonomo_anuncio else
+                                   (f"Nenhuma ordem enviada: {_motivo_gate_previo}"
+                                    if _bloqueio_autonomo else
+                                    f"Decida aqui ou no app (prazo {TIMEOUT_ACATAR_SEG // 60} min)."))],
                                 cor="#1f8b4c" if acao == "BUY" else "#c53030",
                                 # O aviso fica de pé durante todo o prazo de acatar,
                                 # com os botões de decisão.
@@ -34400,7 +34592,7 @@ class SmcQuantApp(ctk.CTk):
                                 # No autônomo não há o que decidir: os botões
                                 # de ACATAR/NÃO OPEREI num aviso de ordem que
                                 # JÁ foi enviada só serviriam para confundir.
-                                sinal_id=None if _autonomo else novo_sinal_id,
+                                sinal_id=None if _autonomo_anuncio else novo_sinal_id,
                                 direcao=acao)
 
                             # ---- A FERRAMENTA ACATA SOZINHA ----
@@ -34440,14 +34632,35 @@ class SmcQuantApp(ctk.CTk):
                             # _virada_recente (decidido junto da mensagem do
                             # WhatsApp, acima) — este elif não precisa
                             # re-testar os dois.
-                            elif _autonomo:
-                                self._acatar_sozinha(
+                            elif _autonomo and _gate_ok_previo:
+                                _executou = self._acatar_sozinha(
                                     novo_sinal_id, acao, ativo,
                                     sizing.get("contratos"),
                                     sizing.get("motivo_limite"),
                                     virada_recente=_virada_recente,
                                     probabilidade=probabilidade,
                                     rr=rr_sinal)
+                                if not _executou and _autonomo_anuncio:
+                                    self._notificar_desktop(
+                                        f"🚫 NÃO EXECUTEI — {acao} {ativo}",
+                                        [f"Entrada {sinal_ativo['entry']}  ·  Stop {sinal_ativo['stop']}",
+                                         "Nenhuma ordem foi enviada.",
+                                         str(getattr(self, "_ultimo_motivo_gate", None)
+                                             or "gate de envio bloqueou")],
+                                        cor="#c53030", segundos=90,
+                                        sinal_id=novo_sinal_id,
+                                        direcao=acao)
+                            elif _bloqueio_autonomo:
+                                self.log(
+                                    f"🤖 NÃO executei sozinha: {_motivo_gate_previo}.")
+                                registrar_evento(
+                                    "gate_automatico_bloqueio", ativo=ativo,
+                                    direcao=acao,
+                                    contratos=sizing.get("contratos"),
+                                    motivo=_motivo_gate_previo,
+                                    sinal_id=novo_sinal_id,
+                                    probabilidade=probabilidade, rr=rr_sinal,
+                                    origem_decisao="automatico")
                             self.after(0, self._atualizar_dashboard)
 
                         else:

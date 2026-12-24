@@ -2468,6 +2468,10 @@ class TradovateAuto:
         if(mt&&achados.trailing===undefined){var vt=num(mt[1]); if(vt!==null) achados.trailing=vt;}
         if(/limite de perdas do dia/.test(n)&&achados.limite_dia===undefined) achados.limite_dia=v;
       }
+      var elConta=document.querySelector('.account-selector-wrapper .account, .account-selector');
+      var txtConta=elConta?txt(elConta):'';
+      var mConta=txtConta.match(/([0-9]{6,})/);
+      if(mConta) achados.conta_final=mConta[1].slice(-6);
       return JSON.stringify(achados);
     })()
     """
@@ -2486,11 +2490,13 @@ class TradovateAuto:
             self.log(f"🫁 FÔLEGO NÃO LIDO: {motivo}.")
             return {"folego_motivo": motivo}
         out = {}
+        if d.get("conta_final"):
+            out["conta_plataforma_final"] = str(d["conta_final"])[-6:]
         if d.get("capital") is not None and float(d["capital"]) > 0:
             out["capital_plataforma"] = float(d["capital"])
         if d.get("trailing") is not None:
             out["trailing_restante_plataforma"] = float(d["trailing"])
-        if out:
+        if out.get("capital_plataforma") or out.get("trailing_restante_plataforma") is not None:
             out["folego_ts"] = _time.time()
             faltando = [rot for rot, chave in
                         (("CAPITAL", "capital_plataforma"),
@@ -2505,6 +2511,29 @@ class TradovateAuto:
                   "ou sessao sem conta selecionada")
         self.log(f"🫁 FÔLEGO NÃO LIDO: {motivo}.")
         return {"folego_motivo": motivo}
+
+    def ler_conta_selecionada(self):
+        """Conta selecionada no seletor da Tradovate, so o final do ID."""
+        js = r"""
+        (function(){
+          function txt(el){try{return (el.innerText||el.textContent||'')
+            .replace(/\s+/g,' ').trim();}catch(e){return '';}}
+          var els=document.querySelectorAll(
+            '.account-selector-wrapper .account, .account-selector');
+          for(var i=0;i<els.length;i++){
+            var t=txt(els[i]);
+            var m=t.match(/([0-9]{6,})/);
+            if(m) return JSON.stringify({ok:true,
+              conta_plataforma_final:m[1].slice(-6)});
+          }
+          return JSON.stringify({ok:false,
+            motivo:'seletor de conta nao encontrado no DOM'});
+        })()
+        """
+        try:
+            return json.loads(self.avaliar_js(js) or "{}")
+        except Exception as e:
+            return {"ok": False, "motivo": str(e)}
 
     def diagnosticar_posicoes(self):
         """Dump do que a leitura enxerga. Se a detecção não pegar na SUA tela,
@@ -2606,15 +2635,18 @@ class TradovateAuto:
             titulo=true; break;
           }
         }
-        if(!titulo) return JSON.stringify({ok:false, vivas:null,
-          motivo:'nao achei o painel de ordens na tela — nao da para dizer se ha ordem viva'});
+        return JSON.stringify({ok:false, vivas:null, painel_ordens_visto:false,
+          motivo:'painel de ordens sem nenhuma linha de ordem visivel no DOM, nao da para provar zero ordem viva, deixe o modulo de ordens visivel na aba de execucao'});
       }
       // 23/12 13:21: sem nenhuma linha de ordem no DOM (painel de ordens
       // fora do workspace), o contador devolvia ok:true e vivas:0 pelo
       // titulo do ticket. Zero sem painel visto NAO e prova de zero.
+      var idsPorAtivo={};
+      Object.keys(vivas).forEach(function(id){ var tk=vivas[id];
+        if(!idsPorAtivo[tk]) idsPorAtivo[tk]=[]; idsPorAtivo[tk].push(id); });
       return JSON.stringify({ok:true, vivas:Object.keys(vivas).length,
                              ids:Object.keys(vivas), amostras:amostras,
-                             por_ativo:porAtivo,
+                             por_ativo:porAtivo, ids_por_ativo:idsPorAtivo,
                              painel_ordens_visto:viuPainel,
                              mortas:Object.keys(mortas).length});
     })()
@@ -2945,6 +2977,8 @@ class TradovateAuto:
         responde outra pergunta, e foi respondendo a outra pergunta que o app
         anunciou cancelamento de uma ordem que ele não tinha conferido."""
         if not contagem or not contagem.get("ok"):
+            return None
+        if contagem.get("painel_ordens_visto") is False:
             return None
         por_ativo = contagem.get("por_ativo")
         if not isinstance(por_ativo, dict):

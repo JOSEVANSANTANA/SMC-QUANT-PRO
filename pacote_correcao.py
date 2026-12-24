@@ -119,6 +119,38 @@ def folego_real(plano, agora=None):
                   "plataforma — não dimensiono sobre drawdown interno do dia")
 
 
+
+CAMPOS_FOLEGO_PLATAFORMA = (
+    "capital_plataforma", "piso_plataforma",
+    "trailing_restante_plataforma", "folego_ts",
+)
+
+
+def mesclar_folego_no_plano(plano, leitura):
+    # A leitura da plataforma vive fora da config salva. Quem dimensiona
+    # recebe uma copia do plano com CAPITAL/trailing e carimbo; sem esta
+    # mescla, o ciclo lia o folego, anunciava tamanho e o recalc do envio
+    # carregava plano fresco sem folego e devolvia zero (23/12 22:47).
+    novo = dict(plano or {})
+    leitura = leitura or {}
+    for campo in CAMPOS_FOLEGO_PLATAFORMA:
+        if leitura.get(campo) is not None:
+            novo[campo] = leitura[campo]
+    if leitura.get("folego_motivo"):
+        novo["folego_motivo"] = leitura["folego_motivo"]
+    return novo
+
+
+def anuncio_execucao_permitido(autonomo, contratos, gate_ok=True):
+    # Card, WhatsApp e chat so dizem EXECUTANDO/Mandando quando ha tamanho
+    # maior que zero e o gate de envio ja passou na mesma leitura.
+    try:
+        n = int(contratos or 0)
+    except (TypeError, ValueError):
+        n = 0
+    return bool(autonomo and gate_ok and n > 0)
+
+
 def limite_diario_restante(tetos, realizado_dia, aberto=0.0):
     if not tetos or tetos.get("limite_diario") is None:
         return None
@@ -395,3 +427,45 @@ def contratos_finais_envio(contratos_base, contratos_dimensionados=None):
     if dim <= 0:
         return 0
     return min(base, dim)
+
+
+def conferir_conta_plataforma(plano, leitura):
+    """(ok, motivo, esperado_final, lido_final).
+
+    A conta do SMC e um rotulo do Josevan, a conta da Tradovate e um ID.
+    Sem vinculo salvo (conta_plataforma_final no plano) nao ha prova de
+    que sao a mesma conta, e envio automatico nao sai no escuro. Com
+    vinculo, divergencia bloqueia com os dois finais nomeados."""
+    plano = plano or {}
+    leitura = leitura or {}
+    esperado = str(plano.get("conta_plataforma_final") or "").strip()
+    lido = str(leitura.get("conta_plataforma_final")
+               or leitura.get("conta_final") or "").strip()
+    if not lido:
+        return False, ("nao consegui ler a conta selecionada na Tradovate "
+                       "pelo DOM, envio automatico bloqueado"), esperado, lido
+    if not esperado:
+        return False, (f"conta da Tradovate termina em {lido}, mas o plano "
+                       "desta conta do SMC ainda nao tem o vinculo "
+                       "conta_plataforma_final salvo, envio automatico "
+                       "bloqueado ate vincular"), esperado, lido
+    if not lido.endswith(esperado) and not esperado.endswith(lido):
+        return False, (f"conta divergente: plano vinculado ao final "
+                       f"{esperado}, Tradovate selecionada termina em "
+                       f"{lido}, nenhuma ordem enviada"), esperado, lido
+    return True, "", esperado, lido
+
+
+def resumo_sizing(sizing):
+    """Uma linha com a conta inteira do sizing, para tela, log e recusa."""
+    z = sizing or {}
+    def usd(v):
+        try: return f"US${float(v):,.2f}"
+        except (TypeError, ValueError): return "US$?"
+    ticks = z.get("ticks_risco")
+    ticks_txt = f"{float(ticks):g} ticks" if isinstance(ticks,(int,float)) else "ticks ?"
+    teto = z.get("teto_que_cortou") or z.get("motivo_limite") or "orcamento do plano"
+    return (f"Sizing: orcamento {usd(z.get('orcamento_usd', z.get('risco_usd')))}, "
+            f"stop {ticks_txt}, {usd(z.get('risco_por_contrato'))} por contrato, "
+            f"{int(z.get('contratos') or 0)} contrato(s), risco real "
+            f"{usd(z.get('risco_real_usd'))}, teto que mandou: {teto}.")
