@@ -188,3 +188,8 @@ Até lá, qualquer pessoa com o link pode ler o código.
   atribuição de variante/shadow na criação do sinal; ledger append-only
   dedicado de decisões além dos eventos/exportação atuais.
 
+
+
+## Regra de aceitacao de entrega, 2026-12-23
+
+Nenhuma entrega e declarada destravada, funcionando ou testada de ponta a ponta sem ciclo vivo completo na conta ativa gerando sugestao ou caindo so por qualidade declarada, com todos os gates provados no mesmo ciclo: CDP conectado, timeframe detectado no DOM, ATR fresco com valor e validade, freio da conta ativa contando so ela, folego lido ou declarado, tamanho dentro do risco do plano, zero incerto congelando e posicao real declarada. Teste de unidade e ensaio sem enviar provam a funcao isolada, nao provam a sugestao nascendo na conta. Se qualquer gate falhar, a entrega nomeia o gate que falhou e nao usa a palavra destravado.
