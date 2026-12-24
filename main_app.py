@@ -35081,6 +35081,21 @@ class SmcQuantApp(ctk.CTk):
         self.destroy()
 
 
+
+def _trazer_janela_para_frente(janela):
+    """Pos licenca a principal termina visivel e em primeiro plano.
+    2026-12-24: licenca liberou e a principal nasceu atras, porque a
+    entrega externa ja tinha desistido na tela de ativacao."""
+    try:
+        janela.deiconify()
+        janela.lift()
+        janela.attributes("-topmost", True)
+        janela.after(400, lambda: janela.attributes("-topmost", False))
+        janela.focus_force()
+    except Exception:
+        pass
+
+
 def tela_de_ativacao():
     """Janela de ativação exibida quando não há licença válida.
     Retorna True se a licença foi ativada com sucesso, False caso contrário."""
@@ -35148,6 +35163,8 @@ def tela_de_ativacao():
     ctk.CTkLabel(janela, text=f"ID desta máquina: {gerar_id_maquina()[:16]}...",
                  font=ctk.CTkFont(size=10), text_color="#555").pack(pady=(10, 0))
 
+    # Entrega visivel: ativacao nasce em primeiro plano, nao atras.
+    janela.after(300, lambda: _trazer_janela_para_frente(janela))
     janela.mainloop()
     return resultado["ok"]
 
@@ -35175,12 +35192,20 @@ def _instancia_unica_ou_sair():
 if __name__ == "__main__":
     _mutex_instancia_unica = _instancia_unica_ou_sair()
     liberado, motivo = verificar_licenca_valida()
+    veio_da_ativacao = not liberado
     if not liberado:
         # Precisa ativar (ou revalidar). Mostra a tela de ativação.
         if not tela_de_ativacao():
             sys.exit(0)  # usuário fechou sem ativar
     app = SmcQuantApp()
-    if "--autostart-motor" in sys.argv:
+    if veio_da_ativacao:
+        # Ele acabou de colocar a licenca: entrega e a principal na
+        # frente, mesmo em autostart. Sem licenca no caminho, nada
+        # rouba foco de quem ja estava usando o PC.
+        app.after(300, lambda: _trazer_janela_para_frente(app))
+        if "--autostart-motor" in sys.argv:
+            app.after(2500, app.iniciar)
+    elif "--autostart-motor" in sys.argv:
         app.withdraw()
         app.after(2500, app.iniciar)
     app.mainloop()

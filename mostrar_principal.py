@@ -7,6 +7,7 @@
 # principal para frente com AttachThreadInput contra a trava de foco do
 # Windows e grava a prova em Downloads\smc-frente-final.txt.
 import ctypes
+import re
 import time
 from ctypes import wintypes
 
@@ -16,6 +17,12 @@ TITULOS_AUXILIARES = frozenset({
     "MenuWindow", "MSCTFIME UI", "Default IME",
 })
 PROVA = r"C:\Users\Josevan\Downloads\smc-frente-final.txt"
+# 2026-12-24 06:34: mostrar rodou na tela de licenca, esperou 60s pela
+# principal que ainda nao existia e desistiu. Josevan colocou a licenca
+# minutos depois e a principal nasceu atras. Entrega pos licenca espera
+# a principal nascer, trazendo a ativacao para frente enquanto espera.
+ESPERA_PRINCIPAL_S = 900
+_RE_ATIVACAO = re.compile(r"^SMC Quant Pro\s+.\s+Ativa")
 
 
 def eh_principal(titulo):
@@ -24,6 +31,18 @@ def eh_principal(titulo):
 
 def eh_auxiliar(titulo):
     return (titulo or "").strip() in TITULOS_AUXILIARES
+
+
+def eh_ativacao(titulo):
+    return bool(_RE_ATIVACAO.match((titulo or "").strip()))
+
+
+def deve_continuar_esperando(titulos, decorrido_s):
+    """Principal ausente com ativacao presente: continua esperando ela
+    nascer pos licenca, bem alem dos 60s que falharam em 24/12."""
+    if any(eh_principal(t) for t in titulos):
+        return False
+    return decorrido_s < ESPERA_PRINCIPAL_S
 
 
 def _titulo(u, h):
@@ -85,19 +104,30 @@ def trazer_para_frente(u, main, main_tid):
 
 def main():
     u = ctypes.windll.user32
-    limite = time.time() + 60
+    inicio = time.time()
     principal = None
-    while time.time() < limite:
-        for h, titulo, pid, tid, vis, _ico in _janelas(u):
+    ativacao_trazida = False
+    while True:
+        janelas = _janelas(u)
+        for h, titulo, pid, tid, vis, _ico in janelas:
             if eh_principal(titulo):
                 principal = (h, pid, tid)
                 break
         if principal:
             break
+        if not deve_continuar_esperando([t for _h, t, *_r in janelas],
+                                         time.time() - inicio):
+            break
+        if not ativacao_trazida:
+            for h, titulo, pid, tid, vis, _ico in janelas:
+                if eh_ativacao(titulo):
+                    trazer_para_frente(u, h, tid)
+                    ativacao_trazida = True
+                    break
         time.sleep(0.5)
     linhas = [time.strftime("%Y-%m-%d %H:%M:%S")]
     if not principal:
-        linhas.append("main=None fgIsMain=False erro=janela principal nao nasceu em 60s")
+        linhas.append("main=None fgIsMain=False erro=janela principal nao nasceu na espera pos licenca")
         open(PROVA, "w", encoding="utf-8").write("\n".join(linhas))
         return 1
     main_h, main_pid, main_tid = principal
