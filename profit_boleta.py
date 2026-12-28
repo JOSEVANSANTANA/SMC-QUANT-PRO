@@ -1,14 +1,14 @@
-"""Boleta ProfitPRO por coordenada com conferência por imagem. SÓ simulador.
+"""Boleta ProfitPRO por coordenada com conferência por imagem.
 
 Rota escolhida por Josevan em 28/12/2026. A boleta do ProfitPRO não expõe
 acessibilidade (zero controles UIA): é desenho em painel. Por isso esta rota
 é coordenada RELATIVA ancorada em imagem, com conferência antes e depois do
 clique, e nasce fail-closed:
 
-- conta real (ex. XP com número) bloqueia SEMPRE, sem exceção por config
-  manual nesta fase; o rótulo da conta tem de ser IGUALDADE EXATA com o
-  rótulo de simulador calibrado (não "contém"): rótulo desconhecido ou
-  truncado bloqueia, nunca se chuta;
+- a conta é a que Josevan selecionar e calibrar, Simulador ou XP real;
+  calibração separada por conta e rótulo com IGUALDADE EXATA ao calibrado:
+  conta divergente, desconhecida ou truncada bloqueia, nunca se chuta.
+  Isso é conferência de identidade, não trava de conta;
 - OCR só do painel da boleta ancorado, nunca da tela inteira: o SuperDOM à
   direita é zona de exclusão e nenhum ponto de clique pode cair nela;
 - cor não é semântica: status/conta vêm de TEXTO, conferidos com geometria
@@ -29,14 +29,13 @@ x1138-1632, y660-925; C Mercado centro ~(1186,731); V Mercado ~(1362,731);
 quantidade entre os dois; conta x1148-1370, y700-720 (truncada na captura
 com conta real); estratégia x1405-1610. A boleta só aparece na captura das
 12:38; ausente nas de 12:28/12:34, âncora ausente bloqueia. A de 12:38, com
-conta XP real, é fixture permanente de bloqueio.
+conta XP real, só confere se aquela conta for a calibrada.
 
 OCR: o projeto já tem motor local (plataforma.ler_texto_da_imagem:
 Windows.Media.Ocr no Windows, Vision no Mac, Tesseract se houver). Este
 módulo usa esse leitor sobre o RECORTE da boleta; sem OCR legível, bloqueia.
-O rótulo exato de simulador e os textos exatos de status ainda são
-desconhecidos até a calibração com a conta em Simulador: desconhecido
-bloqueia, não se inventa leitura.
+O rótulo exato da conta selecionada vem da calibração daquela conta:
+desconhecido bloqueia, não se inventa leitura.
 
 Clique, captura e leitura são injetáveis. Testes usam fakes: nenhum clique
 real, nenhuma ordem.
@@ -55,13 +54,14 @@ import zlib
 from dataclasses import dataclass, field
 
 # Referência 1920x1032 (captura 12:38). Só geometria de partida para
-# calibrar; sem âncoras assinadas de uma captura em Simulador, bloqueia.
+# calibrar; sem âncoras assinadas da conta selecionada, bloqueia.
 REFERENCIA_1920X1032 = {
     "janela": (1920, 1032),
-    "painel": (1138, 660, 1632, 925),          # x0, y0, x1, y1 aprox.
-    "centros": {"compra_mercado": (1186, 731), "venda_mercado": (1362, 731)},
-    "conta_rect": (1148, 700, 1370, 720),
-    "estrategia_rect": (1405, 700, 1610, 720),
+    "painel": (1138, 630, 1632, 925),          # x0, y0, x1, y1 aprox.
+    "centros": {"compra_mercado": (1157, 690), "venda_mercado": (1355, 690),
+                "campo_quantidade": (1245, 690)},
+    "conta_rect": (1148, 655, 1370, 678),
+    "estrategia_rect": (1405, 655, 1610, 678),
 }
 
 ACOES_PROIBIDAS_V1 = {"zerar", "inverter", "cancel", "cancelar",
@@ -261,7 +261,9 @@ class CalibracaoBoleta:
     painel_rel: tuple                 # (x,y,w,h) frações da janela
     pontos_rel: dict                  # nome -> (rx,ry) frações do painel
     ancoras: list                     # {nome, rect_rel, hash, cor_media, tolerancia}
-    rotulo_simulador_exato: str = ""  # igualdade exata; vazio = não calibrado
+    rotulo_conta_exato: str = ""      # igualdade exata; vazio = não calibrado
+    ambiente: str = ""                # "simulador" | "real"
+    rotulo_simulador_exato: str = ""  # compatibilidade com calibração antiga
     estrategia_esperada: str = ""
     zona_exclusao_rel: tuple | None = None   # SuperDOM, frações da janela
     tolerancia_offset_px: int = TOLERANCIA_OFFSET_PX
@@ -270,6 +272,19 @@ class CalibracaoBoleta:
     escala: float = 1.0
     criada_em: str = ""
     origem: str = ""
+
+    def __post_init__(self):
+        self.rotulo_conta_exato = str(
+            self.rotulo_conta_exato or self.rotulo_simulador_exato or ""
+        ).strip()
+        ambiente = str(self.ambiente or "").strip().lower()
+        if ambiente not in ("simulador", "real"):
+            ambiente = classificar_conta(self.rotulo_conta_exato)
+            if ambiente == "ilegivel":
+                ambiente = "simulador" if self.rotulo_simulador_exato else ""
+        self.ambiente = ambiente
+        self.rotulo_simulador_exato = (
+            self.rotulo_conta_exato if self.ambiente == "simulador" else "")
 
     def painel_px(self, largura=None, altura=None):
         larg = largura or self.janela_largura
@@ -291,6 +306,8 @@ class CalibracaoBoleta:
                 "painel_rel": list(self.painel_rel),
                 "pontos_rel": {k: list(v) for k, v in self.pontos_rel.items()},
                 "ancoras": self.ancoras,
+                "rotulo_conta_exato": self.rotulo_conta_exato,
+                "ambiente": self.ambiente,
                 "rotulo_simulador_exato": self.rotulo_simulador_exato,
                 "estrategia_esperada": self.estrategia_esperada,
                 "zona_exclusao_rel": (list(self.zona_exclusao_rel)
@@ -309,6 +326,10 @@ class CalibracaoBoleta:
                    pontos_rel={k: tuple(v)
                                for k, v in d["pontos_rel"].items()},
                    ancoras=list(d["ancoras"]),
+                   rotulo_conta_exato=d.get(
+                       "rotulo_conta_exato",
+                       d.get("rotulo_simulador_exato", "")),
+                   ambiente=d.get("ambiente", ""),
                    rotulo_simulador_exato=d.get("rotulo_simulador_exato", ""),
                    estrategia_esperada=d.get("estrategia_esperada", ""),
                    zona_exclusao_rel=(tuple(d["zona_exclusao_rel"])
@@ -333,9 +354,13 @@ class CalibracaoBoleta:
 
 
 def calibrar(imagem, painel_px, pontos_rel, ancoras_rect_rel,
-             rotulo_simulador_exato, estrategia_esperada="",
-             zona_exclusao_px=None, tolerancia_ancora=24, origem=""):
-    """Assina âncoras de uma captura em Simulador. Coordenadas relativas.
+             rotulo_conta_exato=None, estrategia_esperada="",
+             zona_exclusao_px=None, tolerancia_ancora=24, origem="",
+             ambiente=None, rotulo_simulador_exato=None):
+    """Assina âncoras da conta selecionada, simulador ou real.
+
+    Calibração separada por conta; trocar de conta exige a calibração
+    daquela conta. Coordenadas relativas.
 
     painel_px=(x0,y0,x1,y1) na janela; pontos_rel nome->(rx,ry) no painel;
     ancoras_rect_rel nome->(rx,ry,rw,rh) no painel. Ponto dentro da zona de
@@ -343,15 +368,28 @@ def calibrar(imagem, painel_px, pontos_rel, ancoras_rect_rel,
     """
     larg, alt = imagem.largura, imagem.altura
     x0, y0, x1, y1 = painel_px
-    if not str(rotulo_simulador_exato or "").strip():
+    rotulo = str(rotulo_conta_exato or rotulo_simulador_exato or "").strip()
+    if not rotulo:
         raise BoletaBloqueada(
-            ["rótulo exato de simulador desconhecido: calibrar lendo o "
-             "rótulo na boleta em Simulador, sem chutar"])
+            ["rótulo exato da conta desconhecido: calibrar lendo o "
+             "rótulo na boleta da conta selecionada, sem chutar"])
+    ambiente = str(ambiente or "").strip().lower()
+    classificado = classificar_conta(rotulo)
+    if ambiente not in ("simulador", "real"):
+        ambiente = classificado
+    if ambiente not in ("simulador", "real"):
+        raise BoletaBloqueada(
+            ["ambiente da conta não identificado pelo rótulo: informar "
+             "simulador ou real na calibração, sem chutar"])
+    if classificado in ("simulador", "real") and classificado != ambiente:
+        raise BoletaBloqueada(
+            [f"rótulo '{rotulo[:40]}' é de conta {classificado}, mas a "
+             f"calibração foi pedida como {ambiente}"])
     calib = CalibracaoBoleta(
         janela_largura=larg, janela_altura=alt,
         painel_rel=(x0 / larg, y0 / alt, (x1 - x0) / larg, (y1 - y0) / alt),
         pontos_rel=dict(pontos_rel), ancoras=[],
-        rotulo_simulador_exato=str(rotulo_simulador_exato).strip(),
+        rotulo_conta_exato=rotulo, ambiente=ambiente,
         estrategia_esperada=str(estrategia_esperada or "").strip(),
         zona_exclusao_rel=((zona_exclusao_px[0] / larg,
                             zona_exclusao_px[1] / alt,
@@ -398,9 +436,12 @@ def verificar_calibracao(imagem, calib):
     motivos = _validar_geometria(calib)
     if not calib.ancoras:
         motivos.append("calibração sem âncoras assinadas (referência de "
-                       "geometria não basta): calibrar em Simulador")
-    if not str(calib.rotulo_simulador_exato or "").strip():
-        motivos.append("rótulo exato de simulador não calibrado")
+                       "geometria não basta): calibrar a conta selecionada")
+    if not str(calib.rotulo_conta_exato or "").strip():
+        motivos.append("rótulo exato da conta não calibrado")
+    if calib.ambiente not in ("simulador", "real"):
+        motivos.append("ambiente da calibração não identificado "
+                       "(simulador ou real)")
     if (abs(imagem.largura - calib.janela_largura)
             > calib.tolerancia_tamanho_px
             or abs(imagem.altura - calib.janela_altura)
@@ -475,7 +516,7 @@ def verificar_calibracao(imagem, calib):
 
 def calibracao_referencia():
     """Geometria de partida 1920x1032, SEM âncoras: verificar sempre bloqueia
-    até calibrar numa captura em Simulador com o rótulo exato lido."""
+    até calibrar a conta selecionada com o rótulo exato lido."""
     ref = REFERENCIA_1920X1032
     larg, alt = ref["janela"]
     x0, y0, x1, y1 = ref["painel"]
@@ -485,7 +526,7 @@ def calibracao_referencia():
     return CalibracaoBoleta(
         janela_largura=larg, janela_altura=alt,
         painel_rel=(x0 / larg, y0 / alt, (x1 - x0) / larg, (y1 - y0) / alt),
-        pontos_rel=pontos, ancoras=[], rotulo_simulador_exato="",
+        pontos_rel=pontos, ancoras=[], rotulo_conta_exato="", ambiente="",
         zona_exclusao_rel=(1632 / larg, 0.0, (larg - 1632) / larg, 1.0),
         origem="referencia profit-leituras 1920x1032, nao calibrada")
 
@@ -514,11 +555,15 @@ _RE_ATIVO = re.compile(r"\b(WIN|WDO|IND|DOL)[A-Z]\d{2}\b")
 
 
 def classificar_conta(texto):
-    """'simulador' | 'real' | 'ilegivel'. Real tem precedência sempre."""
+    """'simulador' | 'real' | 'ilegivel', só para identificar a conta.
+
+    Não decide permissão: quem decide é a igualdade exata com o rótulo
+    calibrado da conta selecionada.
+    """
     t = _norm(texto)
     if _RE_CONTA_REAL.search(str(texto or "")):
         return "real"
-    if "simulador" in t or "simulacao" in t:
+    if "simulador" in t or "simulacao" in t or re.match(r"^sim\b", t):
         return "simulador"
     return "ilegivel"
 
@@ -539,20 +584,27 @@ def leitura_de_texto(texto):
     for linha in linhas:
         n = _norm(linha)
         if _RE_CONTA_REAL.search(linha) or "simulador" in n \
-                or "simulacao" in n:
+                or "simulacao" in n or re.match(r"^sim\b", n):
             if not leitura.conta_rotulo:
                 leitura.conta_rotulo = linha.strip()
         m = _RE_ATIVO.search(linha.upper())
         if m and not leitura.ativo:
             leitura.ativo = m.group(0)
-        if "estrategia" in n or n.startswith("<nenhuma"):
-            leitura.estrategia = linha.strip()
+        if "estrategia" in n or n.startswith("<nenhuma") or "smc" in n:
+            if not leitura.estrategia:
+                leitura.estrategia = linha.strip()
         m = re.search(r"\bqtd\.?\s*[:=]?\s*(\d{1,3})\b", n)
         if m and leitura.quantidade is None and "qtd" in n:
             leitura.quantidade = int(m.group(1))
         m = re.search(r"\bpreco\s*[:=]?\s*([\d.,]+)", n)
         if m and leitura.preco is None:
             leitura.preco = _numero(m.group(1))
+        m = re.search(r"\bqtd\.?\s*:\s*(-|\d+\s*[cv]?)", linha.lower())
+        if m and leitura.posicao_qtd is None:
+            valor = m.group(1).replace(" ", "")
+            leitura.posicao_qtd = 0 if valor == "-" else (
+                -int(valor[:-1]) if valor.endswith("v")
+                else int(valor.rstrip("c")))
         if any(s in n for s in ("confirmar", "deseja", "senha",
                                 "atencao", "erro")):
             leitura.dialogo_inesperado = True
@@ -630,24 +682,44 @@ class LeitorSomenteAncoras:
 # Conferências pré e pós-clique.
 # --------------------------------------------------------------------------
 def conferir_pre_clique(leitura, calib, ativo, quantidade, preco=None,
-                        estrategia=None, max_contratos=None):
-    """Motivos de bloqueio (vazio = pode clicar). Real sempre bloqueia."""
+                        estrategia=None, max_contratos=None,
+                        posicao_esperada=None):
+    """Motivos de bloqueio (vazio = pode clicar).
+
+    Simulador e conta real são aceitos quando são a conta calibrada. O
+    bloqueio é só por divergência de conta, ativo, quantidade, preço,
+    estratégia ou posição, ou leitura ilegível.
+    """
     motivos = []
     if leitura.dialogo_inesperado:
         motivos.append("diálogo inesperado na boleta: parar, sem clicar")
     rotulo = str(leitura.conta_rotulo or "").strip()
-    if classificar_conta(leitura.texto_bruto or rotulo) == "real" \
-            or classificar_conta(rotulo) == "real":
-        motivos.append(f"conta REAL na boleta ('{rotulo[:40]}'): rota "
-                       "boleta é só simulador, bloqueio sem exceção")
-    esperado = str(calib.rotulo_simulador_exato or "").strip()
+    esperado = str(calib.rotulo_conta_exato or "").strip()
+    if calib.ambiente not in ("simulador", "real"):
+        motivos.append("ambiente da calibração não identificado "
+                       "(simulador ou real): recalibrar a conta selecionada")
     if not esperado:
-        motivos.append("rótulo exato de simulador não calibrado")
+        motivos.append("rótulo exato da conta não calibrado")
     elif not rotulo:
         motivos.append("conta ilegível na boleta (OCR não leu o rótulo)")
     elif rotulo != esperado:
-        motivos.append(f"rótulo da conta '{rotulo[:40]}' != rótulo de "
-                       f"simulador calibrado '{esperado}' (igualdade exata)")
+        motivos.append(f"conta divergente da calibrada: boleta "
+                       f"'{rotulo[:40]}' != calibrada '{esperado}' "
+                       "(igualdade exata; troca de conta exige a "
+                       "calibração daquela conta)")
+    classificado = classificar_conta(rotulo)
+    if (classificado in ("simulador", "real")
+            and calib.ambiente in ("simulador", "real")
+            and classificado != calib.ambiente):
+        motivos.append(f"ambiente divergente: boleta é {classificado}, "
+                       f"calibração é {calib.ambiente}")
+    if posicao_esperada is not None:
+        if leitura.posicao_qtd is None:
+            motivos.append("posição ilegível na boleta")
+        elif int(leitura.posicao_qtd) != int(posicao_esperada):
+            motivos.append(f"posição divergente: boleta "
+                           f"{leitura.posicao_qtd}, esperada "
+                           f"{posicao_esperada}")
     if not leitura.ativo:
         motivos.append("ativo ilegível na boleta")
     elif leitura.ativo.upper() != str(ativo).upper():
@@ -732,7 +804,7 @@ def classificar_pos_clique(snapshot_pre, leitura_pos, ativo, lado,
 # --------------------------------------------------------------------------
 # Executor: um clique por intenção, idempotência persistida antes do clique.
 # --------------------------------------------------------------------------
-class ExecutorBoletaSimulador:
+class ExecutorBoleta:
     """capturador() -> Imagem (com capturada_em e foreground_profit);
     leitor(recorte) -> LeituraBoleta; clicador.clicar(x, y, rotulo) e,
     opcional, clicador.digitar(texto) para preparar preço/qtd do bracket;
@@ -795,7 +867,7 @@ class ExecutorBoletaSimulador:
         self.pausado_motivo = motivo
         self._registrar(registro)
         self.alerta(f"Profit boleta PAUSADO: {motivo}. Entradas pausadas, "
-                    "nada reenviado. Conferir a boleta no simulador.")
+                    "nada reenviado. Conferir a boleta da conta calibrada.")
         self.log(f"Profit boleta PAUSADO: {motivo}")
         return registro
 
@@ -803,10 +875,11 @@ class ExecutorBoletaSimulador:
         self.pausado_motivo = ""
 
     # -- captura + conferência ---------------------------------------------
-    def _capturar_conferir(self, ativo, quantidade, preco, estrategia):
+    def _capturar_conferir(self, ativo, quantidade, preco, estrategia,
+                           posicao_esperada=None, exigir_foreground=True):
         imagem = self.capturador()
         motivos = []
-        if imagem.foreground_profit is not True:
+        if exigir_foreground and imagem.foreground_profit is not True:
             motivos.append("Profit não está em primeiro plano (ou não "
                            "confirmado): sem clique")
         if imagem.capturada_em is None:
@@ -824,18 +897,33 @@ class ExecutorBoletaSimulador:
             leitura = leitura_de_texto(str(leitura))
         motivos += conferir_pre_clique(
             leitura, self.calib, ativo, quantidade, preco, estrategia,
-            self.max_contratos)
+            self.max_contratos, posicao_esperada=posicao_esperada)
         return imagem, leitura, offset, motivos
 
+    def conferir_conta(self, ativo="WING27", quantidade=1):
+        """Portão de ligar: conta calibrada conferida por imagem.
+
+        Não exige primeiro plano porque quem clica no botão é a janela do
+        SMC e o Profit pode estar coberto atrás dele. Primeiro plano do
+        Profit continua exigido antes de cada clique de ordem.
+        """
+        _img, leitura, _off, motivos = self._capturar_conferir(
+            ativo, quantidade, None, None, exigir_foreground=False)
+        estado = {"ok": not motivos, "motivos": motivos,
+                  "ambiente": self.calib.ambiente,
+                  "conta_rotulo": leitura.conta_rotulo,
+                  "conta_calibrada": self.calib.rotulo_conta_exato}
+        return (not motivos), motivos, estado
+
     def conferir_simulador(self, ativo="WING27", quantidade=1):
-        """Para o portão de ligar: (ok, motivos) com captura fresca agora."""
-        _img, _leitura, _off, motivos = self._capturar_conferir(
-            ativo, quantidade, None, None)
-        return (not motivos), motivos
+        """Compatibilidade: confere a conta calibrada, seja ela qual for."""
+        ok, motivos, _estado = self.conferir_conta(ativo, quantidade)
+        return ok, motivos
 
     # -- envio --------------------------------------------------------------
     def enviar(self, id_interno, ativo, lado, quantidade, tipo="mercado",
-               preco=None, estrategia=None, papel="entrada"):
+               preco=None, estrategia=None, papel="entrada",
+               posicao_esperada=None):
         """Um clique. Bloqueio levanta BoletaBloqueada sem clicar; resultado
         desconhecido pausa e alerta, nunca reenvia."""
         acao = f"{lado}_{tipo}"
@@ -856,11 +944,15 @@ class ExecutorBoletaSimulador:
                     "ativo": ativo, "lado": lado,
                     "quantidade": int(quantidade), "tipo": tipo,
                     "preco": preco, "status": "intencao",
-                    "ambiente": "simulador", "ts": self.relogio()}
+                    "ambiente": self.calib.ambiente,
+                    "conta_rotulo": self.calib.rotulo_conta_exato,
+                    "ts": self.relogio()}
+        if posicao_esperada is None and papel == "entrada":
+            posicao_esperada = 0
         # 1ª conferência + snapshot prévio da grade.
         _img, leitura, _off, motivos = self._capturar_conferir(
             ativo, quantidade, preco if tipo != "mercado" else None,
-            estrategia)
+            estrategia, posicao_esperada=posicao_esperada)
         if motivos:
             registro["status"] = "bloqueada"
             registro["motivo"] = "; ".join(motivos)
@@ -873,7 +965,7 @@ class ExecutorBoletaSimulador:
         # Reconferência com captura fresca imediatamente antes do clique.
         _img2, leitura2, offset, motivos2 = self._capturar_conferir(
             ativo, quantidade, preco if tipo != "mercado" else None,
-            estrategia)
+            estrategia, posicao_esperada=posicao_esperada)
         if motivos2:
             registro["status"] = "bloqueada"
             registro["motivo"] = "; ".join(motivos2)
@@ -895,9 +987,11 @@ class ExecutorBoletaSimulador:
                           "desconhecido, não repetir o clique")
         registro["status"] = "clicado"
         self._registrar(registro)
-        return self._conferir_pos(registro, leitura2.ordens, clique_em)
+        return self._conferir_pos(registro, leitura2.ordens, clique_em,
+                                  leitura2.posicao_qtd)
 
-    def _conferir_pos(self, registro, snapshot_pre, clique_em):
+    def _conferir_pos(self, registro, snapshot_pre, clique_em,
+                      posicao_pre=None):
         resultado = {"status": "desconhecido", "motivo": "sem captura pós"}
         for tentativa in range(self.capturas_pos):
             if tentativa:
@@ -921,10 +1015,10 @@ class ExecutorBoletaSimulador:
                 resultado = {"status": "desconhecido",
                              "motivo": "diálogo inesperado após o clique"}
                 break
-            if classificar_conta(leitura.texto_bruto
-                                 or leitura.conta_rotulo) == "real":
+            if str(leitura.conta_rotulo or "").strip() != \
+                    self.calib.rotulo_conta_exato:
                 resultado = {"status": "desconhecido",
-                             "motivo": "conta real apareceu na boleta "
+                             "motivo": "conta divergente da calibrada "
                                        "após o clique"}
                 break
             seg_dia = time.localtime(clique_em)
@@ -933,6 +1027,19 @@ class ExecutorBoletaSimulador:
             resultado = classificar_pos_clique(
                 snapshot_pre, leitura, registro["ativo"], registro["lado"],
                 registro["quantidade"], clique_seg)
+            if resultado["status"] == "executada" \
+                    and leitura.posicao_qtd is not None \
+                    and posicao_pre is not None:
+                sinal = 1 if registro["lado"] == "compra" else -1
+                esperado_pos = int(posicao_pre) + sinal * int(
+                    resultado.get("executado") or registro["quantidade"])
+                if int(leitura.posicao_qtd) != esperado_pos:
+                    resultado = {
+                        "status": "desconhecido", "executado": 0,
+                        "preco_medio": resultado.get("preco_medio"),
+                        "motivo": f"posição pós-clique divergente: boleta "
+                                  f"{leitura.posicao_qtd}, esperada "
+                                  f"{esperado_pos}"}
             if resultado["status"] in STATUS_TERMINAIS:
                 break
             if resultado["status"] == "trabalhando" \
@@ -950,8 +1057,8 @@ class ExecutorBoletaSimulador:
                 f"{resultado['status']}: {resultado.get('motivo', '')}")
         if resultado["status"] in ("cancelada", "rejeitada", "expirada"):
             self.alerta(f"Profit boleta: {registro['papel']} "
-                        f"{registro['ativo']} {resultado['status']} no "
-                        "simulador. Nada reenviado.")
+                        f"{registro['ativo']} {resultado['status']} na "
+                        "conta calibrada. Nada reenviado.")
         self._registrar(registro)
         return registro
 
@@ -964,19 +1071,25 @@ class ExecutorBoletaSimulador:
         self._ativo_preparo = ativo
         self._qtd_preparo = int(quantidade)
         pernas = {}
+        posicao = (-int(quantidade) if lado_saida == "compra"
+                   else int(quantidade))
         for papel, preco in (("alvo", preco_alvo), ("stop", preco_stop)):
             self._preparar_campo("preco", preco)
             self._preparar_campo("quantidade", quantidade)
             pernas[papel] = self.enviar(
                 f"{id_base}:{papel}", ativo, lado_saida, quantidade,
                 tipo="limit", preco=preco, estrategia=estrategia,
-                papel=papel)
+                papel=papel, posicao_esperada=posicao)
             if pernas[papel]["status"] == "desconhecido":
                 return pernas
+            if pernas[papel]["status"] == "executada":
+                sinal = 1 if lado_saida == "compra" else -1
+                posicao += sinal * int(
+                    pernas[papel].get("executado") or quantidade)
         return pernas
 
     def _conferir_conta_calib(self, ativo):
-        """Foreground + captura fresca + âncoras + conta simulador exata +
+        """Foreground + captura fresca + âncoras + conta calibrada exata +
         ativo, sem exigir qtd/preço (preparo de campo do bracket)."""
         imagem = self.capturador()
         motivos = []
@@ -995,7 +1108,7 @@ class ExecutorBoletaSimulador:
             leitura = leitura_de_texto(str(leitura))
         # qtd/preço ainda serão preparados: confere só conta/ativo/diálogo
         # reusando o pré-clique com a qtd lida (ou 0 se ilegível, que bloqueia
-        # por divergência apenas se houver teto; conta real bloqueia sempre).
+        # por divergência apenas se houver teto; conta divergente bloqueia).
         motivos += [m for m in conferir_pre_clique(
             leitura, self.calib, ativo,
             leitura.quantidade if leitura.quantidade is not None else 0)
@@ -1013,7 +1126,7 @@ class ExecutorBoletaSimulador:
         if not hasattr(self.clicador, "digitar"):
             raise BoletaBloqueada(
                 ["clicador sem digitar(): bracket bloqueado"])
-        # Confere simulador antes de tocar em qualquer campo.
+        # Confere a conta calibrada antes de tocar em qualquer campo.
         offset, motivos = self._conferir_conta_calib(
             self._ativo_preparo or "WING27")
         if motivos:
@@ -1044,17 +1157,48 @@ class ExecutorBoletaSimulador:
         return {"estado": "aberto", "motivo": "", "pernas": estados}
 
     def enviar_intencao(self, intencao):
-        """Adaptador para profit_envio.IntencaoOrdemProfit (só simulador)."""
-        if getattr(intencao, "ambiente", "simulador") != "simulador":
+        """Adaptador para profit_envio.IntencaoOrdemProfit.
+
+        Simulador ou real: a intenção tem de ser do mesmo ambiente da
+        calibração selecionada. Com estratégia OCO calibrada na boleta
+        (ex. prova smc 100, parâmetros editáveis), o bracket nasce com a
+        entrada e é conferido na grade, sem pernas separadas.
+        """
+        ambiente = str(getattr(intencao, "ambiente", "") or "").lower()
+        if ambiente != self.calib.ambiente:
             raise BoletaBloqueada(
-                ["intenção fora do simulador: boleta bloqueia sem exceção"])
+                [f"ambiente divergente: intenção {ambiente or '-'}, "
+                 f"calibração {self.calib.ambiente or '-'}; selecionar a "
+                 "calibração da conta antes de enviar"])
         self._ativo_preparo = intencao.ativo
         self._qtd_preparo = int(intencao.quantidade)
+        # Quantidade da boleta é preparada e reconferida, não é trava:
+        # divergência só bloqueia se não der para preparar com conferência.
+        try:
+            _img, leitura, _off, motivos = self._capturar_conferir(
+                intencao.ativo, int(intencao.quantidade), None,
+                self.calib.estrategia_esperada or None,
+                posicao_esperada=0)
+        except Exception:
+            motivos = []
+            leitura = None
+        if motivos and leitura is not None and all(
+                "quantidade" in m for m in motivos):
+            self._preparar_campo("quantidade", int(intencao.quantidade))
+        estrategia = self.calib.estrategia_esperada or None
         entrada = self.enviar(
             intencao.id_interno, intencao.ativo, intencao.lado,
-            int(intencao.quantidade), tipo="mercado", papel="entrada")
+            int(intencao.quantidade), tipo="mercado", papel="entrada",
+            estrategia=estrategia)
         resultado = {"entrada": entrada}
-        if entrada.get("status") == "executada":
+        if entrada.get("status") == "executada" and estrategia:
+            resultado["bracket"] = {
+                "estrategia_oco": estrategia,
+                "estado": "conferir_grade",
+                "motivo": "bracket OCO da estratégia selecionada na boleta; "
+                          "grade e posição conferidas no pós-clique"}
+            resultado["bracket_estado"] = resultado["bracket"]
+        elif entrada.get("status") == "executada":
             lado_saida = "venda" if intencao.lado == "compra" else "compra"
             pernas = self.enviar_bracket(
                 intencao.id_interno, intencao.ativo, lado_saida,
@@ -1063,6 +1207,40 @@ class ExecutorBoletaSimulador:
             resultado["bracket"] = pernas
             resultado["bracket_estado"] = self.conferir_bracket(pernas)
         return resultado
+
+
+# Nome antigo mantido para compatibilidade; não é mais só simulador.
+ExecutorBoletaSimulador = ExecutorBoleta
+
+
+def caminho_calibracao_conta(diretorio, ambiente):
+    """Arquivo separado por conta: simulador e real nunca se misturam."""
+    ambiente = str(ambiente or "").strip().lower()
+    if ambiente not in ("simulador", "real"):
+        raise BoletaBloqueada(
+            ["ambiente inválido para calibração: simulador ou real"])
+    return os.path.join(str(diretorio),
+                        f"profit_boleta_calibracao_{ambiente}.json")
+
+
+def calibrar_referencia(imagem, rotulo_conta_exato, ambiente,
+                        estrategia_esperada="", origem="calibração na tela"):
+    """Calibra com a geometria provada da boleta 1920x1032."""
+    ref = REFERENCIA_1920X1032
+    painel = ref["painel"]
+    x0, y0, x1, y1 = painel
+    pontos = {nome: ((cx - x0) / (x1 - x0), (cy - y0) / (y1 - y0))
+              for nome, (cx, cy) in ref["centros"].items()}
+    ancoras = {
+        "botao_compra": (0.010, 0.135, 0.150, 0.075),
+        "botao_venda": (0.360, 0.135, 0.150, 0.075),
+        "grade_cabecalho": (0.020, 0.620, 0.900, 0.055),
+    }
+    return calibrar(
+        imagem, painel, pontos, ancoras, rotulo_conta_exato,
+        estrategia_esperada=estrategia_esperada,
+        zona_exclusao_px=(1632, 0, imagem.largura, imagem.altura),
+        origem=origem, ambiente=ambiente)
 
 
 def novo_id_interno():
@@ -1074,10 +1252,15 @@ def novo_id_interno():
 # teste. Sem janela do Profit em primeiro plano, recusam.
 # --------------------------------------------------------------------------
 class CapturadorProfitWin32:
-    """PrintWindow da janela do ProfitPRO, sem mouse/foco. Requer pywin32
-    e Pillow do .venv. Só lê pixels; nunca clica."""
+    """PrintWindow do ProfitPRO mesmo coberto, sem foco nem restaurar.
+
+    Bitmap compatível com o DC da tela e PW_RENDERFULLCONTENT, rota provada
+    em 28/12/2026 com o Profit atrás de outra janela. Minimizada bloqueia
+    com aviso próprio; quadro preto com ícone é captura falhada.
+    """
 
     def __call__(self):
+        import ctypes
         import win32gui
         import win32ui
         from PIL import Image as PILImage
@@ -1092,27 +1275,53 @@ class CapturadorProfitWin32:
         win32gui.EnumWindows(enum, None)
         if not alvo:
             raise BoletaBloqueada(["janela do Profit não encontrada"])
-        hwnd, _titulo, (x0, y0, x1, y1) = alvo[0]
+        hwnd, _titulo, (x0, y0, x1, y1) = max(
+            alvo, key=lambda a: (a[2][2] - a[2][0]) * (a[2][3] - a[2][1]))
+        if win32gui.IsIconic(hwnd):
+            raise BoletaBloqueada(
+                ["Profit está minimizado: janela coberta eu capturo sem "
+                 "trazer para frente, minimizada o Windows não desenha"])
         larg, alt = x1 - x0, y1 - y0
-        dc = win32gui.GetWindowDC(hwnd)
-        mdc = win32ui.CreateDCFromHandle(dc)
-        compativel = mdc.CreateCompatibleDC()
-        bitmap = win32ui.CreateBitmap()
-        bitmap.CreateCompatibleBitmap(mdc, larg, alt)
-        compativel.SelectObject(bitmap)
-        import ctypes
-        ok = ctypes.windll.user32.PrintWindow(hwnd, compativel.GetSafeHdc(), 2)
-        if not ok:
-            raise BoletaBloqueada(["PrintWindow do Profit falhou"])
-        info = bitmap.GetInfo()
-        dados = bitmap.GetBitmapBits(True)
-        imagem_pil = PILImage.frombuffer(
-            "RGB", (info["bmWidth"], info["bmHeight"]), dados, "raw",
-            "BGRX", 0, 1)
-        foreground = win32gui.GetForegroundWindow() == hwnd
-        return Imagem(imagem_pil.width, imagem_pil.height,
-                      imagem_pil.tobytes(), capturada_em=time.time(),
-                      foreground_profit=foreground)
+        for flags in (2, 0, 3):
+            tela_dc = win32gui.GetDC(0)
+            mdc = win32ui.CreateDCFromHandle(tela_dc)
+            compativel = mdc.CreateCompatibleDC()
+            bitmap = win32ui.CreateBitmap()
+            try:
+                bitmap.CreateCompatibleBitmap(mdc, larg, alt)
+                compativel.SelectObject(bitmap)
+                ok = ctypes.windll.user32.PrintWindow(
+                    hwnd, compativel.GetSafeHdc(), flags)
+                if not ok:
+                    continue
+                info = bitmap.GetInfo()
+                dados = bitmap.GetBitmapBits(True)
+                imagem_pil = PILImage.frombuffer(
+                    "RGB", (info["bmWidth"], info["bmHeight"]), dados, "raw",
+                    "BGRX", 0, 1).copy()
+                cinza = imagem_pil.convert("L").resize((160, 90))
+                pixels = list(cinza.getdata())
+                pretos = sum(1 for v in pixels if v <= 12)
+                claros = sum(1 for v in pixels if v >= 80)
+                if pretos / len(pixels) >= 0.82 and \
+                        claros / len(pixels) <= 0.08:
+                    continue
+                foreground = win32gui.GetForegroundWindow() == hwnd
+                return Imagem(imagem_pil.width, imagem_pil.height,
+                              imagem_pil.tobytes(), capturada_em=time.time(),
+                              foreground_profit=foreground)
+            finally:
+                try:
+                    win32gui.DeleteObject(bitmap.GetHandle())
+                except Exception:
+                    pass
+                compativel.DeleteDC()
+                mdc.DeleteDC()
+                win32gui.ReleaseDC(0, tela_dc)
+        raise BoletaBloqueada(
+            ["PrintWindow do Profit devolveu quadro preto/sem conteúdo; "
+             "janela coberta não precisa vir para frente, confira se não "
+             "está minimizada"])
 
 
 class ClicadorWin32:

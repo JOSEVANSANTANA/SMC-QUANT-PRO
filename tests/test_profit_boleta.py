@@ -1,7 +1,6 @@
-"""Boleta Profit por coordenada+imagem, só simulador. Fakes: nenhum clique
-real, nenhuma ordem. Imagens sintéticas geradas aqui; captura real salva
-(conta XP) entra só se PROFIT_CAPTURA_TESTE apontar para o PNG, e tem de
-bloquear."""
+"""Boleta Profit por coordenada+imagem, conta calibrada simulador ou real.
+Fakes: nenhum clique real, nenhuma ordem. Conta divergente da calibrada,
+ilegível ou primeiro plano errado bloqueia sem clicar."""
 import copy
 import os
 import sys
@@ -13,6 +12,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import estacoes
 import profit_boleta as pb
 import profit_envio as pe
+import plataforma
 
 LARG, ALT = 800, 600
 PAINEL = (400, 300, 700, 550)
@@ -44,7 +44,8 @@ def cena(dx=0, dy=0, boleta=True, ocluir=False, larg=LARG, alt=ALT):
     return pb.imagem_sintetica(larg, alt, (210, 210, 210), ret)
 
 
-def calibrar_cena():
+def calibrar_cena(rotulo="Simulador", ambiente="simulador",
+                  estrategia="<Nenhuma Estratégia>"):
     return pb.calibrar(
         cena(), PAINEL,
         pontos_rel={"compra_mercado": (0.20, 0.36),
@@ -56,8 +57,8 @@ def calibrar_cena():
         ancoras_rect_rel={"cabecalho": (0.02, 0.02, 0.50, 0.10),
                           "botao_compra": (0.05, 0.30, 0.30, 0.12),
                           "botao_venda": (0.55, 0.30, 0.30, 0.12)},
-        rotulo_simulador_exato="Simulador",
-        estrategia_esperada="<Nenhuma Estratégia>",
+        rotulo_conta_exato=rotulo, ambiente=ambiente,
+        estrategia_esperada=estrategia,
         zona_exclusao_px=(720, 0, 800, 600),
         origem="sintetica teste")
 
@@ -65,6 +66,7 @@ def calibrar_cena():
 def leitura_simulador(**kw):
     base = dict(conta_rotulo="Simulador", ativo="WING27", quantidade=2,
                 preco=168650.0, estrategia="<Nenhuma Estratégia>",
+                posicao_qtd=0,
                 ordens=[dict(ORDEM_ANTIGA)],
                 texto_bruto="Simulador\nWING27\nQtd: 2")
     base.update(kw)
@@ -129,9 +131,9 @@ class Cenario:
         elif self._campo == "quantidade":
             self.leitura.quantidade = int(float(texto))
 
-    def executor(self, registro_path=None, **kw):
-        return pb.ExecutorBoletaSimulador(
-            calibrar_cena(), self.capturador, self.leitor, self,
+    def executor(self, registro_path=None, calib=None, **kw):
+        return pb.ExecutorBoleta(
+            calib or calibrar_cena(), self.capturador, self.leitor, self,
             registro_path=registro_path,
             alerta=self.alertas.append, relogio=self.relogio,
             espera=lambda _s: None, capturas_pos=2, **kw)
@@ -186,7 +188,8 @@ class TestCalibracao(unittest.TestCase):
             calib = pb.CalibracaoBoleta.carregar(caminho)
             ok, motivos, _ = pb.verificar_calibracao(cena(), calib)
             self.assertTrue(ok, motivos)
-            self.assertEqual(calib.rotulo_simulador_exato, "Simulador")
+            self.assertEqual(calib.rotulo_conta_exato, "Simulador")
+            self.assertEqual(calib.ambiente, "simulador")
 
     def test_png_roundtrip(self):
         img = cena()
@@ -203,12 +206,48 @@ class TestPreClique(unittest.TestCase):
         self.assertEqual(cenario.cliques, [])
         return ctx.exception.motivos
 
-    def test_conta_xp_real_bloqueia_sem_clique(self):
+    def test_conta_xp_real_divergente_da_calibrada_bloqueia(self):
         leitura = leitura_simulador(
             conta_rotulo="XP 2930144 - JOSEVAN",
             texto_bruto="XP 2930144 - JOSEVAN\nWING27\nQtd: 2")
         motivos = self._bloqueia(Cenario(leitura=leitura))
-        self.assertTrue(any("REAL" in m for m in motivos))
+        self.assertTrue(any("divergente da calibrada" in m for m in motivos))
+
+    def test_conta_real_calibrada_aceita_em_ensaio_sem_enviar(self):
+        rotulo = "XP 2930144 - JOSEVAN"
+        calib = calibrar_cena(rotulo, "real", "prova smc 100")
+        leitura = leitura_simulador(conta_rotulo=rotulo,
+                                    estrategia="prova smc 100",
+                                    texto_bruto=rotulo)
+        motivos = pb.conferir_pre_clique(
+            leitura, calib, "WING27", 2, estrategia="prova smc 100",
+            posicao_esperada=0)
+        self.assertEqual(motivos, [])
+        # Ensaio completo com fakes: nenhum clique real, nenhuma ordem.
+        pos = leitura_simulador(
+            conta_rotulo=rotulo, estrategia="prova smc 100", posicao_qtd=2,
+            ordens=[dict(ORDEM_ANTIGA), ordem_nova("executada")])
+        cenario = Cenario(leitura=leitura, fila_pos=[pos])
+        ex = cenario.executor(calib=calib)
+        ok, motivos, estado = ex.conferir_conta("WING27", 2)
+        self.assertTrue(ok, motivos)
+        self.assertEqual(estado["ambiente"], "real")
+        intencao = pe.IntencaoOrdemProfit(
+            conta_id="conta_b3_profit", ativo="WING27", lado="compra",
+            quantidade=2, entry=168650, stop=168550, alvo=168850,
+            ambiente="real", id_interno="id-real-ensaio")
+        resultado = ex.enviar_intencao(intencao)
+        self.assertEqual(resultado["entrada"]["status"], "executada")
+        self.assertEqual(resultado["entrada"]["ambiente"], "real")
+        # OCO da estratégia: sem pernas separadas, um clique só.
+        self.assertEqual(len(cenario.cliques), 1)
+        self.assertEqual(resultado["bracket"]["estrategia_oco"],
+                         "prova smc 100")
+
+    def test_posicao_divergente_bloqueia(self):
+        leitura = leitura_simulador(posicao_qtd=1)
+        motivos = self._bloqueia(Cenario(leitura=leitura))
+        self.assertTrue(any("posição divergente" in m for m in motivos))
 
     def test_rotulo_contem_mas_nao_exato_bloqueia(self):
         for rotulo in ("Conta Simulador", "Simulador XP 123456",
@@ -261,6 +300,7 @@ class TestPreClique(unittest.TestCase):
 class TestPosClique(unittest.TestCase):
     def _envia(self, status_pos, **kw_ordem):
         pos = leitura_simulador(
+            posicao_qtd=2 if status_pos == "executada" else 0,
             ordens=[dict(ORDEM_ANTIGA), ordem_nova(status_pos, **kw_ordem)])
         cenario = Cenario(fila_pos=[pos, pos])
         ex = cenario.executor()
@@ -310,6 +350,7 @@ class TestPosClique(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             caminho = os.path.join(d, "registro.jsonl")
             pos = leitura_simulador(
+                posicao_qtd=2,
                 ordens=[dict(ORDEM_ANTIGA), ordem_nova("executada")])
             cenario = Cenario(fila_pos=[pos])
             registro = cenario.executor(caminho).enviar(
@@ -326,13 +367,15 @@ class TestPosClique(unittest.TestCase):
 class TestBracket(unittest.TestCase):
     def test_pernas_conferidas_e_outra_trabalhando_sem_cancel(self):
         pos_alvo = leitura_simulador(
+            posicao_qtd=0,
             ordens=[dict(ORDEM_ANTIGA),
                     ordem_nova("executada", lado="venda", preco=168850.0)])
         pos_stop = leitura_simulador(
+            posicao_qtd=2,
             ordens=[dict(ORDEM_ANTIGA),
                     ordem_nova("trabalhando", lado="venda",
                                preco=168550.0)])
-        cenario = Cenario(fila_pos=[pos_alvo, pos_stop])
+        cenario = Cenario(leitura=leitura_simulador(posicao_qtd=2), fila_pos=[pos_alvo, pos_stop])
         ex = cenario.executor()
         pernas = ex.enviar_bracket("id-b", "WING27", "venda", 2,
                                    preco_alvo=168850.0, preco_stop=168550.0)
@@ -348,7 +391,7 @@ class TestBracket(unittest.TestCase):
         self.assertIn(("preco", "168550.0"), cenario.digitados)
 
 
-def cfg_pronta(rota="boleta_simulador", ambiente="simulador"):
+def cfg_pronta(rota="boleta", ambiente="simulador"):
     cfg = {"conta_ativa": "apex1",
            "tradovate": {"auto_ativo": True, "dry_run": False},
            "contas": [{"id": "apex1", "nome": "legacy 25k",
@@ -368,33 +411,61 @@ def cfg_pronta(rota="boleta_simulador", ambiente="simulador"):
         "rota": rota, "ambiente": ambiente,
         "prova_simulador_ok": True,
         "prova_simulador_registro": "2026-12-28 simulador boleta ok"})
+    # Arquivo de calibração da conta do ambiente, separado por conta.
+    import tempfile as _tf
+    caminho = os.path.join(_tf.mkdtemp(),
+                           f"profit_boleta_calibracao_{ambiente}.json")
+    rotulo = "XP 2930144 - JOSEVAN" if ambiente == "real" else "Simulador"
+    calibrar_cena(rotulo, ambiente).salvar(caminho)
+    cfg["profit_envio"][f"boleta_calibracao_{ambiente}_path"] = caminho
     return cfg
 
 
 class TestPortoesBoleta(unittest.TestCase):
-    def test_boleta_so_liga_com_simulador_conferido(self):
+    def test_boleta_liga_com_conta_calibrada_conferida(self):
         cfg = cfg_pronta()
         ok, faltas, _ = pe.tentar_ligar_profit(cfg)
         self.assertFalse(ok)
-        self.assertTrue(any("simulador conferido" in f for f in faltas))
+        self.assertTrue(any("conta calibrada" in f for f in faltas))
         ok, faltas, novo = pe.tentar_ligar_profit(
-            cfg, boleta_estado={"ok": True, "motivos": []})
+            cfg, boleta_estado={"ok": True, "motivos": [],
+                                "ambiente": "simulador"})
         self.assertTrue(ok, faltas)
         self.assertTrue(novo["profit_envio"]["habilitado"])
 
-    def test_boleta_real_nunca_liga(self):
+    def test_boleta_real_calibrada_liga(self):
         cfg = cfg_pronta(ambiente="real")
+        ok, faltas, novo = pe.tentar_ligar_profit(
+            cfg, boleta_estado={"ok": True, "motivos": [],
+                                "ambiente": "real"})
+        self.assertTrue(ok, faltas)
+        self.assertTrue(novo["profit_envio"]["habilitado"])
+        # Imagem de outra conta não liga a real.
         ok, faltas, _ = pe.tentar_ligar_profit(
-            cfg, boleta_estado={"ok": True, "motivos": []})
+            cfg, boleta_estado={"ok": True, "motivos": [],
+                                "ambiente": "simulador"})
         self.assertFalse(ok)
-        self.assertTrue(any("só simulador" in f for f in faltas))
 
-    def test_boleta_sem_margem_ou_prova_nao_liga(self):
-        cfg = cfg_pronta()
-        cfg["profit_envio"]["prova_simulador_ok"] = False
+    def test_boleta_sem_margem_nao_liga(self):
+        cfg = cfg_pronta(ambiente="real")
+        for c in cfg["contas"]:
+            if c["id"] == "conta_b3_profit":
+                c["plano_trading"]["margem"] = 0
+                c["plano_trading"]["capital_referencia"] = 0
         ok, _f, _n = pe.tentar_ligar_profit(
-            cfg, boleta_estado={"ok": True, "motivos": []})
+            cfg, boleta_estado={"ok": True, "motivos": [],
+                                "ambiente": "real"})
         self.assertFalse(ok)
+
+    def test_calibracao_separada_e_rota_legada(self):
+        cfg = cfg_pronta(ambiente="real")
+        self.assertTrue(pe.caminho_calibracao_boleta(cfg).endswith(
+            "profit_boleta_calibracao_real.json"))
+        self.assertEqual(pe.caminho_calibracao_boleta(cfg, "simulador"), "")
+        cfg["profit_envio"]["rota"] = "boleta_simulador"
+        self.assertEqual(pe.normalizar_config_profit(cfg)["rota"], "boleta")
+        self.assertTrue(pb.caminho_calibracao_conta("/tmp", "real")
+                        .endswith("profit_boleta_calibracao_real.json"))
 
     def test_portoes_dll_intactos(self):
         cfg = cfg_pronta(rota="profitdll")
@@ -440,23 +511,42 @@ class TestLeituraTextoECapturaReal(unittest.TestCase):
         self.assertEqual(leitura.quantidade, 2)
         self.assertEqual(leitura.ordens[0]["ativo"], "CSMG3")
         self.assertEqual(pb.classificar_conta("XP 2930144"), "real")
+        sim = pb.leitura_de_texto(
+            "Sim 70237203 - Josevan\nWING27\nQtd: -\nprova smc 100")
+        self.assertEqual(sim.conta_rotulo, "Sim 70237203 - Josevan")
+        self.assertEqual(sim.posicao_qtd, 0)
+        self.assertIn("prova smc 100", sim.estrategia)
         self.assertEqual(pb.classificar_conta(""), "ilegivel")
 
     @unittest.skipUnless(os.environ.get("PROFIT_CAPTURA_TESTE"),
                          "sem captura real apontada")
-    def test_captura_real_xp_bloqueia(self):
+    def test_captura_real_xp_sem_calibracao_bloqueia(self):
         with open(os.environ["PROFIT_CAPTURA_TESTE"], "rb") as f:
             imagem = pb.ler_png(f.read())
         self.assertEqual((imagem.largura, imagem.altura), (1920, 1032))
-        # Referência sem âncoras/rótulo calibrado já bloqueia; e o texto da
-        # conta naquela captura é real, bloqueio permanente.
+        # Referência sem âncoras/rótulo calibrado bloqueia; conta real só
+        # confere quando ela é a conta calibrada.
         ok, motivos, _ = pb.verificar_calibracao(
             imagem, pb.calibracao_referencia())
         self.assertFalse(ok)
         leitura = pb.leitura_de_texto("XP 2930144 - JOSEVAN\nWING27\nQtd: 1")
         motivos = pb.conferir_pre_clique(
             leitura, pb.calibracao_referencia(), "WING27", 1)
-        self.assertTrue(any("REAL" in m for m in motivos))
+        self.assertTrue(motivos)
+
+
+class TestCapturaCoberta(unittest.TestCase):
+    def test_quadro_preto_com_icone_e_captura_falhada(self):
+        try:
+            from PIL import Image, ImageDraw
+        except Exception:
+            self.skipTest("PIL indisponível neste ambiente")
+        img = Image.new("RGB", (800, 500), (0, 0, 0))
+        ImageDraw.Draw(img).rectangle((380, 220, 420, 260),
+                                      fill=(240, 240, 240))
+        self.assertTrue(plataforma.imagem_parece_preta_com_icone(img))
+        grafico = Image.new("RGB", (800, 500), (245, 245, 245))
+        self.assertFalse(plataforma.imagem_parece_preta_com_icone(grafico))
 
 
 if __name__ == "__main__":

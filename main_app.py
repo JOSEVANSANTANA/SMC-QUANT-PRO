@@ -82,10 +82,12 @@ try:
     import estacoes as _estacoes
     import profit_envio as _profit_envio
     import profit_dll as _profit_dll
+    import profit_boleta as _profit_boleta
 except Exception:
     _estacoes = None
     _profit_envio = None
     _profit_dll = None
+    _profit_boleta = None
 # Contexto imutável da estação do ciclo atual (multi-conta 28/12).
 _CONTEXTO_CICLO_ATUAL = None
 
@@ -9908,6 +9910,8 @@ def imagem_esta_em_branco(imagem_pil):
     """Heurística: se a imagem capturada for essencialmente uma cor sólida,
     a captura em segundo plano provavelmente falhou silenciosamente."""
     try:
+        if plataforma.imagem_parece_preta_com_icone(imagem_pil):
+            return True
         extremos = imagem_pil.convert("L").getextrema()
         return (extremos[1] - extremos[0]) < 5
     except Exception:
@@ -16254,6 +16258,9 @@ class SmcQuantApp(ctk.CTk):
                 _botoes["tradovate"]["envio_automatico"]))
         self.profit_auto_var = tk.BooleanVar(value=False)
         self._profit_gerenciador = None
+        self._profit_boleta_executor = None
+        self._profit_boleta_chave = None
+        self._profit_boleta_estado_cache = None
         self._profit_status_var = tk.StringVar(value="")
         if _profit_envio is not None:
             try:
@@ -16537,12 +16544,12 @@ class SmcQuantApp(ctk.CTk):
                          anchor="w", padx=10, pady=6)
         ctk.CTkLabel(caixa, wraplength=600, justify="left", text=(
             "Tradovate e Profit ligam e desligam separados, e o estado "
-            "fica salvo. Profit nasce desligado: ligar exige DLL "
-            "presente e licença válida, roteamento habilitado na "
-            "corretora, conta B3 com margens/risco configurados, prova "
-            "em simulador registrada e estação Profit ativa na conta "
-            "B3. Faltando qualquer portão, o botão não liga e o motivo "
-            "aparece aqui embaixo.")).pack(anchor="w", padx=10, pady=2)
+            "fica salvo. Profit nasce desligado. Na rota boleta, ligar "
+            "exige estação ativa, margens/risco configurados e a conta "
+            "calibrada conferida por imagem, Simulador ou XP real, com "
+            "calibração separada por conta. Na rota ProfitDLL valem DLL, "
+            "licença, roteamento e prova em simulador. Faltando qualquer "
+            "portão, o botão não liga e o motivo aparece aqui embaixo.")).pack(anchor="w", padx=10, pady=2)
         ctk.CTkCheckBox(
             caixa,
             text="Tradovate: envio automático LIGADO/DESLIGADO",
@@ -16552,7 +16559,7 @@ class SmcQuantApp(ctk.CTk):
                 anchor="w", padx=10, pady=4)
         ctk.CTkCheckBox(
             caixa,
-            text="Profit (ProfitDLL): envio automático LIGADO/DESLIGADO",
+            text="Profit: envio automático LIGADO/DESLIGADO",
             variable=self.profit_auto_var,
             command=self._profit_alternar_botao,
             text_color=COR["texto"], fg_color="#1f8b4c",
@@ -16576,7 +16583,7 @@ class SmcQuantApp(ctk.CTk):
         envio = (cfg.get("profit_envio") or {}) if _profit_envio else {}
         if _profit_envio is not None:
             envio = _profit_envio.normalizar_config_profit(cfg)
-        ctk.CTkLabel(caixa, text="Configuração ProfitDLL",
+        ctk.CTkLabel(caixa, text="Configuração Profit: rota, boleta e ProfitDLL",
                      font=ctk.CTkFont(size=12, weight="bold")).pack(
                          anchor="w", padx=10, pady=(8, 2))
         campos = [
@@ -16597,6 +16604,20 @@ class SmcQuantApp(ctk.CTk):
             ("prova_simulador_registro",
              "Registro da prova em simulador (data/ordem/bracket)",
              str(envio.get("prova_simulador_registro") or ""), 420),
+            ("boleta_calibracao_simulador_path",
+             "Calibração boleta Simulador (arquivo)",
+             str(envio.get("boleta_calibracao_simulador_path") or ""), 420),
+            ("boleta_calibracao_real_path",
+             "Calibração boleta conta real XP (arquivo)",
+             str(envio.get("boleta_calibracao_real_path") or ""), 420),
+            ("boleta_estrategia", "Estratégia OCO na boleta",
+             str(envio.get("boleta_estrategia") or "prova smc 100"), 220),
+            ("boleta_gain_ticks", "OCO gain (ticks)",
+             str(envio.get("boleta_gain_ticks") or 100), 90),
+            ("boleta_loss_ticks", "OCO loss (ticks)",
+             str(envio.get("boleta_loss_ticks") or 100), 90),
+            ("boleta_stop_offset_ticks", "OCO stop offset (ticks)",
+             str(envio.get("boleta_stop_offset_ticks") or 30), 90),
         ]
         self._profit_campos = {}
         for chave, rotulo, valor, largura in campos:
@@ -16608,6 +16629,19 @@ class SmcQuantApp(ctk.CTk):
             self._profit_campos[chave] = var
             ctk.CTkEntry(linha, textvariable=var, width=largura).pack(
                 side="left", padx=4)
+        linha = ctk.CTkFrame(caixa, fg_color="transparent")
+        linha.pack(fill="x", padx=10, pady=2)
+        ctk.CTkLabel(linha, text="Rota de envio Profit", width=250,
+                     anchor="w").pack(side="left")
+        self._profit_rota_var = tk.StringVar(
+            value=str(envio.get("rota") or "profitdll"))
+        ctk.CTkOptionMenu(linha, variable=self._profit_rota_var,
+                          values=["boleta", "profitdll"],
+                          width=160).pack(side="left", padx=4)
+        ctk.CTkLabel(
+            linha, text="boleta = coordenada + imagem, conta calibrada",
+            text_color=COR["dim"], font=ctk.CTkFont(size=10)).pack(
+                side="left", padx=6)
         linha = ctk.CTkFrame(caixa, fg_color="transparent")
         linha.pack(fill="x", padx=10, pady=2)
         ctk.CTkLabel(linha, text="Ambiente", width=250,
@@ -16674,6 +16708,20 @@ class SmcQuantApp(ctk.CTk):
                       fg_color="#555555", text_color="#ffffff",
                       command=self._profit_verificar_dll).pack(
                           side="left", padx=4)
+        ctk.CTkButton(
+            linha, text="Calibrar boleta na conta selecionada",
+            fg_color="#1f8b4c", text_color="#ffffff",
+            command=self._profit_calibrar_boleta).pack(side="left", padx=4)
+        ctk.CTkLabel(
+            caixa, wraplength=600, justify="left", text_color=COR["dim"],
+            font=ctk.CTkFont(size=11),
+            text=("Calibrar: selecione Simulador ou real acima, deixe a "
+                  "boleta visível na conta desejada, ela pode ficar atrás "
+                  "do SMC, só não minimizada, e clique em Calibrar. Cada "
+                  "conta guarda seu arquivo; trocar de conta exige a "
+                  "calibração daquela conta. Depois configure margens e "
+                  "risco na aba Contas, ative a estação Profit e ligue o "
+                  "botão.")).pack(anchor="w", padx=10, pady=2)
 
     def _profit_cfg_migrada(self):
         cfg = carregar_config()
@@ -16684,19 +16732,134 @@ class SmcQuantApp(ctk.CTk):
                 pass
         return cfg
 
+    def _profit_boleta_executor_ativo(self, cfg):
+        """Executor da boleta da conta do ambiente selecionado."""
+        if _profit_boleta is None or _profit_envio is None:
+            raise RuntimeError("módulo da boleta Profit não carregou")
+        envio = _profit_envio.normalizar_config_profit(cfg)
+        caminho = _profit_envio.caminho_calibracao_boleta(cfg)
+        if not caminho or not os.path.isfile(caminho):
+            raise RuntimeError(
+                f"calibração da conta {envio.get('ambiente')} não "
+                "configurada: calibrar a boleta na conta selecionada")
+        plano = {}
+        for conta in cfg.get("contas") or []:
+            if conta.get("id") == envio.get("conta_id_smc"):
+                plano = conta.get("plano_trading") or {}
+                break
+        max_contratos = (plano.get("max_contratos_b3")
+                         or plano.get("max_contratos") or None)
+        chave = (caminho, os.path.getmtime(caminho), max_contratos,
+                 envio.get("boleta_estrategia"))
+        if self._profit_boleta_executor is not None and \
+                self._profit_boleta_chave == chave:
+            return self._profit_boleta_executor
+        calib = _profit_boleta.CalibracaoBoleta.carregar(caminho)
+        if calib.ambiente != envio.get("ambiente"):
+            raise RuntimeError(
+                f"arquivo de calibração é {calib.ambiente}, mas o "
+                f"ambiente selecionado é {envio.get('ambiente')}")
+        if envio.get("boleta_estrategia"):
+            calib.estrategia_esperada = str(
+                envio.get("boleta_estrategia")).strip()
+        registro = envio.get("boleta_registro_path") or os.path.join(
+            os.path.dirname(CONFIG_FILE), "profit_boleta_ordens.jsonl")
+        executor = _profit_boleta.ExecutorBoleta(
+            calib, _profit_boleta.CapturadorProfitWin32(),
+            _profit_boleta.LeitorOCRPlataforma(),
+            _profit_boleta.ClicadorWin32(), registro_path=registro,
+            alerta=lambda m: self.log("🚫 " + m), log=self.log,
+            max_contratos=(int(max_contratos) if max_contratos else None))
+        self._profit_boleta_executor = executor
+        self._profit_boleta_chave = chave
+        return executor
+
+    def _profit_boleta_estado(self, cfg, ativo="WING27", quantidade=1,
+                              forcar=False):
+        """Conta calibrada conferida por imagem, Profit coberto incluído."""
+        if _profit_envio is None:
+            return None
+        envio = _profit_envio.normalizar_config_profit(cfg)
+        if envio.get("rota") != "boleta":
+            return None
+        cache = getattr(self, "_profit_boleta_estado_cache", None)
+        if cache and not forcar and time.time() - cache[0] < 30:
+            return cache[1]
+        try:
+            executor = self._profit_boleta_executor_ativo(cfg)
+            _ok, _motivos, estado = executor.conferir_conta(
+                ativo, int(quantidade))
+        except Exception as e:
+            estado = {"ok": False, "motivos": [str(e)],
+                      "ambiente": envio.get("ambiente")}
+        self._profit_boleta_estado_cache = (time.time(), estado)
+        return estado
+
+    def _profit_calibrar_boleta(self):
+        """Calibra a conta selecionada na tela, sem clicar em ordem.
+
+        Captura PrintWindow mesmo com o Profit atrás do SMC. Só minimizado
+        impede. Salva arquivo separado por ambiente e aponta a config.
+        """
+        if _profit_boleta is None or _profit_envio is None:
+            self.log("🚫 Módulo da boleta Profit não carregou.")
+            return
+        ambiente = self._profit_ambiente_var.get()
+        estrategia = self._profit_campos["boleta_estrategia"].get().strip()
+        try:
+            imagem = _profit_boleta.CapturadorProfitWin32()()
+            ref = _profit_boleta.REFERENCIA_1920X1032
+            x0, y0, x1, y1 = ref["painel"]
+            leitura = _profit_boleta.LeitorOCRPlataforma()(
+                imagem.recorte(x0, y0, x1, y1))
+            rotulo = str(leitura.conta_rotulo or "").strip()
+            if not rotulo:
+                raise RuntimeError(
+                    "rótulo da conta ilegível na boleta; deixe a boleta "
+                    "visível, sem minimizar, e calibre de novo")
+            classificado = _profit_boleta.classificar_conta(rotulo)
+            if classificado in ("simulador", "real") and \
+                    classificado != ambiente:
+                raise RuntimeError(
+                    f"boleta está em conta {classificado} ('{rotulo}'), "
+                    f"mas o ambiente selecionado é {ambiente}; selecione "
+                    "o ambiente da conta que está na tela")
+            calib = _profit_boleta.calibrar_referencia(
+                imagem, rotulo, ambiente,
+                estrategia_esperada=estrategia or leitura.estrategia,
+                origem="calibração na tela pelo SMC")
+            caminho = _profit_boleta.caminho_calibracao_conta(
+                os.path.dirname(CONFIG_FILE), ambiente)
+            calib.salvar(caminho)
+            campo = f"boleta_calibracao_{ambiente}_path"
+            self._profit_campos[campo].set(caminho)
+            self._profit_rota_var.set("boleta")
+            self._profit_boleta_executor = None
+            self._profit_boleta_estado_cache = None
+            self._profit_salvar_config()
+            self.log(
+                f"✅ Boleta Profit calibrada em {ambiente}: '{rotulo}', "
+                f"estratégia '{calib.estrategia_esperada or '-'}', arquivo "
+                f"{caminho}. Nenhuma ordem foi enviada.")
+        except Exception as e:
+            self.log(f"🚫 Calibração da boleta não saiu: {e}")
+
     def _profit_atualizar_status(self):
         if _profit_envio is None:
             self._profit_status_var.set(
                 "Profit: módulo de envio não carregou; botão inerte.")
             return []
         cfg = self._profit_cfg_migrada()
-        ligado, faltas = _profit_envio.botao_profit_ligado(cfg)
+        estado = self._profit_boleta_estado(cfg)
+        ligado, faltas = _profit_envio.botao_profit_ligado(
+            cfg, boleta_estado=estado)
         self.profit_auto_var.set(bool(ligado))
         if ligado:
-            ambiente = (cfg.get("profit_envio") or {}).get("ambiente")
-            texto = (f"Profit LIGADO em {ambiente}: sugestão da estação "
-                     "Profit envia pela ProfitDLL com bracket OCO nosso. "
-                     "Tradovate segue no botão dela.")
+            envio = _profit_envio.normalizar_config_profit(cfg)
+            rota = "boleta" if envio.get("rota") == "boleta" else "ProfitDLL"
+            texto = (f"Profit LIGADO em {envio.get('ambiente')} pela "
+                     f"{rota}: sugestão da estação Profit envia com "
+                     "bracket OCO. Tradovate segue no botão dela.")
         elif faltas:
             texto = ("Profit DESLIGADO. Para ligar falta: "
                      + "; ".join(faltas) + ".")
@@ -16712,14 +16875,17 @@ class SmcQuantApp(ctk.CTk):
             return
         cfg = self._profit_cfg_migrada()
         if self.profit_auto_var.get():
-            ok, faltas, novo = _profit_envio.tentar_ligar_profit(cfg)
+            estado = self._profit_boleta_estado(cfg, forcar=True)
+            ok, faltas, novo = _profit_envio.tentar_ligar_profit(
+                cfg, boleta_estado=estado)
             salvar_config({"profit_envio": novo["profit_envio"],
                            "envio_plataformas":
                                novo["envio_plataformas"]})
             if ok:
                 ambiente = novo["profit_envio"].get("ambiente")
+                rota = novo["profit_envio"].get("rota")
                 self.log(f"🎯 Envio automático Profit LIGADO "
-                         f"({ambiente}, ProfitDLL). Tradovate não mudou.")
+                         f"({ambiente}, {rota}). Tradovate não mudou.")
             else:
                 self.profit_auto_var.set(False)
                 self.log("🚫 Botão Profit NÃO ligou. Falta: "
@@ -16747,13 +16913,20 @@ class SmcQuantApp(ctk.CTk):
                 or 25)
             envio["timeout_callback_seg"] = float(
                 self._profit_campos["timeout_callback_seg"].get() or 15)
+            for chave in ("boleta_gain_ticks", "boleta_loss_ticks",
+                          "boleta_stop_offset_ticks"):
+                envio[chave] = int(float(
+                    self._profit_campos[chave].get() or 0))
         except ValueError:
             self.log("🚫 Configuração Profit não salva: broker, offset "
                      "e timeout precisam ser números.")
             return
         for chave in ("dll_path", "account_id", "sub_account_id",
-                      "corretora", "prova_simulador_registro"):
+                      "corretora", "prova_simulador_registro",
+                      "boleta_calibracao_simulador_path",
+                      "boleta_calibracao_real_path", "boleta_estrategia"):
             envio[chave] = self._profit_campos[chave].get().strip()
+        envio["rota"] = self._profit_rota_var.get()
         envio["ambiente"] = self._profit_ambiente_var.get()
         envio["tipo_entrada"] = self._profit_tipo_entrada_var.get()
         for chave, var in self._profit_checks.items():
@@ -16768,7 +16941,10 @@ class SmcQuantApp(ctk.CTk):
         envio["segredos_enc"] = segredos
         cfg["profit_envio"] = envio
         # salvar config que fecha portão desliga o botão na hora
-        ligado, faltas = _profit_envio.botao_profit_ligado(cfg)
+        estado = self._profit_boleta_estado(
+            cfg, forcar=bool(envio.get("habilitado")))
+        ligado, faltas = _profit_envio.botao_profit_ligado(
+            cfg, boleta_estado=estado)
         envio["habilitado"] = bool(ligado)
         botoes = dict(cfg.get("envio_plataformas") or {})
         botoes["profit"] = {"envio_automatico": bool(ligado)}
@@ -16829,19 +17005,24 @@ class SmcQuantApp(ctk.CTk):
 
     def _enviar_profit_automatico(self, sinal_id, acao, ativo,
                                   contratos, entry, stop, tp1, tp2):
-        """Despacha a sugestão da estação Profit pela ProfitDLL.
+        """Despacha a sugestão da estação Profit pela rota selecionada.
 
-        Roda em thread: conectar a DLL pode esperar callback de estado
-        e o ciclo de análise não pode travar nisso. Falha vira log e
-        aviso, nunca ordem pela Tradovate.
+        Roda em thread: conectar a DLL ou conferir a boleta por imagem pode
+        esperar, e o ciclo de análise não pode travar nisso. Falha vira log
+        e aviso, nunca ordem pela Tradovate.
         """
         def _trabalho():
             try:
-                gerenciador = self._profit_gerenciador_ativo()
-                if not gerenciador.transporte.pronto():
-                    gerenciador.conectar(timeout_seg=30)
                 cfg = self._profit_cfg_migrada()
                 envio = _profit_envio.normalizar_config_profit(cfg)
+                gerenciador = None
+                executor_boleta = None
+                if envio.get("rota") == "boleta":
+                    executor_boleta = self._profit_boleta_executor_ativo(cfg)
+                else:
+                    gerenciador = self._profit_gerenciador_ativo()
+                    if not gerenciador.transporte.pronto():
+                        gerenciador.conectar(timeout_seg=30)
                 lado = "compra" if acao == "BUY" else "venda"
                 # parciais como na Tradovate: metade TP1, resto TP2;
                 # sem parciais ou 1 contrato, alvo único no TP2/TP1.
@@ -16862,11 +17043,26 @@ class SmcQuantApp(ctk.CTk):
                         moeda="BRL",
                         ambiente=envio.get("ambiente") or "simulador",
                         id_interno=f"profit-{sinal_id}-{rotulo}")
-                    resultado = gerenciador.enviar_intencao(intencao)
-                    self.log(
-                        f"🎯 Profit {rotulo}: {resultado.status}, "
-                        f"LocalOrderID {resultado.local_order_id}, "
-                        f"{qtd} {ativo} alvo {alvo} stop {stop}.")
+                    if executor_boleta is not None:
+                        estado = self._profit_boleta_estado(
+                            cfg, ativo, qtd, forcar=True)
+                        resultado = _profit_envio.enviar_ordem_profit(
+                            cfg, None, intencao,
+                            executor_boleta=executor_boleta,
+                            boleta_estado=estado)
+                        entrada = resultado.get("entrada") or {}
+                        self.log(
+                            f"🎯 Profit boleta {rotulo}: "
+                            f"{entrada.get('status')}, conta "
+                            f"{entrada.get('conta_rotulo')}, {qtd} {ativo} "
+                            f"alvo {alvo} stop {stop}, bracket "
+                            f"{(resultado.get('bracket_estado') or {}).get('estado')}.")
+                    else:
+                        resultado = gerenciador.enviar_intencao(intencao)
+                        self.log(
+                            f"🎯 Profit {rotulo}: {resultado.status}, "
+                            f"LocalOrderID {resultado.local_order_id}, "
+                            f"{qtd} {ativo} alvo {alvo} stop {stop}.")
             except Exception as e:
                 self.log(f"🚫 Envio Profit não saiu: {e}. Nenhuma ordem "
                          "foi mandada pela Tradovate no lugar.")
@@ -20948,15 +21144,24 @@ class SmcQuantApp(ctk.CTk):
             if nome_janela:
                 hwnd = self._resolver_hwnd_corretora(nome_janela)
                 if hwnd:
-                    permite = carregar_config().get("restaurar_janela_minimizada", True)
-                    garantir_janela_renderizando(hwnd, permite)
+                    if plataforma.janela_minimizada(hwnd):
+                        self.log(
+                            "⚠️ Janela do gráfico minimizada: coberta eu "
+                            "capturo sem trazer para frente, minimizada o "
+                            "Windows não desenha. Restaure, pode ficar "
+                            "atrás do SMC.")
+                        return None
                     imagem = capturar_janela_em_segundo_plano(hwnd)
                     if imagem is None or imagem_esta_em_branco(imagem):
-                        recorte, sobreposto = capturar_via_recorte_de_tela(hwnd)
-                        imagem = None if sobreposto else recorte
-            if imagem is None or imagem_esta_em_branco(imagem):
+                        motivo = plataforma.porque_a_captura_falhou(
+                            hwnd, nome_janela)
+                        if motivo:
+                            self.log("⚠️ " + motivo)
+                        return None
+            if not nome_janela and (
+                    imagem is None or imagem_esta_em_branco(imagem)):
                 imagem = plataforma.capturar_tela_inteira()
-                nome_janela = nome_janela or "tela inteira"
+                nome_janela = "tela inteira"
             if imagem is None or imagem_esta_em_branco(imagem):
                 return None
             return salvar_ultimo_print(imagem, nome_janela or "tela inteira")
@@ -35588,9 +35793,14 @@ class SmcQuantApp(ctk.CTk):
                             _profit_ligado = False
                             _profit_faltas = []
                             if _eh_profit and _profit_envio is not None:
+                                _cfg_profit_ciclo = \
+                                    self._profit_cfg_migrada()
                                 _profit_ligado, _profit_faltas = \
                                     _profit_envio.botao_profit_ligado(
-                                        self._profit_cfg_migrada())
+                                        _cfg_profit_ciclo,
+                                        boleta_estado=(
+                                            self._profit_boleta_estado(
+                                                _cfg_profit_ciclo)))
                             _autonomo_profit = bool(
                                 _eh_profit and _profit_ligado
                                 and not _e_aumento
@@ -35654,7 +35864,7 @@ class SmcQuantApp(ctk.CTk):
                             if _autonomo_anuncio and _eh_profit:
                                 _bloco_execucao_wpp = (
                                     "🤖 *VAI EXECUTAR SOZINHA NO PROFIT* "
-                                    "(ProfitDLL, conta B3) — preparando o "
+                                    "(conta B3 calibrada) — preparando o "
                                     "envio, ainda nao enviada.\n"
                                     "Confirmo em seguida com o "
                                     "LocalOrderID. Para parar entradas "

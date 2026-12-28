@@ -1575,6 +1575,75 @@ def _png_para_pil(caminho):
         return None
 
 
+def janela_minimizada(handle):
+    """True só minimizada; coberta atrás de outra janela é capturável."""
+    if E_WINDOWS and PYWIN32_DISPONIVEL:
+        try:
+            return bool(win32gui.IsIconic(int(handle)))
+        except Exception:
+            return False
+    return False
+
+
+def imagem_parece_preta_com_icone(imagem_pil):
+    """Quadro preto com ícone claro: captura falhada, não é o gráfico."""
+    try:
+        cinza = imagem_pil.convert("L").resize((160, 90))
+        pixels = list(cinza.getdata())
+        if not pixels:
+            return False
+        pretos = sum(1 for v in pixels if v <= 12)
+        claros = sum(1 for v in pixels if v >= 80)
+        return (pretos / len(pixels) >= 0.82
+                and claros / len(pixels) <= 0.08)
+    except Exception:
+        return False
+
+
+def _capturar_janela_windows(handle):
+    """PrintWindow mesmo coberta, sem foco, sem restaurar, sem clicar.
+
+    Bitmap compatível com o DC da tela, flags 2, 0 e 3: rota provada com
+    o Profit atrás do SMC em 28/12/2026. Minimizada devolve None.
+    """
+    import win32ui
+    hwnd = int(handle)
+    if win32gui.IsIconic(hwnd):
+        return None
+    x0, y0, x1, y1 = win32gui.GetWindowRect(hwnd)
+    larg, alt = x1 - x0, y1 - y0
+    if larg <= 0 or alt <= 0:
+        return None
+    for flags in (2, 0, 3):
+        tela_dc = win32gui.GetDC(0)
+        mdc = win32ui.CreateDCFromHandle(tela_dc)
+        compativel = mdc.CreateCompatibleDC()
+        bitmap = win32ui.CreateBitmap()
+        try:
+            bitmap.CreateCompatibleBitmap(mdc, larg, alt)
+            compativel.SelectObject(bitmap)
+            if not ctypes.windll.user32.PrintWindow(
+                    hwnd, compativel.GetSafeHdc(), flags):
+                continue
+            info = bitmap.GetInfo()
+            dados = bitmap.GetBitmapBits(True)
+            imagem = Image.frombuffer(
+                "RGB", (info["bmWidth"], info["bmHeight"]), dados, "raw",
+                "BGRX", 0, 1).copy()
+            if imagem_parece_preta_com_icone(imagem):
+                continue
+            return imagem
+        finally:
+            try:
+                win32gui.DeleteObject(bitmap.GetHandle())
+            except Exception:
+                pass
+            compativel.DeleteDC()
+            mdc.DeleteDC()
+            win32gui.ReleaseDC(0, tela_dc)
+    return None
+
+
 def capturar_janela(handle):
     """Conteúdo da janela, SEM trazê-la para frente. Imagem PIL ou None.
 
@@ -1596,29 +1665,7 @@ def capturar_janela(handle):
         if not (PYWIN32_DISPONIVEL and PIL_DISPONIVEL):
             return None
         try:
-            import win32ui
-            left, top, right, bottom = win32gui.GetWindowRect(handle)
-            largura, altura = right - left, bottom - top
-            if largura <= 0 or altura <= 0:
-                return None
-            hwndDC = win32gui.GetWindowDC(handle)
-            mfcDC = win32ui.CreateDCFromHandle(hwndDC)
-            saveDC = mfcDC.CreateCompatibleDC()
-            bitmap = win32ui.CreateBitmap()
-            bitmap.CreateCompatibleBitmap(mfcDC, largura, altura)
-            saveDC.SelectObject(bitmap)
-            PW_RENDERFULLCONTENT = 0x00000002
-            resultado = ctypes.windll.user32.PrintWindow(
-                handle, saveDC.GetSafeHdc(), PW_RENDERFULLCONTENT)
-            info = bitmap.GetInfo()
-            bits = bitmap.GetBitmapBits(True)
-            imagem = Image.frombuffer(
-                "RGB", (info["bmWidth"], info["bmHeight"]), bits, "raw", "BGRX", 0, 1)
-            win32gui.DeleteObject(bitmap.GetHandle())
-            saveDC.DeleteDC()
-            mfcDC.DeleteDC()
-            win32gui.ReleaseDC(handle, hwndDC)
-            return imagem if resultado == 1 else None
+            return _capturar_janela_windows(handle)
         except Exception:
             return None
 
@@ -1801,6 +1848,21 @@ def porque_a_captura_falhou(handle, rotulo=""):
     if isinstance(handle, str) and handle.startswith(_PREFIXO_CDP):
         return ("A aba do Chrome não respondeu ao pedido de imagem. Feche e "
                 "reabra o Chrome de depuração pelo botão da aba Motor.")
+    if E_WINDOWS:
+        nome = f"'{rotulo}'" if rotulo else "essa janela"
+        try:
+            if janela_minimizada(handle):
+                return (f"{nome} está MINIMIZADA: janela coberta atrás do "
+                        "SMC eu capturo sem trazer para frente, mas "
+                        "minimizada o Windows não desenha. Restaure a "
+                        "janela, ela pode continuar atrás do SMC.")
+            if capturar_janela(handle) is None:
+                return (f"PrintWindow de {nome} não devolveu o conteúdo "
+                        "mesmo coberta. Não precisa trazer para frente; "
+                        "confira se não está minimizada.")
+        except Exception:
+            return ""
+        return ""
     if not E_MACOS:
         return ""
     _img, motivo = capturar_janela_macos(handle)

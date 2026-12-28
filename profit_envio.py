@@ -67,10 +67,16 @@ def config_padrao_profit():
     """Config editavel do Profit. Segredo so cifrado (*_enc), vazio."""
     return {
         "habilitado": False,
-        # "profitdll" (real/simulador via DLL) ou "boleta_simulador"
-        # (coordenada+imagem, SOMENTE simulador, ver profit_boleta.py).
+        # "profitdll" ou "boleta" (coordenada+imagem, conta selecionada
+        # e calibrada, Simulador ou XP real, ver profit_boleta.py).
         "rota": "profitdll",
-        "boleta_calibracao_path": "",
+        "boleta_calibracao_simulador_path": "",
+        "boleta_calibracao_real_path": "",
+        "boleta_calibracao_path": "",  # legado, só do ambiente gravado
+        "boleta_estrategia": "prova smc 100",
+        "boleta_gain_ticks": 100,
+        "boleta_loss_ticks": 100,
+        "boleta_stop_offset_ticks": 30,
         "boleta_registro_path": "",
         "ambiente": "simulador",
         "dll_path": "",
@@ -116,10 +122,24 @@ def normalizar_config_profit(cfg):
         envio["roteamento_confirmado"] = True
     envio["ambiente"] = ("real" if str(envio.get("ambiente")).lower()
                          == "real" else "simulador")
-    envio["rota"] = ("boleta_simulador"
-                     if str(envio.get("rota")).lower() == "boleta_simulador"
-                     else "profitdll")
+    rota = str(envio.get("rota") or "").strip().lower()
+    if rota == "boleta_simulador":  # nome antigo, de quando era só simulador
+        rota = "boleta"
+    envio["rota"] = rota if rota in ("profitdll", "boleta") else "profitdll"
     return envio
+
+
+def caminho_calibracao_boleta(cfg, ambiente=None):
+    """Calibração separada por conta; simulador nunca vira real."""
+    envio = normalizar_config_profit(cfg)
+    ambiente = str(ambiente or envio.get("ambiente") or "").strip().lower()
+    caminho = str(envio.get(f"boleta_calibracao_{ambiente}_path")
+                  or "").strip()
+    if caminho:
+        return caminho
+    if ambiente == str(envio.get("ambiente") or "").strip().lower():
+        return str(envio.get("boleta_calibracao_path") or "").strip()
+    return ""
 
 
 def _conta_b3_da_config(cfg):
@@ -144,11 +164,9 @@ def portoes_ligar_profit(cfg, plano_b3=None, dll_existe=None,
                          boleta_estado=None):
     """Portoes para LIGAR o botao Profit. Lista de dicts nome/ok/motivo.
 
-    Rota boleta_simulador: DLL/licença/roteamento não se aplicam, mas o
-    botão só liga com simulador conferido POR IMAGEM agora (boleta_estado
-    de profit_boleta.ExecutorBoletaSimulador.conferir_simulador), estação
-    ativa, margens/risco B3 não zerados e prova registrada. Ambiente real
-    na rota boleta nunca liga, sem exceção. Rota DLL: portões intactos.
+    Rota boleta, decisão de Josevan em 28/12/2026 sem trava de conta:
+    estação ativa, margens/risco B3 configurados por ele e conta calibrada
+    conferida por imagem, Simulador ou XP real. Rota DLL: portões intactos.
     """
     envio = normalizar_config_profit(cfg)
     plano = _plano_b3_da_config(cfg, plano_b3)
@@ -211,27 +229,35 @@ def portoes_ligar_profit(cfg, plano_b3=None, dll_existe=None,
         return {"nome": nome, "ok": not faltas,
                 "motivo": ok_texto if not faltas else "; ".join(faltas)}
 
-    if envio.get("rota") == "boleta_simulador":
-        faltas_sim = []
-        if envio.get("ambiente") != "simulador":
-            faltas_sim.append(
-                "rota boleta é só simulador: ambiente real bloqueia "
-                "sempre, sem exceção por config")
+    if envio.get("rota") == "boleta":
+        faltas_conta = []
+        caminho = caminho_calibracao_boleta(cfg)
+        if not caminho:
+            faltas_conta.append(
+                f"calibração da conta {envio.get('ambiente')} não "
+                "configurada: calibrar a boleta na conta selecionada")
+        elif not os.path.isfile(caminho):
+            faltas_conta.append(
+                f"arquivo de calibração da conta {envio.get('ambiente')} "
+                f"não encontrado: {caminho}")
         estado = boleta_estado or {}
         if isinstance(estado, bool):
             estado = {"ok": estado, "motivos": []}
         if not estado.get("ok"):
-            motivos = estado.get("motivos") or [
-                "simulador não conferido por imagem agora (captura "
-                "fresca da boleta ancorada com rótulo exato)"]
-            faltas_sim += list(motivos)
+            faltas_conta += list(estado.get("motivos") or [
+                "conta calibrada não conferida por imagem agora (captura "
+                "fresca da boleta ancorada com rótulo exato)"])
+        elif str(estado.get("ambiente") or "").lower() != \
+                str(envio.get("ambiente") or "").lower():
+            faltas_conta.append(
+                f"imagem conferiu conta {estado.get('ambiente')}, mas o "
+                f"ambiente selecionado é {envio.get('ambiente')}")
         return [
-            _portao("simulador conferido por imagem", faltas_sim,
-                    "boleta ancorada em Simulador conferida por imagem"),
+            _portao("conta calibrada conferida por imagem", faltas_conta,
+                    f"boleta ancorada em {envio.get('ambiente')} conferida "
+                    "por imagem"),
             _portao("conta B3 com margens e risco", faltas_risco,
                     "margem, risco, drawdown e máximo WIN configurados"),
-            _portao("prova em simulador registrada", faltas_prova,
-                    "ciclo completo em simulador registrado"),
             _portao("estação Profit ativa na conta B3", faltas_est,
                     "estação Profit ativa vinculada a conta B3"),
         ]
@@ -506,11 +532,6 @@ def validar_intencao(cfg, intencao):
             "(ex. WING27); agregador não roteia")
     elif not ativo.startswith(("WIN", "WDO", "IND", "DOL")):
         erros.append(f"ativo {ativo} fora do escopo B3 configurado")
-    if envio.get("rota") == "boleta_simulador" and (
-            intencao.ambiente != "simulador"
-            or envio.get("ambiente") != "simulador"):
-        erros.append("rota boleta é só simulador: ambiente real "
-                     "bloqueia sempre, sem exceção")
     if intencao.ambiente != envio.get("ambiente"):
         erros.append(
             f"ambiente divergente: intencao {intencao.ambiente}, "
@@ -1118,8 +1139,8 @@ def enviar_ordem_profit(cfg, plano_b3, intencao, transporte=None,
                         registro_path=None, log=None, dll_existe=None,
                         executor_boleta=None, boleta_estado=None):
     envio = normalizar_config_profit(cfg)
-    if envio.get("rota") == "boleta_simulador":
-        # Rota alternativa à DLL, somente simulador. O executor reconfere
+    if envio.get("rota") == "boleta":
+        # Rota alternativa à DLL, conta calibrada. O executor reconfere
         # a boleta por imagem imediatamente antes do único clique.
         if executor_boleta is None:
             raise EnvioProfitDesligado(
@@ -1127,9 +1148,14 @@ def enviar_ordem_profit(cfg, plano_b3, intencao, transporte=None,
                 "capturador, leitor OCR e clicador injetáveis): nenhum "
                 "clique sem conferência por imagem.")
         if boleta_estado is None:
-            ok, motivos = executor_boleta.conferir_simulador(
-                intencao.ativo, int(intencao.quantidade))
-            boleta_estado = {"ok": ok, "motivos": motivos}
+            if hasattr(executor_boleta, "conferir_conta"):
+                _ok, _motivos, boleta_estado = \
+                    executor_boleta.conferir_conta(
+                        intencao.ativo, int(intencao.quantidade))
+            else:
+                ok, motivos = executor_boleta.conferir_simulador(
+                    intencao.ativo, int(intencao.quantidade))
+                boleta_estado = {"ok": ok, "motivos": motivos}
         ligado, faltas = pode_enviar_profit(
             cfg, plano_b3, dll_existe, boleta_estado)
         if not ligado:
