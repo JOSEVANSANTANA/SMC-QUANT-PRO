@@ -79,6 +79,15 @@ except Exception:
     _intencao_estado = None
 
 try:
+    import estacoes as _estacoes
+    import profit_envio as _profit_envio
+except Exception:
+    _estacoes = None
+    _profit_envio = None
+# Contexto imutável da estação do ciclo atual (multi-conta 28/12).
+_CONTEXTO_CICLO_ATUAL = None
+
+try:
     import atr_persistencia as _atr_persist
 except Exception:
     _atr_persist = None
@@ -1235,6 +1244,13 @@ PLANO_PADRAO = {
     "multi_contas": 1,
     "parar_na_meta_diaria": True,
     "participar_multicontas": True,
+    # Conta B3/Profit (28/12): Josevan configura; zero = não dimensiona.
+    "capital_referencia": 0,
+    "margem_por_contrato": 0,
+    "risco_max_reais": 0,
+    "custo_por_contrato": 0,
+    "max_contratos_b3": 0,
+    "envio_profit_habilitado": False,
 }
 
 def dias_meta_do_plano(plano=None):
@@ -1437,7 +1453,22 @@ def carregar_contas():
     cfg = carregar_config()
     contas = cfg.get("contas")
     if isinstance(contas, list) and contas:
-        return [c for c in contas if isinstance(c, dict) and c.get("id")]
+        contas = [c for c in contas if isinstance(c, dict) and c.get("id")]
+        if _estacoes is not None:
+            try:
+                migrada = _estacoes.migrar_config(cfg)
+                if (migrada.get("contas") != cfg.get("contas")
+                        or migrada.get("estacoes") != cfg.get("estacoes")
+                        or migrada.get("profit_envio") != cfg.get("profit_envio")):
+                    salvar_config({
+                        "contas": migrada["contas"],
+                        "estacoes": migrada["estacoes"],
+                        "profit_envio": migrada["profit_envio"],
+                    })
+                    contas = migrada["contas"]
+            except Exception as e:
+                print(f"migração multi-conta não aplicada: {e}")
+        return contas
     if not cfg and os.path.exists(CONFIG_FILE) and os.path.getsize(CONFIG_FILE) > 2:
         # Arquivo existe mas nao leu (escrita externa parcial, por
         # exemplo). Migrar aqui apagava todas as contas e criava
@@ -1605,6 +1636,26 @@ def _conta_do_registro(reg):
 
 def _e_da_conta_ativa(reg):
     return _conta_do_registro(reg) == conta_ativa_id()
+
+def contexto_estacao_da_janela(titulo_janela):
+    """Contexto imutável da estação vinculada à janela, ou None (legado)."""
+    if _estacoes is None:
+        return None
+    try:
+        return _estacoes.contexto_da_estacao(carregar_config(), titulo_janela)
+    except Exception:
+        return None
+
+def plano_da_estacao(ctx):
+    plano = dict(PLANO_PADRAO)
+    plano.update((ctx.plano if ctx else {}) or {})
+    return plano
+
+def carimbar_registro_estacao(registro, ctx=None):
+    ctx = ctx or _CONTEXTO_CICLO_ATUAL
+    if _estacoes is not None and ctx is not None:
+        return _estacoes.carimbar(registro, ctx)
+    return registro
 
 # --------------------------------------------------------------------
 # CRIPTOGRAFIA DA API KEY VIA WINDOWS DPAPI
@@ -3727,7 +3778,7 @@ DICAS_PLATAFORMA = {
               "O ticker fica no topo da janela do gráfico e o preço na escala à direita. "
               "Se houver SuperDOM ou Livro de Ofertas: observe escoras de liquidez e ordens passivas. "
               "Se houver Times & Trades / Volume at Price: leia as agressões e saldo delta. "
-              "O separador decimal no Brasil é VÍRGULA e o milhar é PONTO (ex.: 137.500 significa 137500 pts; 5.420,50 significa 5420.50).",
+              "O separador decimal no Brasil é VÍRGULA e o milhar é PONTO (ex.: 137.500 significa 137500 pts; 5.420,50 significa 5420.50). " + (_estacoes.LEGENDA_PROFIT_MEU_OPERADOR if _estacoes is not None else ""),
     "ninjatrader": "A plataforma é o NINJATRADER. O ticker fica na barra de título "
                    "do gráfico e o preço na escala à direita. Se houver Footprint Chart / SuperDOM, "
                    "analise os clusters de volume por nível e o delta de agressão. Decimal com PONTO.",
@@ -4714,6 +4765,27 @@ def dimensionar_pelo_plano(entry, stop, ativo, plano=None, restante_dia=None,
     Sem perfil, comportamento anterior preservado.
     """
     plano = plano if plano is not None else plano_da_conta_ativa()
+    _ctx_dim = _CONTEXTO_CICLO_ATUAL
+    if _estacoes is not None and _ctx_dim is not None:
+        _ok_dim, _mot_dim = _estacoes.pode_dimensionar(
+            _ctx_dim, ativo, exigir_identidade=False)
+        if not _ok_dim:
+            _vpp_dim = valor_por_ponto_do_ativo(ativo)
+            return {"contratos": 0, "risco_usd": 0, "orcamento_usd": 0,
+                    "risco_real_usd": 0, "risco_por_contrato": 0,
+                    "valor_por_ponto": _vpp_dim, "pontos_risco": 0,
+                    "ticks_risco": None, "motivo_limite": _mot_dim,
+                    "estacao_id": _ctx_dim.estacao_id,
+                    "conta_id": _ctx_dim.conta_id, "moeda": _ctx_dim.moeda}
+        # Plano é sempre o da conta da estação, nunca o da conta ativa global.
+        plano = plano_da_estacao(_ctx_dim)
+        if _ctx_dim.plataforma == "profit":
+            plano["max_contratos"] = int(
+                plano.get("max_contratos_b3") or plano.get("max_contratos") or 0)
+            if plano.get("risco_max_reais"):
+                risco_usd_override = min(
+                    float(plano["risco_max_reais"]),
+                    float(risco_usd_override)) if risco_usd_override else float(plano["risco_max_reais"])
     try:
         _tetos_fn, _folego_fn, _fator_fn = tetos_do_perfil, folego_real, fator_volatilidade
     except NameError:
@@ -5328,7 +5400,7 @@ def abrir_posicao(origem, direcao, ativo, entry, stop, tp1, tp2, contratos, stat
     lista = carregar_posicoes()
     pos = {
         "id": _novo_id_posicao(lista),
-        "conta_id": conta_id or conta_ativa_id(),   # a posição pertence à conta selecionada
+        "conta_id": conta_id or (_CONTEXTO_CICLO_ATUAL.conta_id if _CONTEXTO_CICLO_ATUAL else conta_ativa_id()),
         # "ROBO" (acatou sugestão), "MANUAL" (diário) ou "PLATAFORMA" (detectada
         # automaticamente na corretora)
         "origem": origem,
@@ -9737,9 +9809,10 @@ def registrar_novo_sinal_log(direcao, entry, stop, tp1, tp2, ativo="DESCONHECIDO
     novo_id = int(time.time() * 1000)
     while novo_id in usados:
         novo_id += 1
-    lista.append({
+    _ctx_sinal = _CONTEXTO_CICLO_ATUAL
+    _registro_sinal = {
         "id": novo_id,
-        "conta_id": conta_ativa_id(),   # sugestão dimensionada para esta conta
+        "conta_id": (_ctx_sinal.conta_id if _ctx_sinal else conta_ativa_id()),
         "data_hora": time.strftime('%d/%m/%Y %H:%M:%S'),
         "direcao": direcao,
         "ativo": ativo,
@@ -9755,7 +9828,8 @@ def registrar_novo_sinal_log(direcao, entry, stop, tp1, tp2, ativo="DESCONHECIDO
         "versao_app": VERSAO_ATUAL,
         "snapshot_parametros": snapshot_parametros,
         "rr": rr,
-    })
+    }
+    lista.append(carimbar_registro_estacao(_registro_sinal, _ctx_sinal))
     salvar_sinais_log(lista)
     return novo_id
 
@@ -16277,6 +16351,8 @@ class SmcQuantApp(ctk.CTk):
         self.tabview.add("📊 Plano de Trading")
         self.tabview.add("🐯 TIGER")
         self.tabview.add("🎛️ Configurações")
+        self.tabview.add("🧭 Estações")
+        self.tabview.add("🏦 Contas")
         tab_motor = self.tabview.tab("⚙️ Motor & WhatsApp")
         tab_plano = self.tabview.tab("📊 Plano de Trading")
         tab_ia = self.tabview.tab("🐯 TIGER")
@@ -16285,6 +16361,11 @@ class SmcQuantApp(ctk.CTk):
         self._montar_tab_motor(tab_motor, config_atual, tab_cfg)
         self._montar_tab_plano(tab_plano)
         self._montar_tab_ia(tab_ia)
+        try:
+            self._montar_tab_estacoes(self.tabview.tab("🧭 Estações"))
+            self._montar_tab_contas_multi(self.tabview.tab("🏦 Contas"))
+        except Exception as e:
+            self.log(f"Abas Estações/Contas não montaram: {e}")
 
         # DIAGNÓSTICO DE PLATAFORMA no arranque. No Mac isto responde de cara
         # as duas perguntas que quebram a instalação: a permissão de Gravação
@@ -16387,6 +16468,112 @@ class SmcQuantApp(ctk.CTk):
         """Parciais ligadas? Padrão ligado, como sempre foi."""
         return bool(self._tradovate_preferencia(
             "enviar_duas_ordens_parciais", True))
+
+    def _montar_tab_estacoes(self, master):
+        """Aba Estações: janela monitorada vinculada a uma conta."""
+        frame = ctk.CTkScrollableFrame(master)
+        frame.pack(fill="both", expand=True)
+        ctk.CTkLabel(frame, text="ESTAÇÕES DE ANÁLISE",
+                     font=ctk.CTkFont(size=16, weight="bold")).pack(pady=8)
+        ctk.CTkLabel(frame, wraplength=620, justify="left", text=(
+            "Cada janela é uma estação vinculada a UMA conta. "
+            "Profit só aceita conta Profit/B3 e entra somente análise; "
+            "Tradovate só aceita conta Tradovate/Apex. Troca vale do "
+            "próximo ciclo e é recusada com pendência.")).pack(padx=10, pady=4)
+        self._frame_estacoes = frame
+        self._recarregar_estacoes_ui()
+
+    def _recarregar_estacoes_ui(self):
+        frame = getattr(self, "_frame_estacoes", None)
+        if frame is None or _estacoes is None:
+            return
+        for filho in list(frame.winfo_children())[2:]:
+            filho.destroy()
+        cfg = _estacoes.migrar_config(carregar_config())
+        contas = cfg.get("contas") or []
+        for est in cfg.get("estacoes") or []:
+            linha = ctk.CTkFrame(frame)
+            linha.pack(fill="x", padx=10, pady=6)
+            compativeis = [c for c in contas
+                           if c.get("plataforma") == est.get("plataforma")]
+            nomes = [f"{c.get('nome')} ({c.get('moeda')})"
+                     for c in compativeis] or ["sem conta compatível"]
+            atual = next((f"{c.get('nome')} ({c.get('moeda')})"
+                          for c in compativeis
+                          if c.get("id") == est.get("conta_id")), nomes[0])
+            ctk.CTkLabel(linha, wraplength=600, justify="left", text=(
+                f"{est.get('titulo_janela')}\n"
+                f"Plataforma: {est.get('plataforma')} · Execução: "
+                f"{est.get('execucao')} · Ativo esperado: "
+                f"{est.get('ativo_esperado') or '-'}")).pack(
+                    anchor="w", padx=8, pady=4)
+            var_conta = tk.StringVar(value=atual)
+            def _trocar(rotulo, est=est, compativeis=compativeis):
+                conta = next((c for c in compativeis
+                              if f"{c.get('nome')} ({c.get('moeda')})" == rotulo), None)
+                if not conta:
+                    return
+                pend = sum(1 for p in carregar_posicoes()
+                           if p.get("estacao_id") == est.get("id")
+                           and p.get("status") in ("ABERTA", "PENDENTE"))
+                novo, ok, motivo = _estacoes.trocar_conta_estacao(
+                    carregar_config(), est.get("id"), conta.get("id"),
+                    pendencias=pend)
+                if ok:
+                    salvar_config({"estacoes": novo["estacoes"]})
+                self.log(("🧭 " if ok else "🚫 ") + motivo)
+                self._recarregar_estacoes_ui()
+            ctk.CTkOptionMenu(linha, variable=var_conta, values=nomes,
+                              command=_trocar).pack(anchor="w", padx=8, pady=4)
+            var_ativa = tk.BooleanVar(value=bool(est.get("ativa")))
+            def _ativar(est=est, var_ativa=var_ativa):
+                cfg2 = _estacoes.migrar_config(carregar_config())
+                for e2 in cfg2["estacoes"]:
+                    if e2.get("id") == est.get("id"):
+                        e2["ativa"] = bool(var_ativa.get())
+                        if e2["ativa"]:
+                            e2.pop("motivo_inativa", None)
+                salvar_config({"estacoes": cfg2["estacoes"]})
+                self.log(f"🧭 Estação {est.get('id')} "
+                         f"{'ativada' if var_ativa.get() else 'desativada'}.")
+            ctk.CTkCheckBox(linha, text="Estação ativa", variable=var_ativa,
+                            command=_ativar).pack(anchor="w", padx=8, pady=4)
+
+    def _montar_tab_contas_multi(self, master):
+        """Aba Contas: plataforma, moeda, sessão e plano por conta."""
+        frame = ctk.CTkScrollableFrame(master)
+        frame.pack(fill="both", expand=True)
+        ctk.CTkLabel(frame, text="CONTAS POR PLATAFORMA",
+                     font=ctk.CTkFont(size=16, weight="bold")).pack(pady=8)
+        if _estacoes is None:
+            return
+        cfg = _estacoes.migrar_config(carregar_config())
+        estacoes = cfg.get("estacoes") or []
+        for conta in cfg.get("contas") or []:
+            plano = conta.get("plano_trading") or {}
+            vinculadas = [e.get("id") for e in estacoes
+                          if e.get("conta_id") == conta.get("id")]
+            sessao = conta.get("sessao") or {}
+            texto = (
+                f"{conta.get('nome')} · {conta.get('plataforma')} · "
+                f"{conta.get('moeda')} · sessão {sessao.get('inicio')}-"
+                f"{sessao.get('fim')}\n"
+                f"Capital/margem: {plano.get('margem') or plano.get('capital_referencia') or 0} · "
+                f"Risco %: {plano.get('risco_pct') or 0} · "
+                f"Meta: {plano.get('meta_alvo') or 0} · "
+                f"Drawdown dia: {plano.get('drawdown_maximo') or 0} · "
+                f"Máx contratos: {plano.get('max_contratos_b3') or plano.get('max_contratos') or 0} · "
+                f"Máx operações: {plano.get('max_operacoes_dia') or 0}\n"
+                f"Estações vinculadas: {', '.join(vinculadas) or 'nenhuma'}")
+            if conta.get("plataforma") == "profit":
+                texto += ("\nConta B3 em reais: configure capital/margem, "
+                          "risco, meta, drawdown, máximo WIN, operações e "
+                          "custo por contrato na aba Plano de Trading com "
+                          "esta conta selecionada. Zero = não dimensiona. "
+                          "Envio Profit desligado até licença ProfitDLL, "
+                          "roteamento XP, prova em simulador e seu aval.")
+            ctk.CTkLabel(frame, text=texto, wraplength=620,
+                         justify="left").pack(anchor="w", padx=10, pady=8)
 
     # ------------------------------------------------------------------
     # ABA 1: MOTOR / WHATSAPP / SETUP
@@ -32338,7 +32525,23 @@ class SmcQuantApp(ctk.CTk):
                     # corretora (leitura de posições e envio de ordem): ler
                     # posição da Tradovate enquanto se analisa o gráfico do
                     # Profit misturaria dois mundos diferentes.
-                    janela_principal = (_idx_janela == 0)
+                    _ctx_estacao = contexto_estacao_da_janela(nome_janela)
+                    global _CONTEXTO_CICLO_ATUAL
+                    _CONTEXTO_CICLO_ATUAL = _ctx_estacao
+                    if _ctx_estacao is not None:
+                        self.plataforma_atual = _ctx_estacao.plataforma
+                        if not _ctx_estacao.ativa:
+                            self.log(f"🧭 Estação {_ctx_estacao.estacao_id} inativa; janela pulada.")
+                            continue
+                        if not _ctx_estacao.em_sessao:
+                            self.log(f"🌙 {_ctx_estacao.prefixo_alerta()} fora de sessão; janela pulada.")
+                            continue
+                        self.log(f"🧭 {_ctx_estacao.prefixo_alerta()} · estação {_ctx_estacao.estacao_id} · { _ctx_estacao.execucao}")
+                    janela_principal = (_idx_janela == 0 and (
+                        _ctx_estacao is None or (
+                            _ctx_estacao.plataforma == "tradovate"
+                            and _ctx_estacao.conta_id == conta_ativa_id()
+                            and not _ctx_estacao.somente_analise)))
                     est = estados_janela.setdefault(nome_janela, novo_estado_janela())
                     sinal_ativo = est["sinal_ativo"]
                     hash_captura_anterior = est["hash_captura_anterior"]
@@ -32760,7 +32963,9 @@ class SmcQuantApp(ctk.CTk):
                                if self._tem_fluxo_medido() else "")
                             + f"ÚLTIMO ESTADO DO LEDGER:\n{ledger_text_memory}\n"
                             f"CONTEXTO DA TELA: {DICAS_PLATAFORMA.get(self.plataforma_atual, DICAS_PLATAFORMA['outra'])}\n"
-                            f"{contexto_meta}"
+                            + (f"ESTAÇÃO: {_CONTEXTO_CICLO_ATUAL.prefixo_alerta()} · ativo esperado {_CONTEXTO_CICLO_ATUAL.ativo_esperado} · execução {_CONTEXTO_CICLO_ATUAL.execucao}. Declare a conta selecionada lida na tela.\n"
+                               if _CONTEXTO_CICLO_ATUAL is not None else "")
+                            + f"{contexto_meta}"
                             f"{bloco_licoes_prompt()}"
                             "REGRA DE OURO ANTI-CONTRADIÇÃO E ANTI-FACAS CAINDO:\n"
                             "- NUNCA retorne action='BUY' se o seu market_analysis descreve 'entrada curta', 'venda', "
@@ -34755,8 +34960,11 @@ class SmcQuantApp(ctk.CTk):
                             # Dimensionamento de posição com base no Plano da Mesa
                             # (Margem, Risco%, Drawdown) e no valor por ponto do
                             # ativo identificado no gráfico, na CONTA SELECIONADA.
-                            plano, _folego_lido = \
-                                self._plano_com_folego_lido()
+                            if _CONTEXTO_CICLO_ATUAL is not None and _CONTEXTO_CICLO_ATUAL.somente_analise:
+                                plano, _folego_lido = plano_da_estacao(_CONTEXTO_CICLO_ATUAL), None
+                            else:
+                                plano, _folego_lido = \
+                                    self._plano_com_folego_lido()
                             _atr_dim = (atr_do_gatilho(
                                 getattr(self, "_atr_por_ativo_tf", None),
                                 raiz_do_contrato(ativo) or str(ativo).upper(),
@@ -34765,7 +34973,9 @@ class SmcQuantApp(ctk.CTk):
                                 sinal_ativo["entry"], sinal_ativo["stop"], ativo, plano,
                                 atr_pts=_atr_dim,
                                 atr_referencia_pts=plano.get("atr_referencia_pts"),
-                                apenas_sugestao=modo_execucao_e_sugestao(plano))
+                                apenas_sugestao=(modo_execucao_e_sugestao(plano)
+                                    or bool(_CONTEXTO_CICLO_ATUAL is not None
+                                            and _CONTEXTO_CICLO_ATUAL.somente_analise)))
 
                             # R:R do relatório é SEMPRE calculado dos preços reais (nunca
                             # vem do texto da IA), e agora do ALVO QUE DE FATO APROVOU.
@@ -34958,7 +35168,8 @@ class SmcQuantApp(ctk.CTk):
                             _fuga_virada = bool(_virada_recente) and (
                                 probabilidade >= PROB_MINIMA_FUGA_VIRADA
                                 and rr_sinal >= RR_MINIMO_FUGA_VIRADA)
-                            _autonomo = self._modo_autonomo() and not _e_aumento and (not _virada_recente or _fuga_virada)
+                            _autonomo = (self._modo_autonomo() and not _e_aumento and (not _virada_recente or _fuga_virada)
+                                        and not (_CONTEXTO_CICLO_ATUAL is not None and _CONTEXTO_CICLO_ATUAL.somente_analise))
                             # ANUNCIO HONESTO (23/12 22:47): card dizia
                             # EXECUTANDO com 2 ctr e o gate do envio barrou
                             # no sizing recalculado. Agora o gate roda ANTES
@@ -35038,7 +35249,8 @@ class SmcQuantApp(ctk.CTk):
                                     "stop e alvo) na plataforma, ou *NÃO ACATAR* para dispensar.\n\n")
                             mensagem_wpp = (
                                 f"📘 *Estudo de Cenário — {ativo} · {_tf_rotulo}*\n"
-                                f"🕐 {time.strftime('%d/%m/%Y %H:%M:%S')}\n"
+                                + (f"🧭 {_CONTEXTO_CICLO_ATUAL.prefixo_alerta()}\n" if _CONTEXTO_CICLO_ATUAL is not None else "")
+                                + f"🕐 {time.strftime('%d/%m/%Y %H:%M:%S')}\n"
                                 f"Viés: *{'Alta (compradora)' if acao == 'BUY' else 'Baixa (vendedora)'}*\n"
                                 f"Confiança: *{confianca}%*  |  Probabilidade: *{probabilidade}%*\n\n"
                                 f"Região de interesse: {sinal_ativo['entry']}\n"

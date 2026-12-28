@@ -1,0 +1,425 @@
+"""Estações de análise multi-conta do SMC Quant Pro (28/12/2026).
+
+Uma janela monitorada é uma estação vinculada a UMA conta. Cada ciclo
+carrega um contexto imutável (estação, plataforma, conta, moeda, sessão,
+plano congelado) e toda sugestão/diário/alerta/aprendizado nasce carimbado
+com esse contexto. Análise de uma estação nunca dimensiona, registra ou
+executa em outra conta: divergência vira estudo e aviso, nunca troca de
+conta automática.
+
+Módulo puro, sem interface e sem envio de ordem, para ser testável.
+"""
+from __future__ import annotations
+
+import copy
+import datetime
+import re
+import unicodedata
+from dataclasses import dataclass, field
+
+MOEDA_POR_PREFIXO = {
+    "WIN": "BRL", "WDO": "BRL", "IND": "BRL", "DOL": "BRL",
+    "PETR": "BRL", "VALE": "BRL", "ITUB": "BRL", "BBDC": "BRL",
+    "MES": "USD", "ES": "USD", "MNQ": "USD", "NQ": "USD",
+    "MYM": "USD", "YM": "USD", "M2K": "USD", "RTY": "USD",
+    "MGC": "USD", "GC": "USD", "MCL": "USD", "CL": "USD",
+}
+
+SESSAO_B3 = {"inicio": "09:00", "fim": "18:00", "fuso": "America/Sao_Paulo"}
+SESSAO_APEX_PADRAO = {"inicio": "19:55", "fim": "17:00",
+                      "fuso": "America/Sao_Paulo"}
+
+# Campos que Josevan configura na conta B3. Zero = não configurado =
+# não dimensiona. Nenhum valor é inventado como se fosse dele.
+CAMPOS_PLANO_B3 = {
+    "capital_referencia": 0,
+    "margem_por_contrato": 0,
+    "risco_max_reais": 0,
+    "custo_por_contrato": 0,
+    "max_contratos_b3": 0,
+    "envio_profit_habilitado": False,
+}
+
+
+def _norm(texto):
+    t = unicodedata.normalize("NFKD", str(texto or ""))
+    return "".join(c for c in t if not unicodedata.combining(c)).lower()
+
+
+def moeda_do_ativo(ativo):
+    simbolo = re.sub(r"[^A-Z]", "", str(ativo or "").upper())
+    for prefixo in sorted(MOEDA_POR_PREFIXO, key=len, reverse=True):
+        if simbolo.startswith(prefixo):
+            return MOEDA_POR_PREFIXO[prefixo]
+    return None
+
+
+def detectar_plataforma(titulo):
+    t = _norm(titulo)
+    if "tradovate" in t:
+        return "tradovate"
+    if "profit" in t or "nelogica" in t:
+        return "profit"
+    if "tradingview" in t or "trading view" in t:
+        return "tradingview"
+    return "outra"
+
+
+def conta_b3_padrao():
+    """Conta B3 editável, segura: sem capital/risco, somente análise."""
+    plano = {
+        "margem": 0, "meta_alvo": 0, "drawdown_maximo": 0,
+        "risco_pct": 0, "risco_max_pct": 0, "max_contratos": 0,
+        "max_operacoes_dia": 0, "max_stops_seguidos": 2,
+        "cooldown_stop_min": 30, "modo_execucao": "sugestao",
+        "perfil_apex": None,
+    }
+    plano.update(copy.deepcopy(CAMPOS_PLANO_B3))
+    return {
+        "id": "conta_b3_profit",
+        "nome": "B3 Profit (configurar)",
+        "plataforma": "profit",
+        "moeda": "BRL",
+        "sessao": dict(SESSAO_B3),
+        "identidade_tela": {"final_conta": None,
+                            "rotulo_esperado": "Simulador"},
+        "plano_trading": plano,
+    }
+
+
+def normalizar_conta(conta, sessao_padrao=None):
+    c = copy.deepcopy(conta or {})
+    plataforma = c.get("plataforma") or "tradovate"
+    c["plataforma"] = plataforma
+    c.setdefault("moeda", "BRL" if plataforma == "profit" else "USD")
+    if not isinstance(c.get("sessao"), dict):
+        c["sessao"] = dict(SESSAO_B3 if plataforma == "profit"
+                           else (sessao_padrao or SESSAO_APEX_PADRAO))
+    if not isinstance(c.get("identidade_tela"), dict):
+        plano = c.get("plano_trading") or {}
+        c["identidade_tela"] = {
+            "final_conta": plano.get("conta_plataforma_final"),
+            "rotulo_esperado": "Simulador" if plataforma == "profit" else None,
+        }
+    plano = dict(c.get("plano_trading") or {})
+    if plataforma == "profit":
+        for chave, valor in CAMPOS_PLANO_B3.items():
+            plano.setdefault(chave, copy.deepcopy(valor))
+    c["plano_trading"] = plano
+    return c
+
+
+def _id_estacao(titulo, existentes):
+    base = "est_" + re.sub(r"[^a-z0-9]+", "_", _norm(titulo)).strip("_")[:48]
+    base = base or "est_janela"
+    candidato, n = base, 2
+    while candidato in existentes:
+        candidato = f"{base}_{n}"
+        n += 1
+    return candidato
+
+
+def normalizar_estacao(estacao, contas_por_id, existentes=()):
+    e = copy.deepcopy(estacao or {})
+    titulo = str(e.get("titulo_janela") or "").strip()
+    plataforma = e.get("plataforma") or detectar_plataforma(titulo)
+    e["titulo_janela"] = titulo
+    e["plataforma"] = plataforma
+    e.setdefault("padrao_titulo", "ProfitPro" if plataforma == "profit"
+                 else titulo)
+    e.setdefault("id", _id_estacao(titulo, set(existentes)))
+    e.setdefault("ativo_esperado",
+                 "WING27" if plataforma == "profit" else None)
+    # Capacidade, não preferência: Profit não tem rota de envio nesta etapa.
+    e["execucao"] = ("automatica_cdp" if plataforma == "tradovate"
+                     else "somente_analise")
+    e.setdefault("ativa", True)
+    conta = contas_por_id.get(e.get("conta_id"))
+    e["vinculo_valido"] = bool(conta) and conta.get("plataforma") == plataforma
+    if not e["vinculo_valido"]:
+        e["ativa"] = False
+        e["motivo_inativa"] = (
+            "conta inexistente ou de outra plataforma; vínculo recusado")
+    return e
+
+
+def migrar_config(cfg):
+    """Migração idempotente. Preserva contas/planos e janelas legadas.
+
+    Contas existentes viram Tradovate/USD com a sessão global atual.
+    Janelas monitoradas viram estações da conta ativa. Nasce a conta B3
+    editável e uma estação Profit inativa se ainda não houver, para
+    Josevan vincular/ativar na aba Estações. Nada é ativado sozinho.
+    """
+    novo = copy.deepcopy(cfg or {})
+    sessao_global = {
+        "inicio": str(novo.get("hora_inicio") or "19:55"),
+        "fim": str(novo.get("hora_fim") or "17:00"),
+        "fuso": "America/Sao_Paulo",
+    }
+    contas = [normalizar_conta(c, sessao_global)
+              for c in (novo.get("contas") or []) if isinstance(c, dict)]
+    if not any(c.get("id") == "conta_b3_profit" for c in contas):
+        contas.append(conta_b3_padrao())
+    novo["contas"] = contas
+    por_id = {c["id"]: c for c in contas if c.get("id")}
+    conta_ativa = novo.get("conta_ativa")
+    if conta_ativa not in por_id:
+        conta_ativa = next((c["id"] for c in contas
+                            if c.get("plataforma") == "tradovate"),
+                           contas[0]["id"] if contas else None)
+        novo["conta_ativa"] = conta_ativa
+
+    estacoes_brutas = novo.get("estacoes")
+    if not isinstance(estacoes_brutas, list) or not estacoes_brutas:
+        estacoes_brutas = []
+        for titulo in (novo.get("janelas_monitoradas") or []):
+            titulo = str(titulo or "").strip()
+            if not titulo or _norm(titulo) in ("configuracoes", "configurações"):
+                continue
+            plataforma = detectar_plataforma(titulo)
+            conta_id = ("conta_b3_profit" if plataforma == "profit"
+                        else conta_ativa)
+            estacoes_brutas.append({
+                "titulo_janela": titulo, "plataforma": plataforma,
+                "conta_id": conta_id, "ativa": plataforma == "tradovate",
+            })
+    ids = set()
+    estacoes = []
+    for bruta in estacoes_brutas:
+        e = normalizar_estacao(bruta, por_id, ids)
+        ids.add(e["id"])
+        estacoes.append(e)
+    if not any(e.get("plataforma") == "profit" for e in estacoes):
+        e = normalizar_estacao({
+            "id": "est_profit_win",
+            "titulo_janela": "ProfitPro - Registrado",
+            "padrao_titulo": "ProfitPro",
+            "plataforma": "profit",
+            "conta_id": "conta_b3_profit",
+            "ativo_esperado": "WING27",
+            "ativa": False,
+        }, por_id, ids)
+        e["motivo_inativa"] = "aguardando Josevan ativar na aba Estações"
+        estacoes.append(e)
+    novo["estacoes"] = estacoes
+    novo.setdefault("profit_envio", {
+        "habilitado": False, "rota": "profitdll", "modo": "observacao",
+        "licenca_confirmada": False, "roteamento_xp_confirmado": False,
+        "prova_simulador_ok": False,
+    })
+    return novo
+
+
+def validar_vinculo(estacao, conta):
+    if not estacao or not conta:
+        return False, "estação ou conta inexistente"
+    if estacao.get("plataforma") != conta.get("plataforma"):
+        return False, (f"conta {conta.get('nome')} é "
+                       f"{conta.get('plataforma')}, estação é "
+                       f"{estacao.get('plataforma')}; vínculo recusado")
+    return True, "vínculo válido"
+
+
+def _hora(texto):
+    try:
+        h, m = str(texto).split(":")[:2]
+        return datetime.time(int(h), int(m))
+    except Exception:
+        return None
+
+
+def sessao_ok(conta, agora=None):
+    sessao = (conta or {}).get("sessao") or {}
+    ini, fim = _hora(sessao.get("inicio")), _hora(sessao.get("fim"))
+    if ini is None or fim is None:
+        return True
+    agora = agora or datetime.datetime.now()
+    hora = agora.time() if isinstance(agora, datetime.datetime) else agora
+    if ini <= fim:
+        return ini <= hora <= fim
+    return hora >= ini or hora <= fim
+
+
+@dataclass(frozen=True)
+class ContextoCiclo:
+    estacao_id: str
+    titulo_janela: str
+    plataforma: str
+    conta_id: str
+    conta_nome: str
+    moeda: str
+    plano: dict = field(default_factory=dict)
+    ativo_esperado: str | None = None
+    execucao: str = "somente_analise"
+    ativa: bool = True
+    em_sessao: bool = True
+    vinculo_valido: bool = True
+    identidade_esperada: dict = field(default_factory=dict)
+    motivo: str = ""
+
+    @property
+    def somente_analise(self):
+        return self.execucao != "automatica_cdp" or not self.vinculo_valido
+
+    def carimbo(self):
+        return {
+            "estacao_id": self.estacao_id,
+            "titulo_janela": self.titulo_janela,
+            "plataforma": self.plataforma,
+            "conta_id": self.conta_id,
+            "conta_nome": self.conta_nome,
+            "moeda": self.moeda,
+            "execucao_estacao": self.execucao,
+            "somente_analise": self.somente_analise,
+        }
+
+    def prefixo_alerta(self):
+        rotulo = "Profit WIN" if self.plataforma == "profit" else (
+            "Tradovate" if self.plataforma == "tradovate"
+            else self.plataforma)
+        return f"{rotulo}, conta {self.conta_nome} ({self.moeda})"
+
+    def chave_aprendizado(self, ativo=None):
+        return f"{self.plataforma}|{self.conta_id}|{str(ativo or self.ativo_esperado or '').upper()}"
+
+
+def contexto_da_estacao(cfg, titulo_janela, agora=None):
+    """Resolve a estação da janela. Sem estação, devolve None (legado)."""
+    cfg = migrar_config(cfg)
+    titulo_norm = _norm(titulo_janela)
+    estacao = None
+    for e in cfg.get("estacoes") or []:
+        if _norm(e.get("titulo_janela")) == titulo_norm:
+            estacao = e
+            break
+    if estacao is None:
+        for e in cfg.get("estacoes") or []:
+            padrao = _norm(e.get("padrao_titulo"))
+            if padrao and padrao in titulo_norm:
+                estacao = e
+                break
+    if estacao is None:
+        return None
+    conta = next((c for c in cfg["contas"]
+                  if c.get("id") == estacao.get("conta_id")), None)
+    valido, motivo = validar_vinculo(estacao, conta)
+    conta = conta or {}
+    return ContextoCiclo(
+        estacao_id=estacao.get("id") or "",
+        titulo_janela=titulo_janela,
+        plataforma=estacao.get("plataforma") or "outra",
+        conta_id=estacao.get("conta_id") or "",
+        conta_nome=conta.get("nome") or "conta não encontrada",
+        moeda=conta.get("moeda") or "USD",
+        plano=copy.deepcopy(conta.get("plano_trading") or {}),
+        ativo_esperado=estacao.get("ativo_esperado"),
+        execucao=estacao.get("execucao") or "somente_analise",
+        ativa=bool(estacao.get("ativa")),
+        em_sessao=sessao_ok(conta, agora),
+        vinculo_valido=valido,
+        identidade_esperada=copy.deepcopy(
+            conta.get("identidade_tela") or {}),
+        motivo="" if valido else motivo,
+    )
+
+
+def identidade_confere(ctx, texto_tela):
+    """Confere final/rótulo esperado no texto lido da tela.
+
+    Sem identidade configurada ou sem texto: não confere (estudo).
+    """
+    if ctx is None:
+        return False, "sem contexto de estação"
+    esperado = ctx.identidade_esperada or {}
+    alvo = esperado.get("final_conta") or esperado.get("rotulo_esperado")
+    if not alvo:
+        return False, "identidade da conta não configurada"
+    if not texto_tela:
+        return False, "identidade não lida na tela"
+    if _norm(alvo) in _norm(texto_tela):
+        return True, f"identidade confere: {alvo}"
+    return False, (f"identidade divergente: esperado '{alvo}' na estação "
+                   f"{ctx.estacao_id}, conta {ctx.conta_nome}")
+
+
+def pode_dimensionar(ctx, ativo, texto_tela=None, exigir_identidade=True):
+    """Portão determinístico antes de dimensionar como executável/estudo."""
+    if ctx is None:
+        return False, "sem contexto de estação; não dimensiona"
+    if not ctx.vinculo_valido:
+        return False, ctx.motivo or "vínculo inválido"
+    if not ctx.ativa:
+        return False, "estação inativa"
+    if not ctx.em_sessao:
+        return False, "fora da sessão da conta"
+    moeda_ativo = moeda_do_ativo(ativo)
+    if moeda_ativo and moeda_ativo != ctx.moeda:
+        return False, (f"moeda divergente: ativo {ativo} é {moeda_ativo}, "
+                       f"conta {ctx.conta_nome} é {ctx.moeda}; "
+                       "dimensionamento recusado, sem conversão")
+    if ctx.plataforma == "profit":
+        plano = ctx.plano or {}
+        faltando = []
+        if not (plano.get("margem") or plano.get("capital_referencia")):
+            faltando.append("capital/margem")
+        if not (plano.get("risco_pct") or plano.get("risco_max_reais")):
+            faltando.append("risco por operação")
+        if not plano.get("drawdown_maximo"):
+            faltando.append("drawdown do dia")
+        if not (plano.get("max_contratos_b3")
+                or plano.get("max_contratos")):
+            faltando.append("máximo de contratos WIN")
+        if faltando:
+            return False, ("conta B3 sem configurar: "
+                           + ", ".join(faltando)
+                           + "; análise segue como estudo sem tamanho")
+    if exigir_identidade:
+        ok, motivo = identidade_confere(ctx, texto_tela)
+        if not ok:
+            return False, motivo + "; segue como estudo"
+    return True, "pode dimensionar na conta da estação"
+
+
+def carimbar(registro, ctx):
+    if ctx is None:
+        return registro
+    registro.update(ctx.carimbo())
+    registro["chave_aprendizado"] = ctx.chave_aprendizado(
+        registro.get("ativo"))
+    return registro
+
+
+def trocar_conta_estacao(cfg, estacao_id, nova_conta_id, pendencias=0):
+    """Troca vínculo só sem pendência e só mesma plataforma."""
+    if pendencias:
+        return cfg, False, ("troca bloqueada: há sugestão/posição/ordem "
+                            "pendente nesta estação")
+    novo = migrar_config(cfg)
+    estacao = next((e for e in novo["estacoes"]
+                    if e.get("id") == estacao_id), None)
+    conta = next((c for c in novo["contas"]
+                  if c.get("id") == nova_conta_id), None)
+    ok, motivo = validar_vinculo(estacao, conta)
+    if not ok:
+        return cfg, False, motivo
+    estacao["conta_id"] = nova_conta_id
+    estacao["vinculo_valido"] = True
+    return novo, True, "vínculo trocado; vale do próximo ciclo"
+
+
+LEGENDA_PROFIT_MEU_OPERADOR = (
+    "ESTAÇÃO PROFIT MEU OPERADOR WIN: gráfico 5 minutos à esquerda "
+    "(execução) e 30 minutos ao lado (contexto), mesmo ativo WIN. "
+    "Leia nos dois: VWAP, Volume Profile lateral com POC (linha do "
+    "maior volume), volume, EMA 9 e EMA 21, RSI 9 (IFR) e MACD. "
+    "TR - Saldo Acumulado de Agressão é o DELTA ACUMULADO do dia "
+    "(agressão compradora menos vendedora); TR - Histograma de "
+    "Agressão é o DELTA POR CANDLE. Times & Trades mostra o agressor "
+    "de cada negócio e o SuperDOM mostra ofertas e escoras. "
+    "Preço WIN em pontos com milhar em ponto (168.650 = 168650). "
+    "Tick de 5 pontos, R$ 0,20 por ponto por contrato. "
+    "Confira no ticket qual conta está selecionada (Simulador ou real) "
+    "e a posição; se divergir da conta esperada da estação, declare a "
+    "divergência. Sessão B3 das 9h às 18h."
+)

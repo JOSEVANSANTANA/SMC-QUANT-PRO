@@ -1,0 +1,131 @@
+import datetime
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import estacoes
+import profit_envio
+
+
+CFG = {
+    "hora_inicio": "19:55", "hora_fim": "17:00",
+    "conta_ativa": "apex1",
+    "contas": [{"id": "apex1", "nome": "legacy 25k",
+                "plano_trading": {"margem": 25000, "risco_pct": 1}}],
+    "janelas_monitoradas": ["Configurações",
+                            "Tradovate - MEU OPERADOR 5M - Google Chrome"],
+}
+MANHA = datetime.datetime(2026, 12, 28, 10, 0)
+NOITE = datetime.datetime(2026, 12, 28, 20, 0)
+
+
+class TestEstacoes(unittest.TestCase):
+    def test_migracao_preserva_e_cria_b3_inativa(self):
+        cfg = estacoes.migrar_config(CFG)
+        apex = next(c for c in cfg["contas"] if c["id"] == "apex1")
+        self.assertEqual(apex["plataforma"], "tradovate")
+        self.assertEqual(apex["moeda"], "USD")
+        self.assertEqual(apex["plano_trading"]["margem"], 25000)
+        b3 = next(c for c in cfg["contas"] if c["id"] == "conta_b3_profit")
+        self.assertEqual(b3["moeda"], "BRL")
+        self.assertEqual(b3["plano_trading"]["margem"], 0)
+        profit = next(e for e in cfg["estacoes"]
+                      if e["plataforma"] == "profit")
+        self.assertFalse(profit["ativa"])
+        self.assertEqual(profit["execucao"], "somente_analise")
+        # idempotente
+        self.assertEqual(estacoes.migrar_config(cfg), cfg)
+
+    def test_vinculo_outra_plataforma_recusado(self):
+        cfg = estacoes.migrar_config(CFG)
+        novo, ok, motivo = estacoes.trocar_conta_estacao(
+            cfg, "est_profit_win", "apex1")
+        self.assertFalse(ok)
+        self.assertIn("recusado", motivo)
+
+    def test_troca_com_pendencia_bloqueada(self):
+        cfg = estacoes.migrar_config(CFG)
+        _, ok, _ = estacoes.trocar_conta_estacao(
+            cfg, "est_profit_win", "conta_b3_profit", pendencias=1)
+        self.assertFalse(ok)
+
+    def test_contexto_profit_sessao_e_carimbo(self):
+        cfg = estacoes.migrar_config(CFG)
+        for e in cfg["estacoes"]:
+            if e["plataforma"] == "profit":
+                e["ativa"] = True
+        ctx = estacoes.contexto_da_estacao(
+            cfg, "ProfitPro - 5.0.4.51 - Registrado", agora=MANHA)
+        self.assertEqual(ctx.conta_id, "conta_b3_profit")
+        self.assertEqual(ctx.moeda, "BRL")
+        self.assertTrue(ctx.em_sessao)
+        self.assertTrue(ctx.somente_analise)
+        reg = estacoes.carimbar({"ativo": "WING27"}, ctx)
+        self.assertEqual(reg["conta_id"], "conta_b3_profit")
+        self.assertIn("conta_b3_profit", reg["chave_aprendizado"])
+        ctx_noite = estacoes.contexto_da_estacao(
+            cfg, "ProfitPro - Registrado", agora=NOITE)
+        self.assertFalse(ctx_noite.em_sessao)
+
+    def test_moeda_divergente_recusa(self):
+        cfg = estacoes.migrar_config(CFG)
+        ctx = estacoes.contexto_da_estacao(
+            cfg, "Tradovate - MEU OPERADOR 5M - Google Chrome", agora=NOITE)
+        ok, motivo = estacoes.pode_dimensionar(
+            ctx, "WING27", texto_tela="conta 0030")
+        self.assertFalse(ok)
+        self.assertIn("moeda divergente", motivo)
+
+    def test_b3_sem_configurar_nao_dimensiona(self):
+        cfg = estacoes.migrar_config(CFG)
+        for e in cfg["estacoes"]:
+            if e["plataforma"] == "profit":
+                e["ativa"] = True
+        ctx = estacoes.contexto_da_estacao(
+            cfg, "ProfitPro - Registrado", agora=MANHA)
+        ok, motivo = estacoes.pode_dimensionar(
+            ctx, "WING27", texto_tela="Simulador")
+        self.assertFalse(ok)
+        self.assertIn("sem configurar", motivo)
+
+    def test_identidade_divergente_vira_estudo(self):
+        cfg = estacoes.migrar_config(CFG)
+        for c in cfg["contas"]:
+            if c["id"] == "conta_b3_profit":
+                c["plano_trading"].update({
+                    "margem": 5000, "risco_pct": 1,
+                    "drawdown_maximo": 500, "max_contratos_b3": 2})
+        for e in cfg["estacoes"]:
+            if e["plataforma"] == "profit":
+                e["ativa"] = True
+        ctx = estacoes.contexto_da_estacao(
+            cfg, "ProfitPro - Registrado", agora=MANHA)
+        ok, motivo = estacoes.pode_dimensionar(
+            ctx, "WING27", texto_tela="XP conta real")
+        self.assertFalse(ok)
+        self.assertIn("identidade divergente", motivo)
+        ok2, _ = estacoes.pode_dimensionar(
+            ctx, "WING27", texto_tela="Simulador selecionado")
+        self.assertTrue(ok2)
+
+    def test_envio_profit_desligado_por_padrao(self):
+        cfg = estacoes.migrar_config(CFG)
+        ok, fechados = profit_envio.pode_enviar_profit(cfg, {})
+        self.assertFalse(ok)
+        self.assertTrue(fechados)
+        intencao = profit_envio.IntencaoOrdemProfit(
+            conta_id="conta_b3_profit", ativo="WING27", lado="compra",
+            quantidade=1, entry=168650, stop=168550, alvo=168850)
+        with self.assertRaises(profit_envio.EnvioProfitDesligado):
+            profit_envio.enviar_ordem_profit(cfg, {}, intencao)
+        self.assertIsNone(profit_envio.bracket_apos_execucao(intencao))
+        profit_envio.aplicar_callback(intencao, "executada", executado=1)
+        bracket = profit_envio.bracket_apos_execucao(intencao)
+        self.assertEqual(bracket["alvo"]["quantidade"], 1)
+        self.assertEqual(bracket["stop"]["tipo"], "stop_limit")
+
+
+if __name__ == "__main__":
+    unittest.main()
