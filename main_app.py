@@ -4312,7 +4312,7 @@ def _instrucao_de_escala_do_stop(asset_symbol, faixa=None, plano=None):
             "precisaria de um movimento que raramente vem no dia. "
             "Use SEMPRE o pavio do swing/Order Block LOCAL do timeframe "
             "operacional (ex.: 5m) dentro dessa faixa — NUNCA coloque o stop "
-            "atrás de um topo/fundo macro 50 a 150 pontos distante. Se a "
+            f"atras de um topo/fundo macro alem de {maximo * tick:g} pontos. Se a "
             "estrutura que você encontrou EXIGE um stop fora dessa faixa, "
             "então este não é um setup intradiário: retorne HOLD em vez de "
             "espremer o stop ou esticar o alvo para caber.\n")
@@ -32943,6 +32943,10 @@ class SmcQuantApp(ctk.CTk):
                 # Ciclos seguidos perdidos por falha do modelo. Por janela: uma
                 # janela com problema não pode disparar aviso pela outra.
                 "ciclos_perdidos": 0,
+                # Ultimo ticker lido NESTA janela. Sem isto a escala do
+                # stop do prompt caia no ativo global da janela principal
+                # (MESH7) e a leitura do Profit recebia regua do MES.
+                "ultimo_ativo": None,
             }
 
         estados_janela = {}
@@ -33480,6 +33484,22 @@ class SmcQuantApp(ctk.CTk):
 
                         memoria_dinamica = compilar_memoria_prompt()
                         contexto_meta = self._contexto_do_plano()
+                        # ESCALA DO STOP E DO ATIVO DESTA JANELA/ESTACAO.
+                        # 28/12: o ciclo do Profit recebia a regua do MESH7
+                        # (12-60 ticks, 3-15 pts) porque est nao tinha
+                        # ultimo_ativo e o fallback era o ativo global da
+                        # janela principal; o validador cobrava a faixa do
+                        # WIN (50-400 ticks) e descartou tres SELL seguidos
+                        # com stop de 11, 20 e 35 ticks. Regua dita e regua
+                        # cobrada tem de ser a mesma, do ativo da estacao.
+                        _ctx_escala = contexto_ciclo_atual()
+                        _ativo_escala = (
+                            (_ctx_escala.ativo_esperado if _ctx_escala else None)
+                            or est.get("ultimo_ativo")
+                            or (getattr(self, "_ultimo_ativo_lido", None)
+                                if janela_principal else None))
+                        _plano_escala = (plano_da_estacao(_ctx_escala)
+                                         if _ctx_escala else None)
                         PROMPT_BASE = (
                             "Você é um trader institucional de Smart Money Concepts (SMC/ICT) "
                             "operando índices futuros (ES/MES, NQ/MNQ). Você é criterioso, mas "
@@ -33698,13 +33718,15 @@ class SmcQuantApp(ctk.CTk):
                             "resposta for não, o stop está apertado demais. O stop só é válido se, "
                             "colocado assim (largo o suficiente), o R:R do 1º alvo AINDA fechar 1:2.\n"
                             + _instrucao_de_escala_do_stop(
-                                est.get("ultimo_ativo") or getattr(self, "_ultimo_ativo_lido", None),
+                                _ativo_escala,
                                 faixa=faixa_de_stop_efetiva(
-                                    est.get("ultimo_ativo") or getattr(self, "_ultimo_ativo_lido", None),
+                                    _ativo_escala,
                                     faixa=faixa_de_stop_dinamica(
-                                        est.get("ultimo_ativo") or getattr(self, "_ultimo_ativo_lido", None),
+                                        _ativo_escala,
                                         getattr(self, "_atr_por_ativo", None),
-                                        getattr(self, "_negocios_por_ativo", None))))
+                                        getattr(self, "_negocios_por_ativo", None)),
+                                    plano=_plano_escala),
+                                plano=_plano_escala)
                             + (self.memoria_evolutiva.gerar_prompt_autocorrecao_ciclo(
                                 est.get("ultimo_ativo") or getattr(self, "_ultimo_ativo_lido", None))
                                if getattr(self, "memoria_evolutiva", None) is not None else "")
@@ -34273,6 +34295,7 @@ class SmcQuantApp(ctk.CTk):
                         # tipo de mistura que não pode existir aqui.
                         if janela_principal:
                             self._ultimo_ativo_lido = ativo
+                        est["ultimo_ativo"] = ativo
                         ledger_text_memory = sinal.get("ledger_update", ledger_text_memory)
 
                         # NORMALIZA A ESCALA (0-100). A IA às vezes devolve 0.78 (escala
@@ -35105,6 +35128,7 @@ class SmcQuantApp(ctk.CTk):
                         # curto é varrido por ruído (e vira "só tomo stop"); o
                         # largo pede um alvo que raramente vem.
                         if not repetido and acao in ("BUY", "SELL"):
+                            _ctx_val = contexto_ciclo_atual()
                             _fx_stop = faixa_de_stop_efetiva(
                                 ativo,
                                 faixa=faixa_de_stop_dinamica(
@@ -35114,6 +35138,8 @@ class SmcQuantApp(ctk.CTk):
                                     atr_por_ativo_tf=getattr(self, "_atr_por_ativo_tf", None),
                                     timeframe_segundos=_tf_gatilho,
                                 ),
+                                plano=(plano_da_estacao(_ctx_val)
+                                       if _ctx_val else None),
                             )
                             _ok_stop, _tk_stop, _motivo_stop = avaliar_tamanho_do_stop(
                                 _ep, _sl, ativo, faixa=_fx_stop)
