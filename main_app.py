@@ -33383,10 +33383,34 @@ class SmcQuantApp(ctk.CTk):
                 # menor gatilho; nome da janela e so endereco.
                 _tf_por_janela = {}
                 for _jn_tf in _janelas_ciclo:
-                    try:
-                        _info_tf = plataforma.detectar_timeframes_cdp(_jn_tf)
-                    except Exception:
-                        _info_tf = {"confirmado": False, "segundos": []}
+                    _ctx_tf = contexto_estacao_da_janela(_jn_tf)
+                    if _ctx_tf is not None and _ctx_tf.plataforma == "profit":
+                        # Profit nao tem CDP: detectar_timeframes_cdp
+                        # caia para as abas da Tradovate e emprestava o
+                        # timeframe dela para a janela do Profit (ou
+                        # bloqueava tudo com o Chrome fechado). O tempo
+                        # da estacao Profit e o do plano B3 dela
+                        # (workspace MEU OPERADOR WIN), fonte nomeada.
+                        _plano_tf = plano_da_estacao(_ctx_tf)
+                        try:
+                            _seg_tf = int(float(
+                                _plano_tf.get("timeframe_segundos")
+                                or float(_plano_tf.get(
+                                    "timeframe_min") or 5) * 60))
+                        except (TypeError, ValueError):
+                            _seg_tf = 300
+                        _info_tf = {
+                            "confirmado": True, "segundos": [_seg_tf],
+                            "gatilho_segundos": _seg_tf,
+                            "contexto_segundos": _seg_tf,
+                            "fonte": ("plano da estacao Profit "
+                                      "(workspace MEU OPERADOR WIN), "
+                                      "sem CDP"), "textos": []}
+                    else:
+                        try:
+                            _info_tf = plataforma.detectar_timeframes_cdp(_jn_tf)
+                        except Exception:
+                            _info_tf = {"confirmado": False, "segundos": []}
                     _tf_por_janela[_jn_tf] = _info_tf
                     registrar_timeframe_detectado(_jn_tf, _info_tf)
                 _tempos_ciclo = [seg for _i in _tf_por_janela.values()
@@ -33513,8 +33537,10 @@ class SmcQuantApp(ctk.CTk):
                                 screenshot = None
                             if screenshot is None:
                                 if not garantir_janela_renderizando(hwnd, permite_restaurar):
-                                    self.log(f"⏸️ '{nome_janela}' está MINIMIZADA, CDP não respondeu e a restauração automática está "
-                                              "desativada. Ciclo pulado.")
+                                    self.log(f"⏸️ '{nome_janela}' está MINIMIZADA: janela minimizada nao "
+                                              "desenha e a captura nao tem pixel; nao restauro "
+                                              "para nao mexer na sua tela. Ciclo pulado, "
+                                              "deixe a janela aberta sem minimizar.")
                                     continue
                                 screenshot = capturar_janela_em_segundo_plano(hwnd)
                                 metodo = "PrintWindow"
@@ -35102,6 +35128,40 @@ class SmcQuantApp(ctk.CTk):
                                         sinal["stop_loss"] = _res_piso["stop"]
                                         _sl_bruto = _res_piso["stop"]
                                         self.log(_res_piso["motivo"])
+                                # BRACKET OCO DA BOLETA MANDA NA GEOMETRIA
+                                # (28/12): a estrategia selecionada coloca
+                                # gain/loss em ticks proprios. Piso de
+                                # qualidade e dimensionamento medem o
+                                # bracket real, nao o stop/alvo do
+                                # cenario. Gain 100/loss 100 = R:R 1:1,
+                                # abaixo do minimo do plano: o piso
+                                # recusa nomeando, sem afrouxar risco.
+                                _ctx_oco = contexto_ciclo_atual()
+                                if (acao in ("BUY", "SELL")
+                                        and _ctx_oco is not None
+                                        and _ctx_oco.plataforma == "profit"
+                                        and _profit_envio is not None):
+                                    _geo_oco = _profit_envio.geometria_efetiva_boleta(
+                                        carregar_config(), acao,
+                                        _ep_bruto, _sl_bruto,
+                                        _tp2_bruto or _tp1_bruto, ativo)
+                                    if _geo_oco.get("ajustado"):
+                                        sinal["stop_loss"] = _geo_oco["stop"]
+                                        sinal["take_profit_1"] = _geo_oco["alvo"]
+                                        sinal["take_profit_2"] = _geo_oco["alvo"]
+                                        _sl_bruto = _geo_oco["stop"]
+                                        _tp1_bruto = _geo_oco["alvo"]
+                                        _tp2_bruto = _geo_oco["alvo"]
+                                        self.log("🎯 " + _geo_oco["motivo"])
+                                        if _geo_oco.get("rr_efetivo", 0) < RR_MINIMO:
+                                            self.log(
+                                                "🎯 OCO abaixo do piso: ajuste a "
+                                                "estrategia da boleta (gain >= "
+                                                f"{RR_MINIMO:g}x loss) e espelhe "
+                                                "gain/loss na config Profit; "
+                                                "sem isso o piso recusa e "
+                                                "nenhuma ordem sai com risco "
+                                                "maior que o dimensionado.")
                             except Exception:
                                 pass
 
@@ -35467,7 +35527,8 @@ class SmcQuantApp(ctk.CTk):
                                             ativo, "entrada velha/longe demais do preco",
                                             instrucao_geometria_fresca(
                                                 acao, preco, _ep,
-                                                timeframe_segundos=_tf_gatilho or 300))
+                                                timeframe_segundos=_tf_gatilho or 300,
+                                                tick=tick_do_ativo(ativo) or 0.25))
                                     except Exception:
                                         pass
                                 self.log(
@@ -35801,6 +35862,20 @@ class SmcQuantApp(ctk.CTk):
                                         self._maquina_cenario.marcar_incerto(
                                             conta_ativa_id(), ativo,
                                             f"{len(_incertas)} registro(s) incerto(s) sem reconciliar")
+                                _atr_gate = None
+                                try:
+                                    _ctx_gate = contexto_ciclo_atual()
+                                    _chave_atr = chave_atr_do_ativo(
+                                        ativo,
+                                        _ctx_gate.ativo_esperado
+                                        if _ctx_gate else None)
+                                    _atr_gate = (atr_do_gatilho(
+                                        getattr(self, "_atr_por_ativo_tf", None),
+                                        _chave_atr, _tf_gatilho)
+                                        if _pacote is not None else None)
+                                except Exception:
+                                    _atr_gate = None
+                                _tick_gate = tick_do_ativo(ativo) or 0.25
                                 _reg = self._maquina_cenario.registrar_leitura(
                                     conta_ativa_id(), ativo, acao,
                                     sinal.get("entry_price"), sinal.get("stop_loss"),
@@ -35809,28 +35884,19 @@ class SmcQuantApp(ctk.CTk):
                                     probabilidade=probabilidade,
                                     timeframe_segundos=_tf_gatilho,
                                     papel=_tf_papel,
-                                    timeframe_confirmado=_tf_confirmado)
+                                    timeframe_confirmado=_tf_confirmado,
+                                    tick=_tick_gate, atr=_atr_gate,
+                                    limiar_virada=(PROBABILIDADE_MINIMA
+                                                   + MARGEM_ANTI_CHICOTE))
                                 if not _reg.get("pode_ordem"):
                                     repetido = True
                                     self.log(f"🧭 PREDITIVO: {_reg.get('motivo')}")
                                 else:
-                                    _atr_gate = None
-                                    try:
-                                        _ctx_gate = contexto_ciclo_atual()
-                                        _chave_atr = chave_atr_do_ativo(
-                                            ativo,
-                                            _ctx_gate.ativo_esperado
-                                            if _ctx_gate else None)
-                                        _atr_gate = (atr_do_gatilho(
-                                            getattr(self, "_atr_por_ativo_tf", None),
-                                            _chave_atr, _tf_gatilho)
-                                            if _pacote is not None else None)
-                                    except Exception:
-                                        _atr_gate = None
                                     _dist = avaliar_distancia(
                                         acao, preco, sinal.get("entry_price"),
                                         atr=_atr_gate,
-                                        timeframe_segundos=_tf_gatilho or 300)
+                                        timeframe_segundos=_tf_gatilho or 300,
+                                        tick=_tick_gate)
                                     if _pacote is not None and acao in ("BUY", "SELL"):
                                         if not _atr_gate:
                                             repetido = True
@@ -35880,11 +35946,23 @@ class SmcQuantApp(ctk.CTk):
                                     _prob_cal, _det_cal = calibrar_probabilidade(
                                         probabilidade, distancia=_dist.get("distancia"),
                                         contradicao=bool(_reg.get("contradicao")),
-                                        expiradas_recentes=min(_exp_rec, 5))
+                                        expiradas_recentes=min(_exp_rec, 5),
+                                        tick=_tick_gate)
                                     if _prob_cal != probabilidade:
                                         self.log(f"🧭 Probabilidade calibrada {probabilidade:.0f}% → "
                                                  f"{_prob_cal:.0f}% ({_det_cal}).")
                                         probabilidade = _prob_cal
+                                    if probabilidade < PROBABILIDADE_MINIMA:
+                                        # O piso media a probabilidade de
+                                        # ANTES da calibracao: desconto
+                                        # derrubava o numero exibido e o
+                                        # sinal nascia do mesmo jeito.
+                                        repetido = True
+                                        self.log(
+                                            f"🧭 Probabilidade calibrada "
+                                            f"{probabilidade:.0f}% abaixo do "
+                                            f"minimo {PROBABILIDADE_MINIMA:.0f}% "
+                                            "do plano: sem ordem nova.")
                                     if not _dist.get("pode_pendente"):
                                         repetido = True
                                         if getattr(self, "memoria_evolutiva", None) is not None \
@@ -35896,7 +35974,8 @@ class SmcQuantApp(ctk.CTk):
                                                         acao, preco,
                                                         sinal.get("entry_price"),
                                                         atr=_atr_gate,
-                                                        timeframe_segundos=_tf_gatilho or 300))
+                                                        timeframe_segundos=_tf_gatilho or 300,
+                                                        tick=tick_do_ativo(ativo) or 0.25))
                                             except Exception:
                                                 pass
                                         self.log(f"🧭 CENÁRIO ARMADO SEM ORDEM: {_dist.get('motivo')}. "

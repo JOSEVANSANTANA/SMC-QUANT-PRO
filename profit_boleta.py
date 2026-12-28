@@ -1242,6 +1242,55 @@ class ExecutorBoleta:
                     "pernas": estados}
         return {"estado": "aberto", "motivo": "", "pernas": estados}
 
+    def preparar_intencao(self, intencao):
+        """Ensaio sem enviar: confere a boleta e calcula o ponto do
+        clique, SEM clicar e SEM digitar.
+
+        Mesmas conferencias do pre-clique (conta calibrada exata,
+        ativo, quantidade, estrategia, posicao esperada zero,
+        ancoras), sem exigir primeiro plano: preparar nao toca na
+        tela. Quantidade divergente nao bloqueia o ensaio se o campo
+        de quantidade esta calibrado, porque o envio prepara e
+        reconfere antes do clique; o ensaio diz isso no retorno.
+        """
+        ambiente = str(getattr(intencao, "ambiente", "") or "").lower()
+        motivos = []
+        if ambiente != self.calib.ambiente:
+            motivos.append(
+                f"ambiente divergente: intencao {ambiente or '-'}, "
+                f"calibracao {self.calib.ambiente or '-'}")
+        try:
+            _img, leitura, offset, motivos_conf = self._capturar_conferir(
+                intencao.ativo, int(intencao.quantidade), None,
+                self.calib.estrategia_esperada or None,
+                posicao_esperada=0, exigir_foreground=False)
+        except Exception as e:
+            return {"pronta": False, "motivos": motivos + [str(e)],
+                    "enviou": False}
+        qtd_preparavel = "campo_quantidade" in self.calib.pontos_rel
+        for m in motivos_conf:
+            if "quantidade" in m and qtd_preparavel \
+                    and "ileg" not in m:
+                continue
+            motivos.append(m)
+        acao = f"{intencao.lado}_mercado"
+        ponto = None
+        if acao in self.calib.pontos_rel:
+            ponto = self.calib.ponto_px(acao, offset)
+        else:
+            motivos.append(f"ponto {acao} nao calibrado na boleta")
+        return {
+            "pronta": not motivos, "motivos": motivos, "enviou": False,
+            "ativo": intencao.ativo, "lado": intencao.lado,
+            "quantidade": int(intencao.quantidade),
+            "quantidade_na_boleta": leitura.quantidade,
+            "quantidade_preparavel": bool(qtd_preparavel),
+            "conta_rotulo": leitura.conta_rotulo,
+            "estrategia": leitura.estrategia,
+            "posicao_qtd": leitura.posicao_qtd,
+            "ponto_clique": ponto,
+        }
+
     def enviar_intencao(self, intencao):
         """Adaptador para profit_envio.IntencaoOrdemProfit.
 

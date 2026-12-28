@@ -45,15 +45,31 @@ BONUS_APRENDIZADO_MAX = 3.0
 PROBABILIDADE_TETO = 92.0
 
 
-def distancia_maxima_pullback(atr, timeframe_segundos=300):
+def _escala_tick(tick):
+    """Escala da regua MES (tick 0,25) para o tick do ativo.
+
+    28/12/2026, Profit: o teto de zona era 8 pontos fixos, regua do
+    MES aplicada ao WIN (tick 5). Entrada a 35 pontos do preco (7
+    ticks, colada) virava "cenario armado sem ordem" e o loop tatico
+    vigiava uma fita que o Profit nao tem. A regua nasce em TICKS:
+    8 pontos no MES sao 32 ticks; no WIN sao 160 pontos.
+    """
+    try:
+        tick = float(tick or 0)
+    except (TypeError, ValueError):
+        tick = 0.0
+    return (tick / 0.25) if tick > 0 else 1.0
+
+
+def distancia_maxima_pullback(atr, timeframe_segundos=300, tick=0.25):
     """Distancia maxima (pontos) para a limite nascer pendente.
 
-    Normalizada pelo ATR do PROPRIO timeframe e pela raiz do tempo:
-    a regua de 5m (piso 8, teto 12, solta em 22/12) encolhe em 30s e
-    cresce em 15m, em vez de o grafico de 30s herdar distancia de
-    vela de 5 minutos.
+    Normalizada pelo ATR do PROPRIO timeframe, pela raiz do tempo e
+    pelo TICK do ativo: a regua de 5m (piso 8, teto 12 pontos no MES,
+    solta em 22/12) encolhe em 30s, cresce em 15m e vira 160/240
+    pontos no WIN, em vez de o WIN herdar distancia de MES.
     """
-    escala = escala_distancia(timeframe_segundos)
+    escala = escala_distancia(timeframe_segundos) * _escala_tick(tick)
     try:
         atr = float(atr or 0)
     except (TypeError, ValueError):
@@ -63,7 +79,8 @@ def distancia_maxima_pullback(atr, timeframe_segundos=300):
     return round(max(8.0 * escala, min(12.0 * escala, 2.0 * atr)), 2)
 
 
-def avaliar_distancia(acao, preco, entry, atr=None, timeframe_segundos=300):
+def avaliar_distancia(acao, preco, entry, atr=None, timeframe_segundos=300,
+                      tick=0.25):
     """Classifica a entrada: perto (ordem pode nascer), longe (arma sem
     ordem) ou preco ja passou da entrada (rompimento/reclaim)."""
     try:
@@ -77,7 +94,7 @@ def avaliar_distancia(acao, preco, entry, atr=None, timeframe_segundos=300):
     # Distancia assinada: positiva = preco ainda nao chegou na entrada
     # (pullback pendente), negativa = preco ja passou da entrada.
     distancia = (preco - entry) if acao == "BUY" else (entry - preco)
-    teto = distancia_maxima_pullback(atr, timeframe_segundos)
+    teto = distancia_maxima_pullback(atr, timeframe_segundos, tick=tick)
     if distancia < -teto:
         return {"modo": "preco_passou", "distancia": round(distancia, 2),
                 "teto": teto, "pode_pendente": False,
@@ -94,20 +111,21 @@ def avaliar_distancia(acao, preco, entry, atr=None, timeframe_segundos=300):
 
 
 def instrucao_geometria_fresca(acao, preco, entry, atr=None,
-                               timeframe_segundos=300):
+                               timeframe_segundos=300, tick=0.25):
     """Instrucao deterministica apos entrada velha/longe barrada.
 
     Nao inventa nivel: manda redesenhar da estrutura ATUAL perto do preco,
     com teto de distancia e sem perseguir. Sem estrutura fresca, HOLD.
     """
-    teto = distancia_maxima_pullback(atr, timeframe_segundos)
+    teto = distancia_maxima_pullback(atr, timeframe_segundos, tick=tick)
+    perseguir = round(12.0 * _escala_tick(tick), 2)
     return (
         f"A entrada anterior {entry} ficou velha/longe do preco {preco} "
         f"e esse cenario morreu. Nao repita a mesma zona. Redesenhe do zero "
         f"a partir da estrutura ATUAL perto do preco: VWAP, Order Block "
         f"recente nao mitigado, FVG recente ou reteste de rompimento, com "
         f"entrada a no maximo {teto:.2f} pontos do preco atual e nunca "
-        f"perseguindo alem de 12 pontos. Stop atras da estrutura dentro da "
+        f"perseguindo alem de {perseguir:g} pontos. Stop atras da estrutura dentro da "
         f"faixa por ATR, R:R minimo 2 e probabilidade minima preservados. "
         f"Se nao houver estrutura fresca perto do preco, retorne HOLD. "
         f"Nunca invente entrada a mercado sem estrutura.")
@@ -115,7 +133,8 @@ def instrucao_geometria_fresca(acao, preco, entry, atr=None,
 
 def calibrar_probabilidade(probabilidade, bonus_aprendizado=0.0,
                            distancia=None, contradicao=False,
-                           expiradas_recentes=0, modelo_reserva=False):
+                           expiradas_recentes=0, modelo_reserva=False,
+                           tick=0.25):
     """Probabilidade final honesta. Devolve (valor, detalhe)."""
     try:
         base = float(probabilidade or 0)
@@ -127,13 +146,17 @@ def calibrar_probabilidade(probabilidade, bonus_aprendizado=0.0,
         detalhe.append(f"aprendizado +{bonus:.1f} (teto {BONUS_APRENDIZADO_MAX:g})")
     valor = base + bonus
     if distancia is not None:
+        # Limiares em ticks do ativo: 2/3/5 pontos sao regua do MES.
+        # No WIN (tick 5) viram 40/60/100 pontos; entrada a 35 pontos
+        # nao desconta 12 da probabilidade de um BUY de 74%.
         d = abs(float(distancia))
-        if d > 5:
-            valor -= 12; detalhe.append("distancia >5 pts -12")
-        elif d > 3:
-            valor -= 7; detalhe.append("distancia >3 pts -7")
-        elif d > 2:
-            valor -= 3; detalhe.append("distancia >2 pts -3")
+        esc = _escala_tick(tick)
+        if d > 5 * esc:
+            valor -= 12; detalhe.append(f"distancia >{5 * esc:g} pts -12")
+        elif d > 3 * esc:
+            valor -= 7; detalhe.append(f"distancia >{3 * esc:g} pts -7")
+        elif d > 2 * esc:
+            valor -= 3; detalhe.append(f"distancia >{2 * esc:g} pts -3")
     if contradicao:
         valor -= 10; detalhe.append("contradicao entre janelas -10")
     if expiradas_recentes:
@@ -165,7 +188,8 @@ class MaquinaCenario:
     def registrar_leitura(self, conta, ativo, acao, entry, stop, tp1, tp2,
                           preco, janela="", probabilidade=0.0, agora=None,
                           timeframe_segundos=None, papel=None,
-                          timeframe_confirmado=True):
+                          timeframe_confirmado=True, tick=0.25, atr=None,
+                          limiar_virada=None):
         """Funde a leitura no cenario unico. Devolve dict com estado e
         se esta leitura pode virar ordem (decisao unica)."""
         agora = time.time() if agora is None else agora
@@ -188,15 +212,38 @@ class MaquinaCenario:
         else:
             eh_contexto = "CONTEXTO" in str(janela).upper()
         if atual and atual["estado"] in ("ARMADO", "DESENHADO", "GATILHO_CONFIRMADO"):
-            if acao in ("BUY", "SELL") and acao != atual["acao"]:
-                atual["contradicao"] = True
-                atual["ultima_contradicao"] = agora
-                return {"estado": atual["estado"], "pode_ordem": False,
-                        "contradicao": True,
-                        "motivo": (f"leitura {acao} de '{janela}' contradiz o cenario "
-                                   f"{atual['acao']} armado; uma decisao por ativo, "
-                                   "sem segunda ordem")}
-            if acao == atual["acao"]:
+            # Cenario armado SEM ORDEM nao congela o ativo: antes de
+            # contradizer, ele passa pela validade com o preco DESTA
+            # leitura (invalidacao, distancia na escala do tick e
+            # teto de tempo). 28/12 17h41: BUY armado sem ordem (sem
+            # ATR/zona) barrou o SELL de 72% do ciclo seguinte e o
+            # loop tatico nunca o encerraria, porque o Profit nao tem
+            # fita para vigiar. Morto o armado, a leitura nova decide.
+            if preco:
+                _val = self.verificar_validade(conta, ativo, preco,
+                                               agora=agora)
+                if not _val.get("valido"):
+                    atual = None
+            if atual and acao in ("BUY", "SELL") and acao != atual["acao"]:
+                # Virada com qualidade sobre cenario ainda sem ordem
+                # substitui o armado: uma decisao por ativo nao e uma
+                # decisao congelada. A regua e a mesma de virar a mao
+                # (piso + margem, passada por quem chama); leitura
+                # contraria fraca continua contradicao registrada.
+                if (limiar_virada is not None
+                        and float(probabilidade or 0) >= float(limiar_virada)
+                        and atual["estado"] in ("ARMADO", "DESENHADO")):
+                    atual["estado"] = "INVALIDADO"
+                    atual = None
+                else:
+                    atual["contradicao"] = True
+                    atual["ultima_contradicao"] = agora
+                    return {"estado": atual["estado"], "pode_ordem": False,
+                            "contradicao": True,
+                            "motivo": (f"leitura {acao} de '{janela}' contradiz o cenario "
+                                       f"{atual['acao']} armado; uma decisao por ativo, "
+                                       "sem segunda ordem")}
+            if atual and acao == atual["acao"]:
                 # Mesmo cenario: atualiza, nao redescobre. Contexto atualiza
                 # vies/invalidacao; 5M atualiza zona/gatilho.
                 if eh_contexto:
@@ -231,6 +278,7 @@ class MaquinaCenario:
             "probabilidade": float(probabilidade or 0),
             "janela_origem": janela, "contradicao": False, "leituras": 1,
             "timeframe_segundos": timeframe_segundos,
+            "tick": tick, "atr": atr,
             "papel": "contexto" if eh_contexto else "gatilho",
             "vies_contexto": acao if eh_contexto else None,
         }
@@ -259,8 +307,9 @@ class MaquinaCenario:
         # armado esperando pullback nao fica vivo ancorado longe enquanto
         # o mercado anda; nasce geometria nova da estrutura atual.
         _dist_frescor = avaliar_distancia(
-            c["acao"], preco, c.get("entry"),
-            timeframe_segundos=c.get("timeframe_segundos") or 300)
+            c["acao"], preco, c.get("entry"), atr=c.get("atr"),
+            timeframe_segundos=c.get("timeframe_segundos") or 300,
+            tick=c.get("tick") or 0.25)
         if _dist_frescor.get("modo") in ("pullback_longe", "preco_passou"):
             c["estado"] = "EXPIRADO_INVALIDACAO"
             return {"valido": False,

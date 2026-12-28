@@ -409,6 +409,10 @@ def cfg_pronta(rota="boleta", ambiente="simulador"):
             e["ativa"] = True
     cfg["profit_envio"].update({
         "rota": rota, "ambiente": ambiente,
+        # Bracket OCO coerente com a intencao dos testes (stop 20
+        # ticks, alvo 40): gain/loss padrao 100/100 bloquearia no
+        # gate de geometria OCO de 28/12, como deve.
+        "boleta_gain_ticks": 40, "boleta_loss_ticks": 20,
         "prova_simulador_ok": True,
         "prova_simulador_registro": "2026-12-28 simulador boleta ok"})
     # Arquivo de calibração da conta do ambiente, separado por conta.

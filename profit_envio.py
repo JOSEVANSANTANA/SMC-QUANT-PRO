@@ -513,8 +513,112 @@ def bracket_apos_execucao(intencao, offset_pontos=25):
 
 _ATIVO_GENERICO = re.compile(r"^(WIN|WDO|IND|DOL)(FUT)?$")
 
+_TICK_B3 = {"WIN": 5.0, "IND": 5.0, "WDO": 0.5, "DOL": 0.5}
 
-def validar_intencao(cfg, intencao):
+
+def tick_b3(ativo):
+    simbolo = str(ativo or "").upper().strip()
+    for raiz in sorted(_TICK_B3, key=len, reverse=True):
+        if simbolo.startswith(raiz):
+            return _TICK_B3[raiz]
+    return None
+
+
+def geometria_efetiva_boleta(cfg, acao, entry, stop, alvo, ativo):
+    """Stop/alvo que a boleta REALMENTE coloca, pela estrategia OCO.
+
+    A estrategia selecionada na boleta (ex. prova smc 100) nasce com
+    gain/loss em ticks proprios: o bracket nao e o stop/alvo do
+    cenario, e gain_ticks/loss_ticks da config espelhada. Ate
+    28/12/2026 esses campos existiam na tela e nao eram usados em
+    lugar nenhum: o dimensionamento media o stop do cenario (50
+    ticks) e a boleta colocava loss de 100 ticks, risco real o
+    dobro do dimensionado, com R:R efetivo 1:1 contra o minimo 1:2
+    do plano. Aqui a geometria efetiva substitui a do cenario ANTES
+    do piso de qualidade e do dimensionamento. Sem estrategia OCO
+    configurada (gain/loss zerados), devolve a geometria intacta.
+    """
+    envio = normalizar_config_profit(cfg)
+    tick = tick_b3(ativo)
+    try:
+        gain = int(float(envio.get("boleta_gain_ticks") or 0))
+        loss = int(float(envio.get("boleta_loss_ticks") or 0))
+        entry = float(entry); stop = float(stop); alvo = float(alvo)
+    except (TypeError, ValueError):
+        return {"ajustado": False}
+    if not tick or gain <= 0 or loss <= 0 or entry <= 0:
+        return {"ajustado": False}
+    if acao == "BUY":
+        novo_stop, novo_alvo = entry - loss * tick, entry + gain * tick
+    elif acao == "SELL":
+        novo_stop, novo_alvo = entry + loss * tick, entry - gain * tick
+    else:
+        return {"ajustado": False}
+    if abs(novo_stop - stop) < 1e-9 and abs(novo_alvo - alvo) < 1e-9:
+        return {"ajustado": False, "gain_ticks": gain, "loss_ticks": loss,
+                "rr_efetivo": gain / loss if loss else 0}
+    return {
+        "ajustado": True, "stop": novo_stop, "alvo": novo_alvo,
+        "gain_ticks": gain, "loss_ticks": loss,
+        "rr_efetivo": gain / loss if loss else 0,
+        "motivo": (
+            f"OCO da boleta manda na geometria: gain {gain} ticks / "
+            f"loss {loss} ticks (R:R efetivo 1:{gain / loss:.2f}); "
+            f"stop {stop:g} -> {novo_stop:g}, alvo {alvo:g} -> "
+            f"{novo_alvo:g}. Piso e dimensionamento medem o bracket "
+            "que a boleta coloca, nao o do cenario."),
+    }
+
+
+def validar_geometria_oco(cfg, intencao, rr_minimo=None):
+    """Intencao boleta tem de caber no bracket OCO configurado.
+
+    Loss da OCO maior que o stop da intencao = risco real maior que
+    o dimensionado: recusa nomeando os ticks e o ajuste na
+    estrategia. Gain menor que o alvo = alvo que nunca paga.
+    R:R efetivo da OCO abaixo do minimo do plano tambem recusa:
+    gain 100/loss 100 e 1:1, nao passa no piso 1:2 dele.
+    """
+    envio = normalizar_config_profit(cfg)
+    if envio.get("rota") != "boleta":
+        return []
+    tick = tick_b3(intencao.ativo)
+    try:
+        gain = int(float(envio.get("boleta_gain_ticks") or 0))
+        loss = int(float(envio.get("boleta_loss_ticks") or 0))
+    except (TypeError, ValueError):
+        gain = loss = 0
+    if not tick or gain <= 0 or loss <= 0:
+        return []
+    erros = []
+    stop_tk = abs(float(intencao.entry) - float(intencao.stop)) / tick
+    alvo_tk = abs(float(intencao.alvo) - float(intencao.entry)) / tick
+    if loss > stop_tk + 0.5:
+        erros.append(
+            f"bracket OCO loss {loss} ticks maior que o stop "
+            f"dimensionado ({stop_tk:g} ticks): risco real seria "
+            f"{loss / stop_tk:.1f}x o dimensionado; ajustar a "
+            f"estrategia da boleta para loss <= {stop_tk:g} ticks "
+            "ou dimensionar pelo loss da OCO")
+    if gain < alvo_tk - 0.5:
+        erros.append(
+            f"bracket OCO gain {gain} ticks menor que o alvo "
+            f"({alvo_tk:g} ticks): a boleta fecha antes do alvo do "
+            "cenario; ajustar a estrategia ou o alvo")
+    if rr_minimo:
+        rr_oco = gain / loss if loss else 0
+        if rr_oco < float(rr_minimo):
+            erros.append(
+                f"R:R efetivo da OCO 1:{rr_oco:.2f} (gain {gain} / "
+                f"loss {loss} ticks) abaixo do minimo 1:"
+                f"{float(rr_minimo):g} do plano; ajustar a estrategia "
+                f"da boleta (ex. gain {int(float(rr_minimo)) * loss} "
+                f"com loss {loss}, ou loss {gain // int(float(rr_minimo))} "
+                f"com gain {gain}) e espelhar gain/loss na config")
+    return erros
+
+
+def validar_intencao(cfg, intencao, rr_minimo=None):
     """Mismatch conta/moeda/ativo/ambiente: recusa, nunca corrige."""
     envio = normalizar_config_profit(cfg)
     erros = []
@@ -546,6 +650,7 @@ def validar_intencao(cfg, intencao):
     if intencao.lado == "venda" and not (
             intencao.alvo < intencao.entry < intencao.stop):
         erros.append("geometria venda invalida: alvo < entrada < stop")
+    erros += validar_geometria_oco(cfg, intencao, rr_minimo=rr_minimo)
     return erros
 
 
@@ -1137,7 +1242,14 @@ class _IntencaoQtd:
 
 def enviar_ordem_profit(cfg, plano_b3, intencao, transporte=None,
                         registro_path=None, log=None, dll_existe=None,
-                        executor_boleta=None, boleta_estado=None):
+                        executor_boleta=None, boleta_estado=None,
+                        rr_minimo=None):
+    if rr_minimo is None:
+        plano_rr = _plano_b3_da_config(cfg, plano_b3)
+        try:
+            rr_minimo = float(plano_rr.get("rr_minimo") or 0) or None
+        except (TypeError, ValueError):
+            rr_minimo = None
     envio = normalizar_config_profit(cfg)
     if envio.get("rota") == "boleta":
         # Rota alternativa à DLL, conta calibrada. O executor reconfere
@@ -1161,7 +1273,7 @@ def enviar_ordem_profit(cfg, plano_b3, intencao, transporte=None,
         if not ligado:
             raise EnvioProfitDesligado(
                 "Envio Profit bloqueado: " + "; ".join(faltas))
-        erros = validar_intencao(cfg, intencao)
+        erros = validar_intencao(cfg, intencao, rr_minimo=rr_minimo)
         if erros:
             raise EnvioProfitBloqueado(
                 "Intenção Profit recusada: " + "; ".join(erros))
@@ -1178,3 +1290,44 @@ def enviar_ordem_profit(cfg, plano_b3, intencao, transporte=None,
         cfg, plano_b3, transporte, log=log,
         registro_path=registro_path, dll_existe=dll_existe)
     return gerenciador.enviar_intencao(intencao)
+
+
+def ensaio_boleta_preparada(cfg, plano_b3, intencao, executor_boleta=None,
+                            boleta_estado=None, rr_minimo=None):
+    """Ensaio ponta a ponta SEM enviar: portoes, intencao, OCO e
+    boleta preparada conferida por imagem, nenhum clique.
+
+    Devolve dict pronta/motivos/preparo. E a prova que faltava em
+    28/12: a cadeia inteira (sessao fora daqui, botao, calibracao,
+    conta, ativo, quantidade, estrategia, geometria OCO) chegando
+    ao ponto do clique sem clicar. Motivo nomeado quando nao chega.
+    """
+    envio = normalizar_config_profit(cfg)
+    if envio.get("rota") != "boleta":
+        return {"pronta": False,
+                "motivos": ["rota selecionada nao e boleta"]}
+    if executor_boleta is None:
+        return {"pronta": False, "motivos": [
+            "rota boleta sem executor configurado"]}
+    if boleta_estado is None and hasattr(executor_boleta,
+                                         "conferir_conta"):
+        _ok, _mot, boleta_estado = executor_boleta.conferir_conta(
+            intencao.ativo, int(intencao.quantidade))
+    ligado, faltas = pode_enviar_profit(cfg, plano_b3, None, boleta_estado)
+    motivos = list(faltas)
+    if not ligado and not motivos:
+        motivos.append("botao Profit desligado")
+    motivos += validar_intencao(cfg, intencao, rr_minimo=rr_minimo)
+    preparo = None
+    if hasattr(executor_boleta, "preparar_intencao"):
+        preparo = executor_boleta.preparar_intencao(intencao)
+        motivos += list(preparo.get("motivos") or [])
+    else:
+        motivos.append("executor sem preparar_intencao (ensaio)")
+    # Sem duplicar motivo identico de portao e preparo.
+    vistos, unicos = set(), []
+    for m in motivos:
+        if m not in vistos:
+            vistos.add(m); unicos.append(m)
+    return {"pronta": not unicos, "motivos": unicos,
+            "preparo": preparo, "enviou": False}
