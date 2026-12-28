@@ -34,7 +34,9 @@ class TestEstacoes(unittest.TestCase):
         profit = next(e for e in cfg["estacoes"]
                       if e["plataforma"] == "profit")
         self.assertFalse(profit["ativa"])
-        self.assertEqual(profit["execucao"], "somente_analise")
+        self.assertEqual(profit["execucao"], "automatica_profitdll")
+        self.assertFalse(cfg["profit_envio"]["habilitado"])
+        self.assertFalse(cfg["envio_plataformas"]["profit"]["envio_automatico"])
         # idempotente
         self.assertEqual(estacoes.migrar_config(cfg), cfg)
 
@@ -61,7 +63,7 @@ class TestEstacoes(unittest.TestCase):
         self.assertEqual(ctx.conta_id, "conta_b3_profit")
         self.assertEqual(ctx.moeda, "BRL")
         self.assertTrue(ctx.em_sessao)
-        self.assertTrue(ctx.somente_analise)
+        self.assertFalse(ctx.somente_analise)  # capacidade ProfitDLL; botao desligado bloqueia o envio
         reg = estacoes.carimbar({"ativo": "WING27"}, ctx)
         self.assertEqual(reg["conta_id"], "conta_b3_profit")
         self.assertIn("conta_b3_profit", reg["chave_aprendizado"])

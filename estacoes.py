@@ -130,8 +130,12 @@ def normalizar_estacao(estacao, contas_por_id, existentes=()):
     e.setdefault("id", _id_estacao(titulo, set(existentes)))
     e.setdefault("ativo_esperado",
                  "WING27" if plataforma == "profit" else None)
-    # Capacidade, não preferência: Profit não tem rota de envio nesta etapa.
+    # Capacidade, nao preferencia: Tradovate envia por CDP, Profit envia
+    # pela ProfitDLL externa quando o botao dele estiver ligado e todos
+    # os portoes provados (profit_envio). Capacidade nao e autorizacao:
+    # Profit nasce desligado e sem portao nao liga.
     e["execucao"] = ("automatica_cdp" if plataforma == "tradovate"
+                     else "automatica_profitdll" if plataforma == "profit"
                      else "somente_analise")
     e.setdefault("ativa", True)
     conta = contas_por_id.get(e.get("conta_id"))
@@ -203,11 +207,25 @@ def migrar_config(cfg):
         e["motivo_inativa"] = "aguardando Josevan ativar na aba Estações"
         estacoes.append(e)
     novo["estacoes"] = estacoes
-    novo.setdefault("profit_envio", {
-        "habilitado": False, "rota": "profitdll", "modo": "observacao",
-        "licenca_confirmada": False, "roteamento_xp_confirmado": False,
-        "prova_simulador_ok": False,
-    })
+    # Envio automatico POR PLATAFORMA, estado persistido e separado:
+    # Tradovate espelha o interruptor historico tradovate.auto_ativo;
+    # Profit nasce DESLIGADO e so liga com os portoes de profit_envio.
+    try:
+        import profit_envio as _pe
+        envio = _pe.normalizar_config_profit(novo)
+    except Exception:
+        envio = dict(novo.get("profit_envio") or {})
+        envio.setdefault("habilitado", False)
+    novo["profit_envio"] = envio
+    botoes = dict(novo.get("envio_plataformas") or {})
+    tv = dict(botoes.get("tradovate") or {})
+    tv.setdefault("envio_automatico", bool(
+        (novo.get("tradovate") or {}).get("auto_ativo")))
+    botoes["tradovate"] = tv
+    pf = dict(botoes.get("profit") or {})
+    pf["envio_automatico"] = bool(envio.get("habilitado"))
+    botoes["profit"] = pf
+    novo["envio_plataformas"] = botoes
     return novo
 
 
@@ -260,7 +278,9 @@ class ContextoCiclo:
 
     @property
     def somente_analise(self):
-        return self.execucao != "automatica_cdp" or not self.vinculo_valido
+        return self.execucao not in ("automatica_cdp",
+                                     "automatica_profitdll") \
+            or not self.vinculo_valido
 
     def carimbo(self):
         return {

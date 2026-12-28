@@ -81,9 +81,11 @@ except Exception:
 try:
     import estacoes as _estacoes
     import profit_envio as _profit_envio
+    import profit_dll as _profit_dll
 except Exception:
     _estacoes = None
     _profit_envio = None
+    _profit_dll = None
 # Contexto imutável da estação do ciclo atual (multi-conta 28/12).
 _CONTEXTO_CICLO_ATUAL = None
 
@@ -1459,11 +1461,14 @@ def carregar_contas():
                 migrada = _estacoes.migrar_config(cfg)
                 if (migrada.get("contas") != cfg.get("contas")
                         or migrada.get("estacoes") != cfg.get("estacoes")
-                        or migrada.get("profit_envio") != cfg.get("profit_envio")):
+                        or migrada.get("profit_envio") != cfg.get("profit_envio")
+                        or migrada.get("envio_plataformas")
+                        != cfg.get("envio_plataformas")):
                     salvar_config({
                         "contas": migrada["contas"],
                         "estacoes": migrada["estacoes"],
                         "profit_envio": migrada["profit_envio"],
+                        "envio_plataformas": migrada["envio_plataformas"],
                     })
                     contas = migrada["contas"]
             except Exception as e:
@@ -16230,6 +16235,42 @@ class SmcQuantApp(ctk.CTk):
         # fora do modo teste.
         self.tv_cancelar_var = tk.BooleanVar(
             value=tv_cfg.get("cancelar_na_corretora", True))
+        # --- Envio automatico POR PLATAFORMA (28/12) ---
+        # Tradovate e Profit tem botoes separados e persistidos. O da
+        # Tradovate e o historico tv_auto_var (auto_ativo, espelhado em
+        # envio_plataformas.tradovate). O do Profit nasce DESLIGADO e so
+        # liga com todos os portoes de profit_envio provados; config
+        # ligada com portao faltando e tratada como desligada aqui.
+        _cfg_botoes = carregar_config()
+        if _estacoes is not None:
+            try:
+                _cfg_botoes = _estacoes.migrar_config(_cfg_botoes)
+            except Exception:
+                pass
+        _botoes = _cfg_botoes.get("envio_plataformas") or {}
+        if (_botoes.get("tradovate") or {}).get(
+                "envio_automatico") is not None:
+            self.tv_auto_var.set(bool(
+                _botoes["tradovate"]["envio_automatico"]))
+        self.profit_auto_var = tk.BooleanVar(value=False)
+        self._profit_gerenciador = None
+        self._profit_status_var = tk.StringVar(value="")
+        if _profit_envio is not None:
+            try:
+                _ligado_profit, _faltas_profit = \
+                    _profit_envio.botao_profit_ligado(_cfg_botoes)
+                self.profit_auto_var.set(bool(_ligado_profit))
+                if (_cfg_botoes.get("profit_envio") or {}).get(
+                        "habilitado") and not _ligado_profit:
+                    # nao deixa config ligada mentindo: persiste desligado
+                    _desligado = _profit_envio.desligar_profit(
+                        _cfg_botoes)
+                    salvar_config({
+                        "profit_envio": _desligado["profit_envio"],
+                        "envio_plataformas":
+                            _desligado["envio_plataformas"]})
+            except Exception:
+                pass
 
         # --- Modo avançado opcional (desligado por padrão) ---
         advanced_cfg = carregar_config().get("advanced_mode", {})
@@ -16470,24 +16511,379 @@ class SmcQuantApp(ctk.CTk):
             "enviar_duas_ordens_parciais", True))
 
     def _montar_tab_estacoes(self, master):
-        """Aba Estações: janela monitorada vinculada a uma conta."""
+        """Aba Estações: envio por plataforma + janela vinculada a conta."""
         frame = ctk.CTkScrollableFrame(master)
         frame.pack(fill="both", expand=True)
         ctk.CTkLabel(frame, text="ESTAÇÕES DE ANÁLISE",
                      font=ctk.CTkFont(size=16, weight="bold")).pack(pady=8)
         ctk.CTkLabel(frame, wraplength=620, justify="left", text=(
             "Cada janela é uma estação vinculada a UMA conta. "
-            "Profit só aceita conta Profit/B3 e entra somente análise; "
-            "Tradovate só aceita conta Tradovate/Apex. Troca vale do "
-            "próximo ciclo e é recusada com pendência.")).pack(padx=10, pady=4)
-        self._frame_estacoes = frame
+            "Tradovate só aceita conta Tradovate/Apex e envia por CDP; "
+            "Profit só aceita conta Profit/B3 e envia pela ProfitDLL "
+            "externa quando o botão dele estiver ligado e todos os "
+            "portões provados. Troca vale do próximo ciclo e é "
+            "recusada com pendência.")).pack(padx=10, pady=4)
+        self._montar_envio_plataformas(frame)
+        self._frame_estacoes = ctk.CTkFrame(frame, fg_color="transparent")
+        self._frame_estacoes.pack(fill="x")
         self._recarregar_estacoes_ui()
+
+    def _montar_envio_plataformas(self, frame):
+        """Botões ligar/desligar envio automático, um por plataforma."""
+        caixa = ctk.CTkFrame(frame)
+        caixa.pack(fill="x", padx=10, pady=8)
+        ctk.CTkLabel(caixa, text="ENVIO AUTOMÁTICO POR PLATAFORMA",
+                     font=ctk.CTkFont(size=14, weight="bold")).pack(
+                         anchor="w", padx=10, pady=6)
+        ctk.CTkLabel(caixa, wraplength=600, justify="left", text=(
+            "Tradovate e Profit ligam e desligam separados, e o estado "
+            "fica salvo. Profit nasce desligado: ligar exige DLL "
+            "presente e licença válida, roteamento habilitado na "
+            "corretora, conta B3 com margens/risco configurados, prova "
+            "em simulador registrada e estação Profit ativa na conta "
+            "B3. Faltando qualquer portão, o botão não liga e o motivo "
+            "aparece aqui embaixo.")).pack(anchor="w", padx=10, pady=2)
+        ctk.CTkCheckBox(
+            caixa,
+            text="Tradovate: envio automático LIGADO/DESLIGADO",
+            variable=self.tv_auto_var, command=self._tv_salvar_prefs,
+            text_color=COR["texto"], fg_color="#1f8b4c",
+            border_color="#63b3ed", hover_color="#25a35a").pack(
+                anchor="w", padx=10, pady=4)
+        ctk.CTkCheckBox(
+            caixa,
+            text="Profit (ProfitDLL): envio automático LIGADO/DESLIGADO",
+            variable=self.profit_auto_var,
+            command=self._profit_alternar_botao,
+            text_color=COR["texto"], fg_color="#1f8b4c",
+            border_color="#63b3ed", hover_color="#25a35a").pack(
+                anchor="w", padx=10, pady=4)
+        ctk.CTkLabel(caixa, textvariable=self._profit_status_var,
+                     wraplength=600, justify="left",
+                     text_color="#ffcc66").pack(
+                         anchor="w", padx=10, pady=4)
+        self._montar_config_profit(caixa)
+        self._profit_atualizar_status()
+
+    def _montar_config_profit(self, caixa):
+        """Configuração editável do Profit. Segredo só cifrado no cofre."""
+        cfg = carregar_config()
+        if _estacoes is not None:
+            try:
+                cfg = _estacoes.migrar_config(cfg)
+            except Exception:
+                pass
+        envio = (cfg.get("profit_envio") or {}) if _profit_envio else {}
+        if _profit_envio is not None:
+            envio = _profit_envio.normalizar_config_profit(cfg)
+        ctk.CTkLabel(caixa, text="Configuração ProfitDLL",
+                     font=ctk.CTkFont(size=12, weight="bold")).pack(
+                         anchor="w", padx=10, pady=(8, 2))
+        campos = [
+            ("dll_path", "Caminho da ProfitDLL (Win64)",
+             str(envio.get("dll_path") or ""), 420),
+            ("broker_id", "BrokerID (de GetAccounts)",
+             str(envio.get("broker_id") or 0), 120),
+            ("account_id", "Conta de roteamento (account_id)",
+             str(envio.get("account_id") or ""), 220),
+            ("sub_account_id", "Subconta (se houver)",
+             str(envio.get("sub_account_id") or ""), 220),
+            ("corretora", "Corretora", str(envio.get("corretora") or "XP"),
+             120),
+            ("stop_limit_offset_pontos", "Offset do stop limit (pontos)",
+             str(envio.get("stop_limit_offset_pontos") or 25), 90),
+            ("timeout_callback_seg", "Timeout de callback (s)",
+             str(envio.get("timeout_callback_seg") or 15), 90),
+            ("prova_simulador_registro",
+             "Registro da prova em simulador (data/ordem/bracket)",
+             str(envio.get("prova_simulador_registro") or ""), 420),
+        ]
+        self._profit_campos = {}
+        for chave, rotulo, valor, largura in campos:
+            linha = ctk.CTkFrame(caixa, fg_color="transparent")
+            linha.pack(fill="x", padx=10, pady=2)
+            ctk.CTkLabel(linha, text=rotulo, width=250,
+                         anchor="w").pack(side="left")
+            var = tk.StringVar(value=valor)
+            self._profit_campos[chave] = var
+            ctk.CTkEntry(linha, textvariable=var, width=largura).pack(
+                side="left", padx=4)
+        linha = ctk.CTkFrame(caixa, fg_color="transparent")
+        linha.pack(fill="x", padx=10, pady=2)
+        ctk.CTkLabel(linha, text="Ambiente", width=250,
+                     anchor="w").pack(side="left")
+        self._profit_ambiente_var = tk.StringVar(
+            value=str(envio.get("ambiente") or "simulador"))
+        ctk.CTkOptionMenu(linha, variable=self._profit_ambiente_var,
+                          values=["simulador", "real"],
+                          width=160).pack(side="left", padx=4)
+        ctk.CTkLabel(linha, text="Tipo de entrada", width=130,
+                     anchor="w").pack(side="left", padx=(12, 0))
+        self._profit_tipo_entrada_var = tk.StringVar(
+            value=str(envio.get("tipo_entrada") or "limit"))
+        ctk.CTkOptionMenu(linha, variable=self._profit_tipo_entrada_var,
+                          values=["limit", "market"],
+                          width=120).pack(side="left", padx=4)
+        self._profit_checks = {}
+        for chave, rotulo in (
+                ("licenca_confirmada",
+                 "Licença ProfitDLL confirmada com a Nelogica"),
+                ("roteamento_confirmado",
+                 "Roteamento habilitado e confirmado na corretora"),
+                ("prova_simulador_ok",
+                 "Prova completa em simulador feita e registrada")):
+            var = tk.BooleanVar(value=bool(envio.get(chave)))
+            self._profit_checks[chave] = var
+            ctk.CTkCheckBox(caixa, text=rotulo, variable=var,
+                            text_color=COR["texto"]).pack(
+                                anchor="w", padx=10, pady=2)
+        segredos = envio.get("segredos_enc") or {}
+        self._profit_segredos = {}
+        for chave, rotulo in (
+                ("chave_ativacao", "Chave de ativação ProfitDLL"),
+                ("usuario", "Usuário Nelogica"),
+                ("senha_login", "Senha de login Nelogica"),
+                ("senha_roteamento",
+                 "Senha de roteamento da corretora")):
+            linha = ctk.CTkFrame(caixa, fg_color="transparent")
+            linha.pack(fill="x", padx=10, pady=2)
+            salvo = bool(segredos.get(chave + "_enc"))
+            ctk.CTkLabel(
+                linha, width=250, anchor="w",
+                text=rotulo + (" (já no cofre)" if salvo else "")).pack(
+                    side="left")
+            var = tk.StringVar(value="")
+            self._profit_segredos[chave] = var
+            ctk.CTkEntry(linha, textvariable=var, width=260,
+                         show="*").pack(side="left", padx=4)
+        ctk.CTkLabel(caixa, wraplength=600, justify="left",
+                     text_color=COR["dim"], font=ctk.CTkFont(size=11),
+                     text=("Segredo digitado vai cifrado para o cofre do "
+                           "sistema (DPAPI/Chaveiro) e o campo limpa ao "
+                           "salvar. Campo vazio mantém o que já está no "
+                           "cofre. Nada de senha em código, config em "
+                           "claro ou log.")).pack(
+                               anchor="w", padx=10, pady=2)
+        linha = ctk.CTkFrame(caixa, fg_color="transparent")
+        linha.pack(fill="x", padx=10, pady=6)
+        ctk.CTkButton(linha, text="Salvar configuração Profit",
+                      fg_color="#2b6cb0", text_color="#ffffff",
+                      command=self._profit_salvar_config).pack(
+                          side="left", padx=4)
+        ctk.CTkButton(linha, text="Verificar DLL (sem login)",
+                      fg_color="#555555", text_color="#ffffff",
+                      command=self._profit_verificar_dll).pack(
+                          side="left", padx=4)
+
+    def _profit_cfg_migrada(self):
+        cfg = carregar_config()
+        if _estacoes is not None:
+            try:
+                cfg = _estacoes.migrar_config(cfg)
+            except Exception:
+                pass
+        return cfg
+
+    def _profit_atualizar_status(self):
+        if _profit_envio is None:
+            self._profit_status_var.set(
+                "Profit: módulo de envio não carregou; botão inerte.")
+            return []
+        cfg = self._profit_cfg_migrada()
+        ligado, faltas = _profit_envio.botao_profit_ligado(cfg)
+        self.profit_auto_var.set(bool(ligado))
+        if ligado:
+            ambiente = (cfg.get("profit_envio") or {}).get("ambiente")
+            texto = (f"Profit LIGADO em {ambiente}: sugestão da estação "
+                     "Profit envia pela ProfitDLL com bracket OCO nosso. "
+                     "Tradovate segue no botão dela.")
+        elif faltas:
+            texto = ("Profit DESLIGADO. Para ligar falta: "
+                     + "; ".join(faltas) + ".")
+        else:
+            texto = ("Profit DESLIGADO com todos os portões verdes: "
+                     "ligue no botão acima quando quiser.")
+        self._profit_status_var.set(texto)
+        return faltas
+
+    def _profit_alternar_botao(self):
+        if _profit_envio is None:
+            self.profit_auto_var.set(False)
+            return
+        cfg = self._profit_cfg_migrada()
+        if self.profit_auto_var.get():
+            ok, faltas, novo = _profit_envio.tentar_ligar_profit(cfg)
+            salvar_config({"profit_envio": novo["profit_envio"],
+                           "envio_plataformas":
+                               novo["envio_plataformas"]})
+            if ok:
+                ambiente = novo["profit_envio"].get("ambiente")
+                self.log(f"🎯 Envio automático Profit LIGADO "
+                         f"({ambiente}, ProfitDLL). Tradovate não mudou.")
+            else:
+                self.profit_auto_var.set(False)
+                self.log("🚫 Botão Profit NÃO ligou. Falta: "
+                         + "; ".join(faltas))
+        else:
+            novo = _profit_envio.desligar_profit(cfg)
+            salvar_config({"profit_envio": novo["profit_envio"],
+                           "envio_plataformas":
+                               novo["envio_plataformas"]})
+            self.log("🎯 Envio automático Profit DESLIGADO. Entrada nova "
+                     "não sai; bracket de posição aberta continua sendo "
+                     "gerenciado até zerar.")
+        self._profit_atualizar_status()
+
+    def _profit_salvar_config(self):
+        if _profit_envio is None:
+            return
+        cfg = self._profit_cfg_migrada()
+        envio = _profit_envio.normalizar_config_profit(cfg)
+        try:
+            envio["broker_id"] = int(
+                self._profit_campos["broker_id"].get() or 0)
+            envio["stop_limit_offset_pontos"] = float(
+                self._profit_campos["stop_limit_offset_pontos"].get()
+                or 25)
+            envio["timeout_callback_seg"] = float(
+                self._profit_campos["timeout_callback_seg"].get() or 15)
+        except ValueError:
+            self.log("🚫 Configuração Profit não salva: broker, offset "
+                     "e timeout precisam ser números.")
+            return
+        for chave in ("dll_path", "account_id", "sub_account_id",
+                      "corretora", "prova_simulador_registro"):
+            envio[chave] = self._profit_campos[chave].get().strip()
+        envio["ambiente"] = self._profit_ambiente_var.get()
+        envio["tipo_entrada"] = self._profit_tipo_entrada_var.get()
+        for chave, var in self._profit_checks.items():
+            envio[chave] = bool(var.get())
+        segredos = dict(envio.get("segredos_enc") or {})
+        for chave, var in self._profit_segredos.items():
+            valor = var.get().strip()
+            if valor:
+                segredos[chave + "_enc"] = dpapi_encrypt(
+                    valor, f"profit_{chave}")
+            var.set("")
+        envio["segredos_enc"] = segredos
+        cfg["profit_envio"] = envio
+        # salvar config que fecha portão desliga o botão na hora
+        ligado, faltas = _profit_envio.botao_profit_ligado(cfg)
+        envio["habilitado"] = bool(ligado)
+        botoes = dict(cfg.get("envio_plataformas") or {})
+        botoes["profit"] = {"envio_automatico": bool(ligado)}
+        salvar_config({"profit_envio": envio,
+                       "envio_plataformas": botoes})
+        self.log("💾 Configuração Profit salva (segredos só cifrados "
+                 "no cofre).")
+        if faltas and not ligado:
+            self.log("Profit segue DESLIGADO. Falta: "
+                     + "; ".join(faltas))
+        self._profit_atualizar_status()
+        self._recarregar_estacoes_ui()
+
+    def _profit_verificar_dll(self):
+        if _profit_dll is None or _profit_envio is None:
+            self.log("🚫 ProfitDLL: adaptador não carregou.")
+            return
+        cfg = self._profit_cfg_migrada()
+        envio = _profit_envio.normalizar_config_profit(cfg)
+        adaptador = _profit_dll.ProfitDLLNativa(envio, log=self.log)
+        try:
+            resultado = adaptador.verificar_sem_login()
+        except Exception as e:
+            self.log(f"🚫 Verificação da ProfitDLL: {e}")
+            return
+        self.log("✅ ProfitDLL presente e com os exports de roteamento "
+                 f"({resultado['dll_path']}). Sem login e sem ordem "
+                 "nesta verificação.")
+
+    def _profit_segredos_do_cofre(self, envio):
+        segredos = {}
+        for chave, cifrado in (envio.get("segredos_enc") or {}).items():
+            nome = chave[:-4] if chave.endswith("_enc") else chave
+            segredos[nome] = dpapi_decrypt(cifrado) if cifrado else ""
+        return segredos
+
+    def _profit_gerenciador_ativo(self):
+        if _profit_envio is None or _profit_dll is None:
+            raise RuntimeError("adaptador ProfitDLL não carregou")
+        if self._profit_gerenciador is not None:
+            # config pode ter mudado: botões/portões leem a config viva
+            self._profit_gerenciador.cfg = self._profit_cfg_migrada()
+            return self._profit_gerenciador
+        cfg = self._profit_cfg_migrada()
+        envio = _profit_envio.normalizar_config_profit(cfg)
+        transporte = _profit_dll.ProfitDLLNativa(
+            envio,
+            segredos=lambda: self._profit_segredos_do_cofre(
+                _profit_envio.normalizar_config_profit(
+                    self._profit_cfg_migrada())),
+            log=self.log)
+        registro = os.path.join(
+            os.path.dirname(CONFIG_FILE), "profit_ordens.jsonl")
+        self._profit_gerenciador = _profit_envio.GerenciadorEnvioProfit(
+            cfg, transporte=transporte, log=self.log,
+            registro_path=registro)
+        return self._profit_gerenciador
+
+    def _enviar_profit_automatico(self, sinal_id, acao, ativo,
+                                  contratos, entry, stop, tp1, tp2):
+        """Despacha a sugestão da estação Profit pela ProfitDLL.
+
+        Roda em thread: conectar a DLL pode esperar callback de estado
+        e o ciclo de análise não pode travar nisso. Falha vira log e
+        aviso, nunca ordem pela Tradovate.
+        """
+        def _trabalho():
+            try:
+                gerenciador = self._profit_gerenciador_ativo()
+                if not gerenciador.transporte.pronto():
+                    gerenciador.conectar(timeout_seg=30)
+                cfg = self._profit_cfg_migrada()
+                envio = _profit_envio.normalizar_config_profit(cfg)
+                lado = "compra" if acao == "BUY" else "venda"
+                # parciais como na Tradovate: metade TP1, resto TP2;
+                # sem parciais ou 1 contrato, alvo único no TP2/TP1.
+                if contratos >= 2 and tp1 and tp2 \
+                        and self._enviar_duas_ordens():
+                    parcial = max(1, contratos // 2)
+                    pernas = [(parcial, tp1, "tp1"),
+                              (contratos - parcial, tp2, "tp2")]
+                else:
+                    pernas = [(contratos, tp2 or tp1, "unico")]
+                for qtd, alvo, rotulo in pernas:
+                    intencao = _profit_envio.IntencaoOrdemProfit(
+                        conta_id=envio.get("conta_id_smc")
+                        or "conta_b3_profit",
+                        ativo=str(ativo).upper(), lado=lado,
+                        quantidade=int(qtd), entry=float(entry),
+                        stop=float(stop), alvo=float(alvo),
+                        moeda="BRL",
+                        ambiente=envio.get("ambiente") or "simulador",
+                        id_interno=f"profit-{sinal_id}-{rotulo}")
+                    resultado = gerenciador.enviar_intencao(intencao)
+                    self.log(
+                        f"🎯 Profit {rotulo}: {resultado.status}, "
+                        f"LocalOrderID {resultado.local_order_id}, "
+                        f"{qtd} {ativo} alvo {alvo} stop {stop}.")
+            except Exception as e:
+                self.log(f"🚫 Envio Profit não saiu: {e}. Nenhuma ordem "
+                         "foi mandada pela Tradovate no lugar.")
+                try:
+                    self._chat_feed(
+                        f"🚫 Não executei no Profit: {e}")
+                except Exception:
+                    pass
+        threading.Thread(target=_trabalho, daemon=True,
+                         name="profit-envio").start()
+        return True
 
     def _recarregar_estacoes_ui(self):
         frame = getattr(self, "_frame_estacoes", None)
         if frame is None or _estacoes is None:
             return
-        for filho in list(frame.winfo_children())[2:]:
+        for filho in list(frame.winfo_children()):
             filho.destroy()
         cfg = _estacoes.migrar_config(carregar_config())
         contas = cfg.get("contas") or []
@@ -16570,8 +16966,10 @@ class SmcQuantApp(ctk.CTk):
                           "risco, meta, drawdown, máximo WIN, operações e "
                           "custo por contrato na aba Plano de Trading com "
                           "esta conta selecionada. Zero = não dimensiona. "
-                          "Envio Profit desligado até licença ProfitDLL, "
-                          "roteamento XP, prova em simulador e seu aval.")
+                          "Botão do Profit na aba Estações: nasce "
+                          "desligado e só liga com DLL/licença, "
+                          "roteamento, margens/risco, prova em "
+                          "simulador e estação ativa provados.")
             ctk.CTkLabel(frame, text=texto, wraplength=620,
                          justify="left").pack(anchor="w", padx=10, pady=8)
 
@@ -18230,6 +18628,9 @@ class SmcQuantApp(ctk.CTk):
             "enviar_duas_ordens_parciais": bool(
                 getattr(self, "tv_parciais_var", None) is None
                 or self.tv_parciais_var.get()),
+        }, "envio_plataformas": {
+            "tradovate": {"envio_automatico": bool(
+                self.tv_auto_var.get())},
         }})
         _parciais_agora = bool(
             getattr(self, "tv_parciais_var", None) is None
@@ -34960,7 +35361,10 @@ class SmcQuantApp(ctk.CTk):
                             # Dimensionamento de posição com base no Plano da Mesa
                             # (Margem, Risco%, Drawdown) e no valor por ponto do
                             # ativo identificado no gráfico, na CONTA SELECIONADA.
-                            if _CONTEXTO_CICLO_ATUAL is not None and _CONTEXTO_CICLO_ATUAL.somente_analise:
+                            if _CONTEXTO_CICLO_ATUAL is not None and (
+                                    _CONTEXTO_CICLO_ATUAL.somente_analise
+                                    or _CONTEXTO_CICLO_ATUAL.plataforma
+                                    == "profit"):
                                 plano, _folego_lido = plano_da_estacao(_CONTEXTO_CICLO_ATUAL), None
                             else:
                                 plano, _folego_lido = \
@@ -34975,7 +35379,10 @@ class SmcQuantApp(ctk.CTk):
                                 atr_referencia_pts=plano.get("atr_referencia_pts"),
                                 apenas_sugestao=(modo_execucao_e_sugestao(plano)
                                     or bool(_CONTEXTO_CICLO_ATUAL is not None
-                                            and _CONTEXTO_CICLO_ATUAL.somente_analise)))
+                                            and (_CONTEXTO_CICLO_ATUAL.somente_analise
+                                                 or (_CONTEXTO_CICLO_ATUAL.plataforma == "profit"
+                                                     and not (getattr(self, "profit_auto_var", None)
+                                                              and self.profit_auto_var.get()))))))
 
                             # R:R do relatório é SEMPRE calculado dos preços reais (nunca
                             # vem do texto da IA), e agora do ALVO QUE DE FATO APROVOU.
@@ -35168,8 +35575,26 @@ class SmcQuantApp(ctk.CTk):
                             _fuga_virada = bool(_virada_recente) and (
                                 probabilidade >= PROB_MINIMA_FUGA_VIRADA
                                 and rr_sinal >= RR_MINIMO_FUGA_VIRADA)
+                            _ctx_ciclo = _CONTEXTO_CICLO_ATUAL
+                            _eh_profit = bool(
+                                _ctx_ciclo is not None
+                                and _ctx_ciclo.plataforma == "profit")
                             _autonomo = (self._modo_autonomo() and not _e_aumento and (not _virada_recente or _fuga_virada)
-                                        and not (_CONTEXTO_CICLO_ATUAL is not None and _CONTEXTO_CICLO_ATUAL.somente_analise))
+                                        and not _eh_profit
+                                        and not (_ctx_ciclo is not None and _ctx_ciclo.somente_analise))
+                            # Profit: botao proprio + portoes. Botao ligado
+                            # com portao faltando nao anuncia execucao e
+                            # diz exatamente o que falta.
+                            _profit_ligado = False
+                            _profit_faltas = []
+                            if _eh_profit and _profit_envio is not None:
+                                _profit_ligado, _profit_faltas = \
+                                    _profit_envio.botao_profit_ligado(
+                                        self._profit_cfg_migrada())
+                            _autonomo_profit = bool(
+                                _eh_profit and _profit_ligado
+                                and not _e_aumento
+                                and (not _virada_recente or _fuga_virada))
                             # ANUNCIO HONESTO (23/12 22:47): card dizia
                             # EXECUTANDO com 2 ctr e o gate do envio barrou
                             # no sizing recalculado. Agora o gate roda ANTES
@@ -35186,20 +35611,24 @@ class SmcQuantApp(ctk.CTk):
                                     _motivo_gate_previo = str(_e_gate_previo)
                             _autonomo_anuncio = (
                                 anuncio_execucao_permitido(
-                                    _autonomo, sizing.get("contratos"),
+                                    _autonomo or _autonomo_profit,
+                                    sizing.get("contratos"),
                                     _gate_ok_previo)
                                 if _pacote is not None else bool(
-                                    _autonomo and _gate_ok_previo
+                                    (_autonomo or _autonomo_profit)
+                                    and _gate_ok_previo
                                     and (sizing.get("contratos") or 0) > 0))
                             _bloqueio_autonomo = bool(
-                                _autonomo and not _autonomo_anuncio)
+                                (_autonomo or _autonomo_profit)
+                                and not _autonomo_anuncio)
                             # 24/12: automacao ligada nao pede ACATAR.
                             # Virada de lado e aumento sao gates de
                             # seguranca: seguram, informam a causa e o
                             # proximo ciclo reavalia. Popup de acatar com
                             # automacao ligada foi a queixa dele.
                             _seguranca_autonomo = bool(
-                                self._modo_autonomo()
+                                ((self._modo_autonomo() and not _eh_profit)
+                                 or (_eh_profit and _profit_ligado))
                                 and not _autonomo_anuncio
                                 and (_e_aumento
                                      or (_virada_recente and not _fuga_virada)))
@@ -35214,14 +35643,24 @@ class SmcQuantApp(ctk.CTk):
                                     "nao entro sozinha no ciclo da virada, "
                                     "proximo ciclo reavalia")
                             _dry_teste = bool(
-                                self._tradovate_preferencia("dry_run"))
+                                not _eh_profit
+                                and self._tradovate_preferencia("dry_run"))
                             if _pacote is not None:
                                 self.log("📐 " + resumo_sizing(sizing))
                             if _bloqueio_autonomo and not _motivo_gate_previo:
                                 _motivo_gate_previo = (
                                     sizing.get("motivo_limite")
                                     or "o plano dimensionou zero contrato")
-                            if _autonomo_anuncio:
+                            if _autonomo_anuncio and _eh_profit:
+                                _bloco_execucao_wpp = (
+                                    "🤖 *VAI EXECUTAR SOZINHA NO PROFIT* "
+                                    "(ProfitDLL, conta B3) — preparando o "
+                                    "envio, ainda nao enviada.\n"
+                                    "Confirmo em seguida com o "
+                                    "LocalOrderID. Para parar entradas "
+                                    "novas, desligue o botão do Profit "
+                                    "na aba Estações.\n\n")
+                            elif _autonomo_anuncio:
                                 _bloco_execucao_wpp = (
                                     ("🧪 *ENSAIO SOZINHA, SEM ENVIO* — modo "
                                      "teste ligado, nenhuma ordem vai para "
@@ -35369,7 +35808,32 @@ class SmcQuantApp(ctk.CTk):
                             # INTERRUPTOR: se ele está ligado e mesmo assim eu
                             # não vou executar, ele precisa saber POR QUE —
                             # silêncio pareceria falha.
-                            if self._modo_autonomo() and _e_aumento:
+                            if _autonomo_profit and _autonomo_anuncio:
+                                self._enviar_profit_automatico(
+                                    novo_sinal_id, acao, ativo,
+                                    int(sizing.get("contratos") or 0),
+                                    sinal_ativo["entry"],
+                                    sinal_ativo["stop"],
+                                    sinal_ativo.get("tp1"),
+                                    sinal_ativo.get("tp2"))
+                            elif _eh_profit and _profit_ligado and (
+                                    _e_aumento or (_virada_recente
+                                                   and not _fuga_virada)):
+                                aviso_profit = (
+                                    f"✋ NÃO executei sozinha no Profit o "
+                                    f"{acao} {ativo}: "
+                                    + ("é AUMENTO de posição aberta; somar "
+                                       "risco é decisão sua."
+                                       if _e_aumento else
+                                       "cenário acabou de virar de lado; "
+                                       "próximo ciclo reavalia."))
+                                self.log(aviso_profit)
+                                self._chat_feed(aviso_profit)
+                            elif _eh_profit and _bloqueio_autonomo:
+                                self.log(
+                                    "🤖 NÃO executei sozinha no Profit: "
+                                    f"{_motivo_gate_previo}.")
+                            elif self._modo_autonomo() and not _eh_profit and _e_aumento:
                                 aviso_aum = (
                                     f"✋ NÃO executei sozinha o {acao} {ativo}: "
                                     "é AUMENTO de uma posição que já está "
@@ -35381,7 +35845,9 @@ class SmcQuantApp(ctk.CTk):
                                 self.log(aviso_aum)
                                 self._chat_feed(aviso_aum)
                             elif self._modo_autonomo() and _virada_recente and not _fuga_virada:
-                                aviso_vir = (
+                                # Profit tem ramo proprio acima; este
+                                # aviso e do Tradovate.
+                                aviso_vir = None if _eh_profit else (
                                     f"↔️ NÃO executei sozinha o {acao} {ativo}: "
                                     "o cenário acabou de virar de lado "
                                     f"(últimos {JANELA_VIRADA_SEG // 60} min) "
@@ -35389,8 +35855,9 @@ class SmcQuantApp(ctk.CTk):
                                     "padrão que tomou stop nas duas pontas em "
                                     "03/12. A sugestão está no diário — acate "
                                     "você mesmo se quiser entrar.")
-                                self.log(aviso_vir)
-                                self._chat_feed(aviso_vir)
+                                if aviso_vir:
+                                    self.log(aviso_vir)
+                                    self._chat_feed(aviso_vir)
                             # `_autonomo` já é False quando é _e_aumento ou
                             # _virada_recente (decidido junto da mensagem do
                             # WhatsApp, acima) — este elif não precisa
