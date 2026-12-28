@@ -21,6 +21,7 @@ ultimo fechamento. Fora disso e ATR velho e nao libera ordem nova.
 import datetime
 import json
 import os
+import re
 import time
 
 VALIDADE_BASE_S = 600
@@ -241,3 +242,185 @@ def atr_persistido_valido(estado, ativo, timeframe_segundos, agora=None,
     ok, _motivo = registro_fresco(reg, ativo, timeframe_segundos,
                                   agora=agora, preco_atual=preco_atual)
     return float(reg["atr"]) if ok else None
+
+
+# ----------------------------------------------------------------------
+# ATR da estacao sem fita (Profit/WIN, 28/12/2026)
+#
+# O defeito das 17h40: BUY WING27 74% nao dimensionou sem ATR fresco.
+# A semente preco-ciclo misturava escalas da MESMA cotacao (168.905 e
+# 169605, ponto de milhar pt-BR lido como decimal) e o balde inteiro
+# era descartado como "fita misturada". Alem disso a semente era
+# filtrada so pela raiz (WIN), sem plataforma, sem contrato completo
+# e sem timeframe: memoria de outro contrato ou de outra janela
+# entrava como se fosse leitura da estacao Profit.
+#
+# Regra daqui: ATR do WIN nasce SO de leituras carimbadas da estacao
+# Profit do contrato atual (ex.: WING27), separadas por contrato e
+# timeframe, com validade fresca. Sem ATR(14) completo (15 candles
+# fechados consecutivos do timeframe), fallback deterministico =
+# amplitude recente (max-min) das leituras da estacao na janela de
+# 3 timeframes, com minimo de leituras e de abrangencia. Sem base
+# suficiente, devolve None: numero sem base nao se inventa.
+# ----------------------------------------------------------------------
+
+_RAIZES_ESCALA_MILHAR = ("WIN", "IND")
+
+
+def contrato_completo(simbolo):
+    """'wing27' -> 'WING27'. Nao abrevia ano: WING7 e ambiguo."""
+    return re.sub(r"[^A-Z0-9]", "", str(simbolo or "").strip().upper())
+
+
+def normalizar_preco_leitura(ativo, preco):
+    """Preco de leitura na escala de pontos do contrato, ou None.
+
+    WIN/IND cotam em dezenas de milhares de pontos e a tela pt-BR
+    escreve 169.520: a leitura as vezes devolve 169.52 ou 168.905
+    (ponto de milhar como decimal). Valor entre 50 e 1000 nesses
+    ativos e a forma em milhares, x1000. Valor entre 1000 e 10000 e
+    truncado/ambiguo: None, nao se chuta. Outros ativos intactos.
+    """
+    p = _f(preco)
+    if p is None or p <= 0:
+        return None
+    simbolo = contrato_completo(ativo)
+    if simbolo.startswith(_RAIZES_ESCALA_MILHAR):
+        if 50.0 <= p < 1000.0:
+            return p * 1000.0
+        if p < 10000.0:
+            return None
+    return p
+
+
+def filtrar_pontos_estacao(pontos, contrato, plataforma="profit",
+                           agora=None):
+    """So leituras carimbadas da estacao daquele contrato.
+
+    Exige plataforma igual, contrato completo igual (campo `contrato`
+    gravado na leitura; simbolo abreviado legado, sem carimbo, nao
+    prova contrato nem estacao e fica fora), preco normalizavel e
+    carimbo nao futuro. Devolve [{ts, preco, contrato, plataforma,
+    estacao_id, timeframe_segundos}] ordenado.
+    """
+    alvo = contrato_completo(contrato)
+    plat = str(plataforma or "").strip().lower()
+    agora = time.time() if agora is None else float(agora)
+    saida = []
+    for ponto in pontos or []:
+        if not isinstance(ponto, dict):
+            continue
+        if str(ponto.get("plataforma") or "").strip().lower() != plat:
+            continue
+        if contrato_completo(ponto.get("contrato")) != alvo or not alvo:
+            continue
+        ts = _ts_ponto(ponto)
+        preco = normalizar_preco_leitura(
+            alvo, ponto.get("preco_atual", ponto.get("preco")))
+        if ts is None or preco is None or ts > agora + 60:
+            continue
+        saida.append({
+            "ts": ts, "preco": preco, "preco_atual": preco,
+            "contrato": alvo, "plataforma": plat,
+            "estacao_id": ponto.get("estacao_id"),
+            "timeframe_segundos": ponto.get("timeframe_segundos"),
+        })
+    saida.sort(key=lambda p: p["ts"])
+    return saida
+
+
+def _true_ranges(candles):
+    trs = []
+    anterior = None
+    for c in candles or []:
+        if anterior is None:
+            trs.append(float(c["maxima"]) - float(c["minima"]))
+        else:
+            trs.append(max(float(c["maxima"]) - float(c["minima"]),
+                           abs(float(c["maxima"]) - anterior),
+                           abs(float(c["minima"]) - anterior)))
+        anterior = float(c["fechamento"])
+    return trs
+
+
+def atr_estacao(pontos_brutos, contrato, timeframe_segundos, agora=None,
+                plataforma="profit"):
+    """ATR/fallback das leituras da estacao, ou None sem base fresca.
+
+    Devolve dict com atr, fonte (texto pronto para log), contrato,
+    timeframe_segundos, ultimo_candle_fim, ultimo_fechamento,
+    n_leituras e n_candles_fechados. Separado por contrato+timeframe
+    por construcao: quem chama guarda em (contrato, tf).
+    """
+    agora = time.time() if agora is None else float(agora)
+    tf = int(float(timeframe_segundos))
+    if tf <= 0:
+        return None
+    pontos = filtrar_pontos_estacao(pontos_brutos, contrato,
+                                    plataforma=plataforma, agora=agora)
+    if not pontos:
+        return None
+    validade = validade_para_tf(tf)
+    ultimo = pontos[-1]
+    if agora - ultimo["ts"] > validade:
+        return None
+    candles = candles_de_precos(pontos, tf)
+    fechados = [c for c in candles if float(c["inicio"]) + tf <= agora]
+    # ATR(14) de verdade: 15 candles fechados CONSECUTIVOS do tf.
+    consecutivos = []
+    for c in reversed(fechados):
+        if consecutivos and abs(float(consecutivos[0]["inicio"])
+                                - float(c["inicio"]) - tf) > 1:
+            break
+        consecutivos.insert(0, c)
+    if len(consecutivos) >= 15:
+        ultimos = consecutivos[-15:]
+        fim = float(ultimos[-1]["inicio"]) + tf
+        if agora - fim <= validade:
+            trs = _true_ranges(ultimos)
+            atr = sum(trs[1:]) / 14.0
+            if atr > 0 and abs(ultimo["preco"]
+                               - float(ultimos[-1]["fechamento"])) <= 3.0 * atr:
+                return {
+                    "atr": float(atr),
+                    "fonte": ("leituras da estacao %s %s (ATR14, %d candles "
+                              "fechados de %ds)"
+                              % (plataforma, contrato_completo(contrato),
+                                 len(ultimos), tf)),
+                    "contrato": contrato_completo(contrato),
+                    "timeframe_segundos": tf,
+                    "ultimo_candle_fim": fim,
+                    "ultimo_fechamento": float(ultimos[-1]["fechamento"]),
+                    "n_leituras": len(pontos),
+                    "n_candles_fechados": len(fechados),
+                    "fallback": False,
+                }
+    # Fallback deterministico: amplitude recente das leituras da
+    # estacao na janela de 3 timeframes. Minimo de 5 leituras
+    # abrangendo pelo menos 1 timeframe; amplitude zero nao serve.
+    janela = 3 * tf
+    recentes = [p for p in pontos if p["ts"] >= agora - janela]
+    if len(recentes) < 5:
+        return None
+    abrangencia = recentes[-1]["ts"] - recentes[0]["ts"]
+    if abrangencia < tf:
+        return None
+    precos = [p["preco"] for p in recentes]
+    amplitude = max(precos) - min(precos)
+    if amplitude <= 0:
+        return None
+    fim = (float(fechados[-1]["inicio"]) + tf) if fechados else ultimo["ts"]
+    return {
+        "atr": float(amplitude),
+        "fonte": ("amplitude recente das leituras da estacao %s %s "
+                  "(fallback sem ATR14: max-min de %d leituras em %ds)"
+                  % (plataforma, contrato_completo(contrato),
+                     len(recentes), janela)),
+        "contrato": contrato_completo(contrato),
+        "timeframe_segundos": tf,
+        "ultimo_candle_fim": fim,
+        "ultimo_fechamento": ultimo["preco"],
+        "n_leituras": len(recentes),
+        "n_candles_fechados": len(fechados),
+        "fallback": True,
+    }

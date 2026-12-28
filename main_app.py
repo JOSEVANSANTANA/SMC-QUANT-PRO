@@ -810,7 +810,9 @@ def caminho_do_log_de_preco(dia=None, pasta=None):
     return os.path.join(pasta, f"preco-ciclo-{dia.isoformat()}.jsonl")
 
 
-def registrar_preco_do_ciclo(simbolo, preco_atual, pasta=None, agora=None):
+def registrar_preco_do_ciclo(simbolo, preco_atual, pasta=None, agora=None,
+                             plataforma=None, contrato=None,
+                             estacao_id=None, timeframe_segundos=None):
     """Grava o preço lido NESTE ciclo — um por ciclo, para calibrar stops.
 
     Fica em arquivo separado do diário técnico de propósito: o motor-*.jsonl
@@ -832,6 +834,14 @@ def registrar_preco_do_ciclo(simbolo, preco_atual, pasta=None, agora=None):
             return False
         if preco <= 0:
             return False
+        # Escala pt-BR do WIN: 169.52 e 169520 pontos, nao outro preco.
+        # Gravar normalizado impede a semente do ATR de misturar
+        # 168.905 com 169605 e descartar o balde inteiro (28/12 17h40).
+        if _atr_persist is not None:
+            preco = _atr_persist.normalizar_preco_leitura(
+                contrato or simbolo, preco)
+            if preco is None:
+                return False
         pasta = pasta or DIARIO_TECNICO_DIR
         os.makedirs(pasta, exist_ok=True)
         caminho = caminho_do_log_de_preco(agora, pasta)
@@ -840,8 +850,13 @@ def registrar_preco_do_ciclo(simbolo, preco_atual, pasta=None, agora=None):
                 return False
         except OSError:
             pass
-        linha = linha_de_evento("preco_ciclo", agora=agora,
-                                simbolo=simbolo, preco_atual=preco)
+        linha = linha_de_evento(
+            "preco_ciclo", agora=agora, simbolo=simbolo,
+            preco_atual=preco, plataforma=plataforma,
+            contrato=(re.sub(r"[^A-Z0-9]", "", str(contrato).upper())
+                      if contrato else None),
+            estacao_id=estacao_id,
+            timeframe_segundos=timeframe_segundos)
         with open(caminho, "a", encoding="utf-8") as fh:
             fh.write(linha + "\n")
         return True
@@ -4239,7 +4254,8 @@ def ajustar_stop_ao_piso_da_faixa(acao, entry, stop, asset_symbol,
 
 
 def faixa_de_stop_dinamica(asset_symbol, atr_por_ativo=None, negocios_por_ativo=None, agora=None,
-                           atr_por_ativo_tf=None, timeframe_segundos=None):
+                           atr_por_ativo_tf=None, timeframe_segundos=None,
+                           contrato_estacao=None):
     """Faixa (mín, máx) em ticks adaptada à volatilidade real do dia quando disponível.
 
     Em dias normais/calmos preserva a faixa fixa do contrato (`FAIXA_TICKS_STOP`).
@@ -4255,7 +4271,7 @@ def faixa_de_stop_dinamica(asset_symbol, atr_por_ativo=None, negocios_por_ativo=
     if not tick or tick <= 0:
         return fixa
 
-    chave = raiz_do_contrato(asset_symbol) or str(asset_symbol).upper()
+    chave = chave_atr_do_ativo(asset_symbol, contrato_estacao)
     agora_ts = time.time() if agora is None else float(agora)
     vol_pts = None
 
@@ -11973,6 +11989,18 @@ def raiz_do_contrato(simbolo):
                 or re.fullmatch(r"\d{1,2}!", resto):
             return raiz
     return None
+
+
+def chave_atr_do_ativo(ativo, contrato_estacao=None):
+    """Chave do balde ATR: contrato completo da estacao, senao raiz.
+
+    WIN da estacao Profit e WING27, nao a raiz WIN: outro contrato
+    WIN nao pode herdar nem contaminar o ATR deste. Tradovate segue
+    pela raiz da fita (MES), como antes. FUNCAO PURA.
+    """
+    if contrato_estacao:
+        return re.sub(r"[^A-Z0-9]", "", str(contrato_estacao).upper())
+    return raiz_do_contrato(ativo) or str(ativo or "").upper()
 
 
 def simbolo_de_cotacao_do_ativo(ativo):
@@ -27743,6 +27771,85 @@ class SmcQuantApp(ctk.CTk):
         self._atr_semente_cache = (chave, agora, pontos)
         return pontos
 
+    def _pontos_estacao_para_atr(self, contrato, plataforma="profit"):
+        """Leituras carimbadas da estacao de HOJE, para o ATR dela.
+
+        Sem ontem, sem raiz, sem outra janela: o filtro de contrato
+        completo + plataforma mora em atr_persistencia. Cache curto
+        porque o ciclo mede a cada minuto e o arquivo cresce.
+        """
+        chave_cache = (str(plataforma or "").lower(),
+                       re.sub(r"[^A-Z0-9]", "", str(contrato or "").upper()))
+        cache = getattr(self, "_atr_estacao_cache", None)
+        agora = time.time()
+        if cache and cache[0] == chave_cache and agora - cache[1] < 30:
+            return cache[2]
+        pontos = []
+        try:
+            caminho = caminho_do_log_de_preco(datetime.date.today())
+            if os.path.exists(caminho):
+                with open(caminho, encoding="utf-8") as fh:
+                    for linha in fh:
+                        try:
+                            pontos.append(json.loads(linha))
+                        except Exception:
+                            continue
+        except Exception:
+            pontos = []
+        self._atr_estacao_cache = (chave_cache, agora, pontos)
+        return pontos
+
+    def _medir_atr_da_estacao(self, contrato, plataforma, tempos_segundos=None):
+        """ATR do contrato da estacao sem fita, das leituras dela.
+
+        Profit/WIN nao tem fita no CDP: o ATR nasce das leituras
+        carimbadas da propria estacao (contrato atual, timeframe do
+        gatilho), com fallback de amplitude recente quando nao ha
+        ATR14 completo. Nunca fita MES, nunca memoria de outro
+        contrato, nunca numero sem base: sem base fresca, loga a
+        fonte que faltou e nao guarda nada.
+        """
+        if _atr_persist is None or not contrato:
+            return
+        tempos = sorted({300} | {int(round(float(t)))
+                                 for t in (tempos_segundos or [])
+                                 if t and 15 <= float(t) <= 3600})
+        if not hasattr(self, "_atr_por_ativo_tf"):
+            self._atr_por_ativo_tf = {}
+        pontos = self._pontos_estacao_para_atr(contrato, plataforma)
+        tick = tick_do_ativo(contrato)
+        for seg in tempos:
+            reg = _atr_persist.atr_estacao(
+                pontos, contrato, seg, plataforma=plataforma)
+            chave = (chave_atr_do_ativo(contrato, contrato), seg)
+            if reg is None:
+                self._atr_por_ativo_tf.pop(chave, None)
+                aviso = getattr(self, "_avisou_atr_estacao_sem_base", None)
+                if aviso != chave:
+                    self._avisou_atr_estacao_sem_base = chave
+                    self.log(
+                        f"📏 ATR {contrato} {seg}s: sem base fresca nas "
+                        f"leituras da estacao {plataforma} (contrato "
+                        "atual, timeframe do gatilho); nao uso fita de "
+                        "outro ativo nem memoria antiga.")
+                continue
+            self._avisou_atr_estacao_sem_base = None
+            self._atr_por_ativo_tf[chave] = {
+                "atr": float(reg["atr"]), "ts": time.time(),
+                "timeframe_segundos": seg,
+                "ultimo_candle_fim": reg.get("ultimo_candle_fim"),
+                "ultimo_fechamento": reg.get("ultimo_fechamento"),
+                "fonte": reg.get("fonte"),
+                "contrato": reg.get("contrato"),
+                "fallback": bool(reg.get("fallback")),
+            }
+            rotulo = rotulo_timeframe(seg) if rotulo_timeframe else f"{seg}s"
+            self.log(
+                f"📏 ATR de {rotulo} do {contrato}: {reg['atr']:.2f} pts"
+                + (f" ({reg['atr'] / tick:.0f} ticks)" if tick else "")
+                + f" · fonte: {reg['fonte']} · validade "
+                f"{_atr_persist.validade_para_tf(seg)}s do ultimo candle.")
+
     def _estado_atr_persistido(self):
         estado = getattr(self, "_atr_estado_cache", None)
         if estado is None:
@@ -27753,7 +27860,9 @@ class SmcQuantApp(ctk.CTk):
             self._atr_estado_cache = estado
         return estado
 
-    def _medir_atr_em_observacao(self, ativo, tempos_segundos=None):
+    def _medir_atr_em_observacao(self, ativo, tempos_segundos=None,
+                                 contrato_estacao=None,
+                                 plataforma_estacao=None):
         """Mede o ATR da fita DAQUELE ativo e diz que faixa de stop ele sugeriria.
 
         MODO OBSERVAÇÃO PARA RECUSAR CENÁRIO, E ISTO CONTINUA DELIBERADO. Quem
@@ -27770,6 +27879,14 @@ class SmcQuantApp(ctk.CTk):
         sem dono e sem hora foi exatamente o que quase virou distância de
         trailing de MESU6 medida na fita do MBTU6.
         """
+        if plataforma_estacao and contrato_estacao:
+            # Estacao sem fita (Profit/WIN): caminho proprio, so
+            # leituras carimbadas dela. Nao passa pela fita guardada
+            # nem pela semente por raiz que descartou o balde as 17h40.
+            self._medir_atr_da_estacao(contrato_estacao,
+                                       plataforma_estacao,
+                                       tempos_segundos)
+            return
         chave = raiz_do_contrato(ativo) or str(ativo or "").upper()
         baldes = getattr(self, "_negocios_por_ativo", None) or {}
         balde = baldes.get(chave)
@@ -33606,7 +33723,13 @@ class SmcQuantApp(ctk.CTk):
                                     != (raiz_do_contrato(_ativo_fita or "")
                                         or str(_ativo_fita or "").upper())):
                                 self._medir_atr_em_observacao(
-                                    _ativo_est, tempos_segundos=_tf_segundos)
+                                    _ativo_est, tempos_segundos=_tf_segundos,
+                                    contrato_estacao=(
+                                        _ctx_atr.ativo_esperado
+                                        if _ctx_atr else None),
+                                    plataforma_estacao=(
+                                        _ctx_atr.plataforma
+                                        if _ctx_atr else None))
                         except Exception:
                             pass
 
@@ -34281,7 +34404,29 @@ class SmcQuantApp(ctk.CTk):
                         # disto que se calibra a distância do stop com
                         # dados, em vez de chute. A gravação nunca levanta:
                         # log que quebra o ciclo é pior que log nenhum.
-                        registrar_preco_do_ciclo(ativo, preco)
+                        _ctx_leitura = contexto_ciclo_atual()
+                        _contrato_leitura = (
+                            (_ctx_leitura.ativo_esperado if _ctx_leitura
+                             else None) or ativo)
+                        if _atr_persist is not None:
+                            for _campo_preco in ("current_price",
+                                                 "entry_price", "stop_loss",
+                                                 "take_profit_1",
+                                                 "take_profit_2"):
+                                _v_preco = _atr_persist.normalizar_preco_leitura(
+                                    _contrato_leitura,
+                                    sinal.get(_campo_preco))
+                                if _v_preco is not None:
+                                    sinal[_campo_preco] = _v_preco
+                            preco = sinal.get("current_price")
+                        registrar_preco_do_ciclo(
+                            ativo, preco,
+                            plataforma=(_ctx_leitura.plataforma
+                                        if _ctx_leitura else None),
+                            contrato=_contrato_leitura,
+                            estacao_id=(_ctx_leitura.estacao_id
+                                        if _ctx_leitura else None),
+                            timeframe_segundos=_tf_gatilho)
 
                         # ---- VALIDAÇÃO DE COERÊNCIA INTERNA DO SINAL IA ----
                         # Bloqueia imediatamente respostas em que o JSON diz BUY mas
@@ -34899,6 +35044,9 @@ class SmcQuantApp(ctk.CTk):
                                         getattr(self, "_negocios_por_ativo", None),
                                         atr_por_ativo_tf=getattr(self, "_atr_por_ativo_tf", None),
                                         timeframe_segundos=_tf_gatilho,
+                                        contrato_estacao=(
+                                            contexto_ciclo_atual().ativo_esperado
+                                            if contexto_ciclo_atual() else None),
                                     ),
                                 )
                                 _orc_max = None
@@ -35277,6 +35425,9 @@ class SmcQuantApp(ctk.CTk):
                                     getattr(self, "_negocios_por_ativo", None),
                                     atr_por_ativo_tf=getattr(self, "_atr_por_ativo_tf", None),
                                     timeframe_segundos=_tf_gatilho,
+                                    contrato_estacao=(
+                                        contexto_ciclo_atual().ativo_esperado
+                                        if contexto_ciclo_atual() else None),
                                 ),
                                 plano=(plano_da_estacao(_ctx_val)
                                        if _ctx_val else None),
@@ -35665,8 +35816,11 @@ class SmcQuantApp(ctk.CTk):
                                 else:
                                     _atr_gate = None
                                     try:
-                                        _chave_atr = (raiz_do_contrato(ativo)
-                                                      or str(ativo).upper())
+                                        _ctx_gate = contexto_ciclo_atual()
+                                        _chave_atr = chave_atr_do_ativo(
+                                            ativo,
+                                            _ctx_gate.ativo_esperado
+                                            if _ctx_gate else None)
                                         _atr_gate = (atr_do_gatilho(
                                             getattr(self, "_atr_por_ativo_tf", None),
                                             _chave_atr, _tf_gatilho)
@@ -35687,7 +35841,22 @@ class SmcQuantApp(ctk.CTk):
                                             _stop_tk = abs(float(sinal.get("entry_price") or 0)
                                                            - float(sinal.get("stop_loss") or 0)) / _tk_g
                                             _ok_mult, _mult = multiplo_atr_ok(_stop_tk, _atr_gate, _tk_g)
-                                            if _ok_mult is False:
+                                            _piso_tk = (faixa_de_stop_do_ativo(ativo)
+                                                        or (0, 0))[0]
+                                            if (_ok_mult is False and _mult
+                                                    and _mult > 2.5
+                                                    and _stop_tk <= _piso_tk + 0.5):
+                                                # Stop ja esta no piso minimo
+                                                # da faixa (WIN: 50 ticks):
+                                                # recusar por largo vs ATR
+                                                # tornaria o piso impossivel.
+                                                self.log(
+                                                    f"📐 STOP {_mult}× ATR DO GATILHO, "
+                                                    f"mas no piso da faixa "
+                                                    f"({_piso_tk} ticks): nao recuso "
+                                                    "pelo multiplo, dimensionamento "
+                                                    "recalcula pelo risco.")
+                                            elif _ok_mult is False:
                                                 repetido = True
                                                 self.log(f"📐 STOP {_mult}× ATR DO GATILHO fora de "
                                                          "0,8–2,5×: cenário recusado no gate.")
@@ -35802,9 +35971,13 @@ class SmcQuantApp(ctk.CTk):
                             else:
                                 plano, _folego_lido = \
                                     self._plano_com_folego_lido()
+                            _ctx_dim_atr = contexto_ciclo_atual()
                             _atr_dim = (atr_do_gatilho(
                                 getattr(self, "_atr_por_ativo_tf", None),
-                                raiz_do_contrato(ativo) or str(ativo).upper(),
+                                chave_atr_do_ativo(
+                                    ativo,
+                                    _ctx_dim_atr.ativo_esperado
+                                    if _ctx_dim_atr else None),
                                 _tf_gatilho) if _pacote is not None else None)
                             sizing = dimensionar_pelo_plano(
                                 sinal_ativo["entry"], sinal_ativo["stop"], ativo, plano,
