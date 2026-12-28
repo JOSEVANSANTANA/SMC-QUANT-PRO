@@ -319,7 +319,10 @@ class OMotivoDoDescarteNaoPodeSerTROCADO(unittest.TestCase):
     def _laco(self):
         fonte = _fonte()
         i = fonte.index("repetido_por_semelhanca = False")
-        return fonte[i - 2500:i + 2000]
+        # Janela maior: o ciclo cresceu (pre-voo/trava da coleta) e a
+        # frase dos outros ativos saiu dos 2000 chars originais. A
+        # regra medida e a mesma; posicao no arquivo nao e regra.
+        return fonte[i - 2500:i + 6000]
 
     def test_a_anti_repeticao_tem_bandeira_PROPRIA(self):
         self.assertIn("repetido_por_semelhanca", self._laco())
@@ -355,15 +358,17 @@ class AAnaliseNaoDependeDoWHATSAPP(unittest.TestCase):
 
     def test_o_laco_comeca_quando_a_PORTA_do_motor_responde(self):
         fonte = _fonte()
-        i = fonte.index("self.motor_confirmado = True")
-        trecho = fonte[i:i + 2000]
-        self.assertIn("_loop_robo_quant", trecho)
+        i = fonte.index("def _poll_status_qr")
+        trecho = fonte[i:i + 6000]
+        # Quem o poll chama e _iniciar_loop_unico (que sobe a thread
+        # do _loop_robo_quant); o nome direto saiu da janela.
+        self.assertIn("_iniciar_loop_unico", trecho)
         self.assertIn("robo_ativo", trecho)
 
     def test_e_o_log_DIZ_que_o_whatsapp_nao_e_pre_requisito(self):
         fonte = _fonte()
-        i = fonte.index("self.motor_confirmado = True")
-        trecho = fonte[i:i + 2000]
+        i = fonte.index("def _poll_status_qr")
+        trecho = fonte[i:i + 6000]
         self.assertIn("canal de relatório", trecho)
 
     def test_o_arranque_pelo_whatsapp_nao_dispara_duas_vezes(self):

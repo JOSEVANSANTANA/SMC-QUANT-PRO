@@ -173,13 +173,26 @@ class TestAbaDeConfiguracoes(unittest.TestCase):
         for secao in ("⚙️  INSTALAÇÃO E CHAVE DA API",
                       "🔠  TAMANHO DA LETRA (todas as abas)",
                       "🔊  VOZ DA TIGER",
-                      "⏰  PREGÃO E INTERVALO DE ANÁLISE",
                       "🔔  ALERTAS NA TELA DO COMPUTADOR",
-                      "🤖  AUTOMAÇÃO TRADOVATE (envio de ordem)",
                       "🛠️  MODO DESENVOLVEDOR"):
             i = fonte.index(secao)
             trecho = fonte[max(0, i - 200):i]
             self.assertIn("self._secao(cfg,", trecho, secao)
+
+    def test_plataforma_mora_na_aba_plataformas(self):
+        """28/12: horario global e cartao Tradovate sairam de
+        Configuracoes para a aba Plataformas unica (com o cartao
+        Profit, estacoes e contas). Config de plataforma em 4 abas
+        era a confusao relatada."""
+        fonte = fonte_do_arquivo()
+        self.assertIn('self.tabview.add("🧭 Plataformas")', fonte)
+        self.assertNotIn('self.tabview.add("🧭 Estações")', fonte)
+        self.assertNotIn('self.tabview.add("🏦 Contas")', fonte)
+        for secao in ("⏰  HORÁRIO GLOBAL E INTERVALO DE ANÁLISE",
+                      "🤖  CARTÃO TRADOVATE"):
+            i = fonte.index(secao)
+            trecho = fonte[max(0, i - 200):i]
+            self.assertIn("self._secao(plat,", trecho, secao)
 
     def test_nenhuma_secao_foi_PERDIDA_no_caminho(self):
         """Mover é mover. Uma seção que some da aba antiga e não aparece na
@@ -189,7 +202,8 @@ class TestAbaDeConfiguracoes(unittest.TestCase):
         i = fonte.index("def _montar_tab_motor")
         corpo = fonte[i:fonte.index("def _montar_tab_plano")]
         self.assertEqual(corpo.count("self._secao(master,")
-                         + corpo.count("self._secao(cfg,"), 9)
+                         + corpo.count("self._secao(cfg,")
+                         + corpo.count("self._secao(plat,"), 9)
 
     def test_sem_a_aba_nova_nada_se_perde(self):
         """Se `master_cfg` não vier, tudo volta a morar numa aba só. Feio, e
@@ -199,6 +213,8 @@ class TestAbaDeConfiguracoes(unittest.TestCase):
         bloco = fonte[i:i + 3000]
         self.assertIn("master_cfg=None", bloco)
         self.assertIn("else:\n            cfg = master", bloco)
+        self.assertIn("plat = master_plat if master_plat is not None "
+                      "else cfg", fonte_do_arquivo())
 
     def test_a_aba_explica_o_criterio_da_divisao(self):
         """Divisão sem critério escrito é outra forma de 'solto e aleatório':

@@ -46,6 +46,7 @@ como "não chamou see(END)" — que é o defeito 3 — sem abrir janela nenhuma.
 import ast
 import os
 import sys
+import threading
 import unittest
 
 from harness import RAIZ
@@ -195,6 +196,10 @@ class _Janela:
             {"faixa": (a, b)})
         self._texto_do_log_grande = None
         self.altura = altura
+        # Lote de log de 250 ms (perf 28/12)
+        self._lote_log = []
+        self._lote_log_agendado = False
+        self._trava_lote_log = threading.Lock()
         self.gravado = {}
         self.registrado = []
 
@@ -212,6 +217,7 @@ def _com(*metodos, **extras):
         "tk": _TK,
         "carregar_config": lambda: {"altura_do_log": janela.altura},
         "salvar_config": janela.gravado.update,
+        "gravar_log_app": lambda msg: None,
     }
     ambiente.update(extras)
     for nome in metodos:
@@ -284,8 +290,8 @@ class LinhaNovaNaoArrancaALeitura(unittest.TestCase):
 
     def _logar(self, fim, campo=None):
         campo = campo or _Campo(linhas=10, fim=fim)
-        janela = _com("log", "_console_no_fim", "_aparar_console",
-                      "_ecoar_no_log_grande",
+        janela = _com("log", "_despejar_lote_log", "_console_no_fim",
+                      "_aparar_console", "_ecoar_no_log_grande",
                       janela=_Janela(campo=campo))
         # `after` executa na hora: o teste quer o efeito, não o agendamento.
         janela.after = lambda _ms, f: f()
@@ -309,12 +315,12 @@ class LinhaNovaNaoArrancaALeitura(unittest.TestCase):
     def test_a_decisao_e_tomada_ANTES_de_escrever(self):
         """Depois da inserção a visão já mudou, e a conta responderia sobre o
         texto novo em vez do que ele estava lendo."""
-        codigo = corpo("log")
+        codigo = corpo("_despejar_lote_log")
         self.assertLess(codigo.index("_console_no_fim"), codigo.index("insert"),
                         "perguntou 'estava no fim?' depois de já ter escrito")
 
     def test_o_see_do_fim_esta_sob_condicao_nunca_solto(self):
-        codigo = corpo("log")
+        codigo = corpo("_despejar_lote_log")
         self.assertIn("if colado_no_fim", codigo)
 
     def test_a_janela_grande_tambem_respeita_a_posicao_de_leitura(self):

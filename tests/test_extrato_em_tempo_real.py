@@ -173,7 +173,9 @@ class TestOLacoDeTempoRealExisteEEDisciplinado(unittest.TestCase):
         painel de trading'. Gravar no disco sem redesenhar deixaria a tela
         mentindo até o próximo ciclo."""
         corpo = self._corpo("def _reconciliar_pelo_extrato")
-        self.assertIn("self._atualizar_dashboard()", corpo)
+        # CDP fora da UI (28/12): o redesenho volta pela fila da UI,
+        # na hora, sem tocar widget do worker.
+        self.assertIn("self.after(0, self._atualizar_dashboard)", corpo)
         self.assertIn("self._assin_posicoes = None", corpo,
                       "sem invalidar a assinatura, o redesenho é descartado "
                       "por 'nada mudou'")

@@ -223,7 +223,7 @@ def portoes_ligar_profit(cfg, plano_b3=None, dll_existe=None,
         for e in estações)
     faltas_est = [] if est_ok else [
         "nenhuma estação Profit ativa vinculada a conta B3 "
-        "(aba Estações)"]
+        "(aba Plataformas)"]
 
     def _portao(nome, faltas, ok_texto):
         return {"nome": nome, "ok": not faltas,

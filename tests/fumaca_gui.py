@@ -146,7 +146,7 @@ def main():
     abas = list(app.tabview._name_list)
     print(f"       {abas}")
     for esperada in ("⚙️ Motor & WhatsApp", "📊 Plano de Trading", "🐯 TIGER",
-                     "🎛️ Configurações"):
+                     "🎛️ Configurações", "🧭 Plataformas"):
         if esperada in abas:
             print(f"  OK   {esperada}")
         else:

@@ -979,15 +979,35 @@ class TigerHUDEmbeddedFrame(tk.Frame):
     def _loop_animacao(self):
         if not self._animando:
             return
-        self.renderer.angulo_rotacao += 0.04
-        self.renderer.angulo_radar += 0.035
-        self.renderer.fase_onda += 0.08
-        self.renderer.desenhar()
-        self.after(35, self._loop_animacao)
+        visivel = _hud_visivel(self)
+        if visivel:
+            self.renderer.angulo_rotacao += 0.04
+            self.renderer.angulo_radar += 0.035
+            self.renderer.fase_onda += 0.08
+            self.renderer.desenhar()
+        self.after(100 if visivel else 500, self._loop_animacao)
 
     def destruir(self):
         self._animando = False
         self.destroy()
+
+
+def _hud_visivel(widget):
+    """O HUD esta sendo visto? Aba oculta/minimizado nao merece quadro.
+
+    PERF 28/12: o loop redesenhava o canvas inteiro a cada 35 ms
+    (450-550 itens criados/destruidos por quadro) mesmo com a aba
+    TIGER fora da frente e a janela minimizada: ~35% de um nucleo na
+    thread da UI, medido. Sem visibilidade, pausa; visivel, 100 ms
+    em repouso (10 quadros/s, o olho nao perde a animacao).
+    """
+    try:
+        if not widget.winfo_viewable():
+            return False
+        topo = widget.winfo_toplevel()
+        return topo.state() != "iconic"
+    except Exception:
+        return True
 
 
 class TigerHolographicHUD:
@@ -1064,11 +1084,13 @@ class TigerHolographicHUD:
     def _loop_animacao(self):
         if not self._animando:
             return
-        self.renderer.angulo_rotacao += 0.04
-        self.renderer.angulo_radar += 0.035
-        self.renderer.fase_onda += 0.08
-        self.renderer.desenhar()
-        self.root.after(35, self._loop_animacao)
+        visivel = _hud_visivel(self.root)
+        if visivel:
+            self.renderer.angulo_rotacao += 0.04
+            self.renderer.angulo_radar += 0.035
+            self.renderer.fase_onda += 0.08
+            self.renderer.desenhar()
+        self.root.after(100 if visivel else 500, self._loop_animacao)
 
     def fechar(self):
         self._animando = False

@@ -105,6 +105,10 @@ try:
     import atr_persistencia as _atr_persist
 except Exception:
     _atr_persist = None
+try:
+    import pre_voo_ligar as _pre_voo
+except Exception:
+    _pre_voo = None
 
 SISTEMA = plataforma.SISTEMA
 E_MACOS = plataforma.E_MACOS
@@ -623,6 +627,15 @@ LOG_APP_GUARDAR = 3
 LOG_APP_DEDUPE_SEG = 120
 _trava_log_app = threading.Lock()
 _log_app_ultima = {"msg": None, "quando": 0.0, "repetidas": 0}
+# PERF 28/12: arquivo de log fica ABERTO. Antes cada linha fazia
+# makedirs + getsize (rotacao) + open + close na thread de quem loga,
+# inclusive na UI. Agora makedirs/open acontecem uma vez, a rotacao e
+# conferida a cada 50 linhas pelo tamanho acumulado, e cada linha so
+# escreve + flush (flush mantido: log e prova, nao pode sumir numa
+# queda; o custo que sai e o de abrir/fechar/stat por linha).
+_log_app_fh = None
+_log_app_bytes = 0
+_log_app_linhas = 0
 
 # INSTRUMENTACAO DE QUEDA (23/12): faulthandler so em falha fatal, em
 # arquivo datado por abertura. Nada de dump periodico de pilhas: o
@@ -647,7 +660,17 @@ if not os.environ.get("SMC_CRASH_LOG_ATIVO"):
     except Exception:
         pass
 
+def _fechar_log_app():
+    global _log_app_fh
+    if _log_app_fh is not None:
+        try:
+            _log_app_fh.close()
+        except Exception:
+            pass
+        _log_app_fh = None
+
 def _rotacionar_log_app():
+    _fechar_log_app()
     try:
         if os.path.getsize(LOG_APP_FILE) < LOG_APP_MAX_BYTES:
             return
@@ -666,6 +689,7 @@ def _rotacionar_log_app():
 
 def gravar_log_app(msg):
     """Uma linha do log do app no arquivo persistente. Nunca levanta."""
+    global _log_app_fh, _log_app_bytes, _log_app_linhas
     try:
         texto = str(msg).rstrip("\n")
         agora = time.time()
@@ -678,16 +702,30 @@ def gravar_log_app(msg):
                 return
             repetidas = _log_app_ultima["repetidas"]
             _log_app_ultima.update(msg=texto, quando=agora, repetidas=0)
-            os.makedirs(LOG_APP_DIR, exist_ok=True)
-            _rotacionar_log_app()
             carimbo = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            with open(LOG_APP_FILE, "a", encoding="utf-8") as fh:
-                if repetidas:
-                    fh.write(f"{carimbo} [linha anterior repetiu "
-                             f"{repetidas}x, suprimida]\n")
-                fh.write(f"{carimbo} {texto}\n")
+            saida = ""
+            if repetidas:
+                saida += (f"{carimbo} [linha anterior repetiu "
+                          f"{repetidas}x, suprimida]\n")
+            saida += f"{carimbo} {texto}\n"
+            _log_app_linhas += 1
+            if (_log_app_fh is not None and _log_app_linhas % 50 == 0
+                    and _log_app_bytes >= LOG_APP_MAX_BYTES):
+                _rotacionar_log_app()
+                _log_app_bytes = 0
+            if _log_app_fh is None:
+                os.makedirs(LOG_APP_DIR, exist_ok=True)
+                _rotacionar_log_app()
+                try:
+                    _log_app_bytes = os.path.getsize(LOG_APP_FILE)
+                except OSError:
+                    _log_app_bytes = 0
+                _log_app_fh = open(LOG_APP_FILE, "a", encoding="utf-8")
+            _log_app_fh.write(saida)
+            _log_app_fh.flush()
+            _log_app_bytes += len(saida.encode("utf-8", "ignore"))
     except Exception:
-        pass
+        _fechar_log_app()
 
 
 # ====================================================================
@@ -1071,6 +1109,17 @@ def carregar_config():
     # O config é aninhado (contas -> plano_trading), então precisa de cópia
     # profunda para ninguém alterar o cache por referência.
     return copy.deepcopy(dados)
+
+def carregar_config_leitura():
+    """Config SEM copia, so para quem LE (telemetria a cada 2 s).
+
+    PERF 28/12: a telemetria do HUD chamava carregar_config() a cada
+    tique e pagava deepcopy do config inteiro para ler 2-3 chaves.
+    CONTRATO: quem recebe NAO altera nada, nem aninhado; alterar aqui
+    suja o cache de todo mundo. Quem vai escrever usa carregar_config().
+    """
+    dados = _ler_json_cache(CONFIG_FILE)
+    return dados if isinstance(dados, dict) else {}
 
 def salvar_config(dados: dict, substituir: bool = False):
     """`substituir=True` grava o dicionário INTEIRO, em vez de mesclar. É o
@@ -1679,7 +1728,7 @@ def definir_conta_ativa(conta_id):
     """Define so a conta em EDICAO no Plano de Trading.
 
     Nao seleciona conta do motor: cada janela opera na conta
-    vinculada a estacao dela (aba Estacoes), independente disto.
+    vinculada a estacao dela (aba Plataformas), independente disto.
     """
     if any(c["id"] == conta_id for c in carregar_contas()):
         salvar_config({"conta_editor_plano": conta_id})
@@ -5481,17 +5530,31 @@ def apagar_lancamentos_do_dia(dia_pregao, ids=None, cfg=None):
     return alvos
 
 
+_posicoes_ultima_gravacao = {"dados": None}
+
 def salvar_posicoes(lista):
-    """Escrita atômica com lock: leitor nunca vê JSON pela metade."""
+    """Escrita atômica com lock: leitor nunca vê JSON pela metade.
+
+    PERF 28/12: sem indent (arquivo era 316 KB reescrito inteiro com
+    fsync a cada chamada, 30 pontos de chamada) e so grava se o
+    conteudo mudou. fsync MANTIDO: diario de ordem merece. Se o
+    arquivo sumiu do disco, grava mesmo com conteudo igual.
+    """
     with _trava_posicoes:
+        dados = json.dumps(lista[-500:], ensure_ascii=False,
+                           separators=(",", ":"))
+        if (dados == _posicoes_ultima_gravacao["dados"]
+                and os.path.exists(POSITIONS_FILE)):
+            return
         pasta = os.path.dirname(POSITIONS_FILE) or "."
         os.makedirs(pasta, exist_ok=True)
         temporario = POSITIONS_FILE + ".tmp"
         with open(temporario, "w", encoding="utf-8") as f:
-            json.dump(lista[-500:], f, ensure_ascii=False, indent=2)
+            f.write(dados)
             f.flush()
             os.fsync(f.fileno())
         os.replace(temporario, POSITIONS_FILE)
+        _posicoes_ultima_gravacao["dados"] = dados
         _cache_json.pop(POSITIONS_FILE, None)
 
 def _novo_id_posicao(lista=None):
@@ -16595,8 +16658,19 @@ class SmcQuantApp(ctk.CTk):
     def __init__(self):
         self._ui_thread_id = threading.get_ident()
         self._ui_tasks = queue.Queue()
+        self._lote_log = []
+        self._lote_log_agendado = False
+        self._trava_lote_log = threading.Lock()
+        # CDP fora da UI (28/12): uma coleta por vez, tique pulado se a
+        # anterior nao voltou (coalescencia, sem empilhar thread).
+        self._coleta_fluxo_em_andamento = False
+        self._reconciliacao_em_andamento = False
+        self._trava_coleta_fluxo = threading.Lock()
+        # Estado nomeado do botao Ligar unico (pre-voo 28/12).
+        self._estado_ligar = "DESLIGADO"
+        self._pre_voo_resumo = ""
         super().__init__()
-        super().after(16, self._drain_ui_tasks)
+        super().after(50, self._drain_ui_tasks)
         self.title("SMC Quant Pro - Trader Institucional AI")
         # Auxiliares internas do Tk nascem e ficam ocultas (11:29 23/12).
         try:
@@ -16856,21 +16930,37 @@ class SmcQuantApp(ctk.CTk):
         self.tabview.add("📊 Plano de Trading")
         self.tabview.add("🐯 TIGER")
         self.tabview.add("🎛️ Configurações")
-        self.tabview.add("🧭 Estações")
-        self.tabview.add("🏦 Contas")
+        # ABA PLATAFORMAS UNICA (28/12): horario global, cartao
+        # Tradovate, cartao Profit, estacoes e resumo de contas num
+        # lugar so. Antes era config de plataforma em 4 abas (Motor,
+        # Configuracoes, Estacoes, Contas). Fase 1 so de tela: os
+        # MESMOS controles, lendo/escrevendo as MESMAS chaves.
+        self.tabview.add("🧭 Plataformas")
         tab_motor = self.tabview.tab("⚙️ Motor & WhatsApp")
         tab_plano = self.tabview.tab("📊 Plano de Trading")
         tab_ia = self.tabview.tab("🐯 TIGER")
         tab_cfg = self.tabview.tab("🎛️ Configurações")
+        tab_plat = self.tabview.tab("🧭 Plataformas")
+        scroll_plat = ctk.CTkScrollableFrame(tab_plat)
+        scroll_plat.pack(fill="both", expand=True)
+        ctk.CTkLabel(scroll_plat, text="PLATAFORMAS",
+                     font=ctk.CTkFont(size=16, weight="bold")).pack(pady=8)
+        ctk.CTkLabel(scroll_plat, wraplength=620, justify="left", text=(
+            "Tudo de plataforma num lugar só, nesta ordem: horário "
+            "global (vale para todos os terminais), cartão Tradovate, "
+            "cartão Profit, estações (janela vinculada a uma conta) e "
+            "o resumo das contas. Risco de cada conta continua "
+            "editável na aba Plano de Trading, com a conta "
+            "selecionada.")).pack(padx=10, pady=4)
 
-        self._montar_tab_motor(tab_motor, config_atual, tab_cfg)
+        self._montar_tab_motor(tab_motor, config_atual, tab_cfg,
+                               master_plat=scroll_plat)
         self._montar_tab_plano(tab_plano)
         self._montar_tab_ia(tab_ia)
         try:
-            self._montar_tab_estacoes(self.tabview.tab("🧭 Estações"))
-            self._montar_tab_contas_multi(self.tabview.tab("🏦 Contas"))
+            self._montar_tab_plataformas(tab_plat, frame=scroll_plat)
         except Exception as e:
-            self.log(f"Abas Estações/Contas não montaram: {e}")
+            self.log(f"Aba Plataformas não montou: {e}")
 
         # DIAGNÓSTICO DE PLATAFORMA no arranque. No Mac isto responde de cara
         # as duas perguntas que quebram a instalação: a permissão de Gravação
@@ -16945,7 +17035,9 @@ class SmcQuantApp(ctk.CTk):
         self.after(4000, self._loop_drenar_fluxo)
 
     def _drain_ui_tasks(self):
-        super().after(16, self._drain_ui_tasks)
+        # PERF 28/12: 16 ms acordava a UI 62,5x/s mesmo com fila vazia.
+        # 50 ms (20x/s) nao muda a percepcao e corta 2/3 das acordadas.
+        super().after(50, self._drain_ui_tasks)
         for _ in range(200):
             try:
                 ms, func, args = self._ui_tasks.get_nowait()
@@ -16965,7 +17057,8 @@ class SmcQuantApp(ctk.CTk):
 
     def _tradovate_preferencia(self, chave, padrao=False):
         try:
-            return carregar_config().get("tradovate", {}).get(chave, padrao)
+            return carregar_config_leitura().get(
+                "tradovate", {}).get(chave, padrao)
         except Exception:
             return padrao
 
@@ -16974,29 +17067,43 @@ class SmcQuantApp(ctk.CTk):
         return bool(self._tradovate_preferencia(
             "enviar_duas_ordens_parciais", True))
 
-    def _montar_tab_estacoes(self, master):
-        """Aba Estações: envio por plataforma + janela vinculada a conta."""
-        frame = ctk.CTkScrollableFrame(master)
-        frame.pack(fill="both", expand=True)
+    def _montar_tab_plataformas(self, master, frame=None):
+        """Aba Plataformas (parte 2): cartão Profit, estações, contas.
+
+        Horário global e cartão Tradovate já entraram neste mesmo
+        frame durante _montar_tab_motor (master_plat), nesta ordem.
+        Aqui entram o cartão Profit e, abaixo, as estações e o
+        resumo das contas que antes eram abas próprias.
+        """
+        if frame is None:
+            frame = ctk.CTkScrollableFrame(master)
+            frame.pack(fill="both", expand=True)
+        self._montar_envio_plataformas(frame)
         ctk.CTkLabel(frame, text="ESTAÇÕES DE ANÁLISE",
-                     font=ctk.CTkFont(size=16, weight="bold")).pack(pady=8)
+                     font=ctk.CTkFont(size=14, weight="bold")).pack(pady=8)
         ctk.CTkLabel(frame, wraplength=620, justify="left", text=(
-            "Cada janela é uma estação vinculada a UMA conta. "
-            "Tradovate só aceita conta Tradovate/Apex e envia por CDP; "
-            "Profit só aceita conta Profit/B3 e envia pela ProfitDLL "
-            "externa quando o botão dele estiver ligado e todos os "
+            "Cada janela é uma estação vinculada a UMA conta, e é "
+            "esta conta que opera nesta janela. Tradovate só aceita "
+            "conta Tradovate/Apex e envia por CDP; Profit só aceita "
+            "conta Profit/B3 e envia pela rota configurada no cartão "
+            "Profit quando o botão dele estiver ligado e todos os "
             "portões provados. Troca vale do próximo ciclo e é "
             "recusada com pendência.")).pack(padx=10, pady=4)
-        self._montar_envio_plataformas(frame)
         self._frame_estacoes = ctk.CTkFrame(frame, fg_color="transparent")
         self._frame_estacoes.pack(fill="x")
         self._recarregar_estacoes_ui()
+        self._montar_tab_contas_multi(frame, embutido=True)
 
     def _montar_envio_plataformas(self, frame):
-        """Botões ligar/desligar envio automático, um por plataforma."""
+        """Cartão Profit: envio automático + configuração.
+
+        O interruptor da Tradovate mora só no cartão Tradovate
+        (painel de automação acima, mesma variável tv_auto_var);
+        antes havia dois checkboxes para o mesmo envio.
+        """
         caixa = ctk.CTkFrame(frame)
         caixa.pack(fill="x", padx=10, pady=8)
-        ctk.CTkLabel(caixa, text="ENVIO AUTOMÁTICO POR PLATAFORMA",
+        ctk.CTkLabel(caixa, text="CARTÃO PROFIT — ENVIO E CONFIGURAÇÃO",
                      font=ctk.CTkFont(size=14, weight="bold")).pack(
                          anchor="w", padx=10, pady=6)
         ctk.CTkLabel(caixa, wraplength=600, justify="left", text=(
@@ -17007,13 +17114,6 @@ class SmcQuantApp(ctk.CTk):
             "calibração separada por conta. Na rota ProfitDLL valem DLL, "
             "licença, roteamento e prova em simulador. Faltando qualquer "
             "portão, o botão não liga e o motivo aparece aqui embaixo.")).pack(anchor="w", padx=10, pady=2)
-        ctk.CTkCheckBox(
-            caixa,
-            text="Tradovate: envio automático LIGADO/DESLIGADO",
-            variable=self.tv_auto_var, command=self._tv_salvar_prefs,
-            text_color=COR["texto"], fg_color="#1f8b4c",
-            border_color="#63b3ed", hover_color="#25a35a").pack(
-                anchor="w", padx=10, pady=4)
         ctk.CTkCheckBox(
             caixa,
             text="Profit: envio automático LIGADO/DESLIGADO",
@@ -17177,7 +17277,8 @@ class SmcQuantApp(ctk.CTk):
                   "do SMC, só não minimizada, e clique em Calibrar. Cada "
                   "conta guarda seu arquivo; trocar de conta exige a "
                   "calibração daquela conta. Depois configure margens e "
-                  "risco na aba Contas, ative a estação Profit e ligue o "
+                  "risco na aba Plano de Trading, ative a estação "
+                  "Profit abaixo e ligue o "
                   "botão.")).pack(anchor="w", padx=10, pady=2)
 
     def _profit_cfg_migrada(self):
@@ -17602,12 +17703,20 @@ class SmcQuantApp(ctk.CTk):
             ctk.CTkCheckBox(linha, text="Estação ativa", variable=var_ativa,
                             command=_ativar).pack(anchor="w", padx=8, pady=4)
 
-    def _montar_tab_contas_multi(self, master):
-        """Aba Contas: plataforma, moeda, sessão e plano por conta."""
-        frame = ctk.CTkScrollableFrame(master)
-        frame.pack(fill="both", expand=True)
-        ctk.CTkLabel(frame, text="CONTAS POR PLATAFORMA",
-                     font=ctk.CTkFont(size=16, weight="bold")).pack(pady=8)
+    def _montar_tab_contas_multi(self, master, embutido=False):
+        """Resumo das contas (na aba Plataformas): só leitura.
+
+        Editar risco é na aba Plano de Trading; aqui é o resumo para
+        enxergar o conjunto sem passear de aba.
+        """
+        if embutido:
+            frame = ctk.CTkFrame(master, fg_color="transparent")
+            frame.pack(fill="x")
+        else:
+            frame = ctk.CTkScrollableFrame(master)
+            frame.pack(fill="both", expand=True)
+        ctk.CTkLabel(frame, text="CONTAS POR PLATAFORMA (resumo)",
+                     font=ctk.CTkFont(size=14, weight="bold")).pack(pady=8)
         if _estacoes is None:
             return
         cfg = _estacoes.migrar_config(carregar_config())
@@ -17633,7 +17742,7 @@ class SmcQuantApp(ctk.CTk):
                           "risco, meta, drawdown, máximo WIN, operações e "
                           "custo por contrato na aba Plano de Trading com "
                           "esta conta selecionada. Zero = não dimensiona. "
-                          "Botão do Profit na aba Estações: nasce "
+                          "Botão do Profit no cartão Profit acima: nasce "
                           "desligado e só liga com DLL/licença, "
                           "roteamento, margens/risco, prova em "
                           "simulador e estação ativa provados.")
@@ -17643,7 +17752,8 @@ class SmcQuantApp(ctk.CTk):
     # ------------------------------------------------------------------
     # ABA 1: MOTOR / WHATSAPP / SETUP
     # ------------------------------------------------------------------
-    def _montar_tab_motor(self, master, config_atual, master_cfg=None):
+    def _montar_tab_motor(self, master, config_atual, master_cfg=None,
+                          master_plat=None):
         """Monta a aba MOTOR e, em `master_cfg`, a aba CONFIGURAÇÕES.
 
         As duas nascem aqui de propósito. Os widgets conversam entre si (o
@@ -17685,6 +17795,9 @@ class SmcQuantApp(ctk.CTk):
             ).pack(anchor="w", padx=12, pady=(10, 6))
         else:
             cfg = master
+        # Aba Plataformas: horario global e cartao Tradovate moram la.
+        # Sem ela (caminho antigo), voltam para Configuracoes.
+        plat = master_plat if master_plat is not None else cfg
 
         self.lbl_status = ctk.CTkLabel(master, text="Verificando dependências...", text_color="yellow")
         self.lbl_status.pack(pady=8)
@@ -18186,8 +18299,8 @@ class SmcQuantApp(ctk.CTk):
                   "'acelere a fala', 'fala mais devagar'.")
         ).pack(anchor="w", padx=12, pady=(2, 10))
 
-        sec_horario = self._secao(cfg, "⏰  PREGÃO E INTERVALO DE ANÁLISE",
-                                  "motor_horario", aberta_padrao=False)
+        sec_horario = self._secao(plat, "⏰  HORÁRIO GLOBAL E INTERVALO DE ANÁLISE",
+                                  "plat_horario", aberta_padrao=True)
         frame_horario = ctk.CTkFrame(sec_horario, fg_color="transparent")
         frame_horario.pack(pady=6)
 
@@ -18221,7 +18334,15 @@ class SmcQuantApp(ctk.CTk):
                                         state="disabled", command=self.alternar_motor,
                                         height=40,
                                         font=ctk.CTkFont(size=14, weight="bold"))
-        self.btn_ligar.pack(pady=8, padx=10, fill="x")
+        self.btn_ligar.pack(pady=(8, 2), padx=10, fill="x")
+        # Checklist do pre-voo do Ligar: o ultimo resultado, nomeado,
+        # sem precisar cacar no log. DESLIGADO ate o primeiro clique.
+        self.lbl_pre_voo = ctk.CTkLabel(
+            master, text="DESLIGADO — clique em LIGAR MOTOR: eu testo "
+                         "tudo antes de ativar e mostro aqui.",
+            wraplength=620, justify="left", text_color=COR["dim"],
+            font=ctk.CTkFont(size=11))
+        self.lbl_pre_voo.pack(pady=(0, 8), padx=10, anchor="w")
 
         # Dropdown de intervalo alterável AO VIVO (mesmo com o motor ligado).
         # O loop de análise relê esse valor a cada ciclo, então mudar aqui
@@ -18399,7 +18520,7 @@ class SmcQuantApp(ctk.CTk):
 
         # ---------- AUTOMAÇÃO TRADOVATE (opcional) ----------
         self._montar_painel_tradovate(
-            self._secao(cfg, "🤖  AUTOMAÇÃO TRADOVATE (envio de ordem)",
+            self._secao(plat, "🤖  CARTÃO TRADOVATE — AUTOMAÇÃO (envio de ordem)",
                         "motor_tradovate", aberta_padrao=False))
 
         # ---------- MODO AVANÇADO (OPCIONAL, DESLIGADO POR PADRÃO) ----------
@@ -23953,7 +24074,7 @@ class SmcQuantApp(ctk.CTk):
             from PIL import Image, ImageTk
         except Exception as e:
             return self._porque_sem_fundo(f"o Pillow não carregou ({e})")
-        cfg = carregar_config()
+        cfg = carregar_config_leitura()
         for n, r in enumerate(renderizadores):
             # A CHAVE IDENTIFICA O HUD. Ver `_porque_sem_fundo`: com um
             # silenciador só, o HUD que dava certo apagava o aviso do que
@@ -27515,7 +27636,7 @@ class SmcQuantApp(ctk.CTk):
         # ================= BARRA DE CONTAS (multi-conta) =================
         # EDITOR, nao seletor do motor (28/12/2026): escolher aqui so
         # muda qual plano esta sendo editado/exibido. Cada janela opera
-        # na conta vinculada a estacao dela (aba Estacoes): janela
+        # na conta vinculada a estacao dela (aba Plataformas): janela
         # Profit -> B3 Profit (BRL), janela Tradovate -> legacy (USD),
         # as duas ao mesmo tempo, independente desta escolha.
         frame_conta = ctk.CTkFrame(scroll, fg_color="#16213e", corner_radius=8,
@@ -27580,7 +27701,7 @@ class SmcQuantApp(ctk.CTk):
             font=ctk.CTkFont(size=11, weight="bold"),
             text=("⚠️ Este seletor só escolhe qual plano você está EDITANDO. "
                   "Ele NÃO seleciona a conta do motor. As contas ativas são "
-                  "as vinculadas nas estações ativas (aba Estações): janela "
+                  "as vinculadas nas estações ativas (aba Plataformas): janela "
                   "Profit → B3 Profit (BRL) e janela Tradovate → legacy 25k "
                   "aprovada (USD), operando separadamente ao mesmo tempo.")
         ).pack(padx=12, pady=(2, 6), anchor="w")
@@ -29214,10 +29335,10 @@ class SmcQuantApp(ctk.CTk):
                 datetime.datetime.strptime(valor, "%H:%M")
         except Exception:
             self.log("⚠️ Horário global inválido (use HH:MM) — nada gravado.")
-            return
+            return False
         cfg = carregar_config()
         if cfg.get("hora_inicio") == ini and cfg.get("hora_fim") == fim:
-            return
+            return True
         cfg["hora_inicio"], cfg["hora_fim"] = ini, fim
         if _estacoes is not None:
             cfg = _estacoes.migrar_config(cfg)
@@ -29227,6 +29348,7 @@ class SmcQuantApp(ctk.CTk):
         self.log(f"⏰ Horário global gravado: {relido.get('hora_inicio')}"
                  f"–{relido.get('hora_fim')} para todos os terminais "
                  "(Profit e Tradovate), vale no próximo ciclo.")
+        return True
 
     def _alterar_intervalo_ao_vivo(self, novo_valor):
         try:
@@ -29260,7 +29382,7 @@ class SmcQuantApp(ctk.CTk):
                                **plataforma.opcoes_subprocess())
             versao = (r.stdout or b"").decode("utf-8", "ignore").strip()
             self.lbl_status.configure(text="STATUS: Ambiente pronto!", text_color="lime")
-            self.btn_ligar.configure(state="normal", text="▶️ LIGAR MOTOR", fg_color="green")
+            self._definir_estado_ligar("DESLIGADO")
             self.log(f"Node.js detectado ({versao or 'versão não lida'}) em {node}")
         except Exception as e:
             self.lbl_status.configure(text="STATUS: Node.js não encontrado.", text_color="red")
@@ -29618,25 +29740,51 @@ class SmcQuantApp(ctk.CTk):
 
     def log(self, msg):
         gravar_log_app(msg)
-        def _escrever():
-            console = getattr(self, "console", None)
-            if console is None:
+        # PERF 28/12: lote de 250 ms. Antes cada linha era um after(0)
+        # com insercao + aparo + eco num Text de ate 4.000 linhas; em
+        # rajada de ciclo isso era dezenas de redesenhos. Agora uma
+        # insercao so por lote. A trava protege a lista: log() vem de
+        # varias threads (motor, CDP, WhatsApp).
+        with self._trava_lote_log:
+            self._lote_log.append(str(msg))
+            if len(self._lote_log) > 4000:
+                del self._lote_log[:-4000]
+            if self._lote_log_agendado:
                 return
-            # DECIDE ANTES DE ESCREVER. Depois da inserção a visão já mudou e
-            # a conta de "estava no fim?" responderia sobre o texto novo.
-            colado_no_fim = self._console_no_fim()
+            self._lote_log_agendado = True
+        self.after(250, self._despejar_lote_log)
+
+    def _despejar_lote_log(self):
+        with self._trava_lote_log:
+            self._lote_log_agendado = False
+            lote, self._lote_log = self._lote_log, []
+        if not lote:
+            return
+        console = getattr(self, "console", None)
+        if console is None:
+            # Console ainda nao montado: devolve ao lote e tenta de
+            # novo, em vez de perder as primeiras linhas da abertura.
+            with self._trava_lote_log:
+                self._lote_log = lote + self._lote_log
+                if not self._lote_log_agendado:
+                    self._lote_log_agendado = True
+                    self.after(250, self._despejar_lote_log)
+            return
+        texto = "\n".join(lote)
+        # DECIDE ANTES DE ESCREVER. Depois da inserção a visão já mudou e
+        # a conta de "estava no fim?" responderia sobre o texto novo.
+        colado_no_fim = self._console_no_fim()
+        try:
+            console.insert(tk.END, texto + "\n")
+        except Exception:
+            return
+        self._aparar_console()
+        if colado_no_fim:
             try:
-                console.insert(tk.END, f"{msg}\n")
+                console.see(tk.END)
             except Exception:
-                return
-            self._aparar_console()
-            if colado_no_fim:
-                try:
-                    console.see(tk.END)
-                except Exception:
-                    pass
-            self._ecoar_no_log_grande(msg)
-        self.after(0, _escrever)
+                pass
+        self._ecoar_no_log_grande(texto)
 
     # ------------------------------------------------------------------
     # MULTI-CONTA — criar, renomear, excluir e trocar a conta ativa
@@ -29723,7 +29871,7 @@ class SmcQuantApp(ctk.CTk):
         definir_conta_ativa(conta["id"])
         self.log(f"✏️ Editando plano de: '{conta['nome']}'. Isso NÃO muda a "
                   "conta de nenhuma janela: cada estação opera na conta "
-                  "vinculada a ela (aba Estações).")
+                  "vinculada a ela (aba Plataformas).")
         self._aplicar_conta_na_tela()
 
     def _nova_conta(self):
@@ -30104,7 +30252,8 @@ class SmcQuantApp(ctk.CTk):
             # atualização no acompanhamento da ordem no painel de trading".
             self._assin_posicoes = None
             self._assin_dashboard = None
-            self._atualizar_dashboard()
+            # Pode estar no worker da reconciliacao: tela so pela fila.
+            self.after(0, self._atualizar_dashboard)
         return mudou
 
     def _processar_evento_hibrido(self, evento):
@@ -30236,12 +30385,28 @@ class SmcQuantApp(ctk.CTk):
         Dois segundos é o intervalo que mantém o painel vivo aos olhos dele
         sem chegar perto do volume de chamadas que afogou o Chrome em 20/08.
         """
-        try:
-            if getattr(self, "_tv_bot", None) is not None:
-                self._coletar_order_flow()
-                self._gerenciar_protecao_lucro_tempo_real()
-        except Exception:
-            pass
+        # PERF 28/12: CDP fora da thread da UI. A coleta faz ate 4
+        # chamadas CDP sincronas (timeout 12 s); na UI, Chrome lento
+        # congelava a janela. Worker unico com coalescencia: se a
+        # coleta anterior nao voltou, o tique e pulado. A trava da
+        # coleta serializa com a coleta do ciclo de analise (mesmo
+        # cliente CDP, sem drenar o balde duas vezes). A protecao de
+        # lucro roda no mesmo worker, depois da coleta, na mesma
+        # ordem de antes; o cancelamento dela ja era em thread propria
+        # e a tela so e tocada via log()/after (fila da UI).
+        if getattr(self, "_tv_bot", None) is not None and not getattr(
+                self, "_coleta_fluxo_em_andamento", False):
+            self._coleta_fluxo_em_andamento = True
+            def _trabalho_fluxo():
+                try:
+                    with self._trava_coleta_fluxo:
+                        self._coletar_order_flow()
+                    self._gerenciar_protecao_lucro_tempo_real()
+                except Exception:
+                    pass
+                finally:
+                    self._coleta_fluxo_em_andamento = False
+            threading.Thread(target=_trabalho_fluxo, daemon=True).start()
         self.after(2000, self._loop_drenar_fluxo)
 
     def _gerenciar_protecao_lucro_tempo_real(self):
@@ -30356,10 +30521,20 @@ class SmcQuantApp(ctk.CTk):
         E a leitura só sai quando há posição minha viva: com o diário limpo, o
         laço não toca na plataforma.
         """
-        try:
-            self._reconciliar_pelo_extrato()
-        except Exception:
-            pass
+        # PERF 28/12: ler_execucoes() e CDP sincrono; fora da UI, com
+        # coalescencia. O diario e salvo no worker (salvar_posicoes ja
+        # tem trava) e o painel volta pela fila da UI (after).
+        if not getattr(self, "_reconciliacao_em_andamento", False):
+            self._reconciliacao_em_andamento = True
+            def _trabalho_reconciliacao():
+                try:
+                    self._reconciliar_pelo_extrato()
+                except Exception:
+                    pass
+                finally:
+                    self._reconciliacao_em_andamento = False
+            threading.Thread(target=_trabalho_reconciliacao,
+                             daemon=True).start()
         self.after(6000, self._loop_reconciliar_extrato)
 
     def _coletar_order_flow(self):
@@ -30770,7 +30945,7 @@ class SmcQuantApp(ctk.CTk):
             # -------------------------------------------------------------
             # IA & LOGS RECENTES
             # -------------------------------------------------------------
-            cfg = carregar_config()
+            cfg = carregar_config_leitura()
             # NOME DO MODELO E LATÊNCIA SÃO FATOS, NÃO ROTULOS DE VITRINE.
             # "Claude 3.5 Sonnet" e "210ms (Rápida)" apareciam mesmo com outro
             # provedor configurado e sem nenhuma medição feita. Quando ele
@@ -32852,8 +33027,40 @@ class SmcQuantApp(ctk.CTk):
     # ------------------------------------------------------------------
     # LIGAR MOTOR — dispara tudo numa thread separada para não travar a GUI
     # ------------------------------------------------------------------
+    def _definir_estado_ligar(self, estado, detalhe="", checklist=""):
+        """Estado nomeado do botao unico. So chamar na thread da UI."""
+        self._estado_ligar = estado
+        if detalhe:
+            self._pre_voo_resumo = detalhe
+        cores = {"DESLIGADO": ("green", "#1f8b4c", "normal"),
+                 "TESTANDO": ("#8a6d1f", "#8a6d1f", "disabled"),
+                 "LIGADO": ("#1f8b4c", "#25a35a", "normal"),
+                 "LIGADO PARCIAL": ("#8a6d1f", "#a8842a", "normal"),
+                 "FALHOU": ("#8b1f1f", "#b52626", "normal")}
+        fg, hover, st = cores.get(estado, cores["DESLIGADO"])
+        texto = (_pre_voo.texto_botao(estado, detalhe)
+                 if _pre_voo is not None else "▶️ LIGAR MOTOR")
+        if estado == "DESLIGADO":
+            texto = "▶️ LIGAR MOTOR"
+        elif estado in ("LIGADO", "LIGADO PARCIAL"):
+            texto = "⏹️ " + texto
+        try:
+            self.btn_ligar.configure(state=st, text=texto, fg_color=fg,
+                                     hover_color=hover)
+        except Exception:
+            pass
+        lbl = getattr(self, "lbl_pre_voo", None)
+        if lbl is not None and detalhe:
+            try:
+                lbl.configure(text=f"{estado} — {detalhe}" +
+                              (("\n" + checklist) if checklist else ""))
+            except Exception:
+                pass
+
     def alternar_motor(self):
-        """Botão único: LIGAR quando parado, DESLIGAR quando rodando."""
+        """Botão único: testa e ativa; DESLIGA quando rodando."""
+        if getattr(self, "_estado_ligar", "") == "TESTANDO":
+            return
         if self.motor_rodando or self.robo_ativo:
             self.desligar()
         else:
@@ -32884,8 +33091,9 @@ class SmcQuantApp(ctk.CTk):
 
         def _restaurar_ui():
             self._limpar_qr("Motor desligado.")
-            self.btn_ligar.configure(state="normal", text="▶️ LIGAR MOTOR", fg_color="green",
-                                      hover_color="#1f8b4c")
+            self._definir_estado_ligar(
+                "DESLIGADO", "motor desligado; posicoes e historico "
+                             "continuam salvos")
             self.log("✅ Motor desligado. As análises foram interrompidas.")
             self.log("ℹ️ Suas posições e o histórico continuam salvos no dashboard.")
         self.after(0, _restaurar_ui)
@@ -32894,6 +33102,9 @@ class SmcQuantApp(ctk.CTk):
         api_key = limpar_chave_colada(self.api_entry.get())
         if not api_key:
             self.log("⚠️ Cole a chave da Gemini API primeiro.")
+            self._definir_estado_ligar(
+                "FALHOU", "chave da Gemini ausente; cole a chave e "
+                          "clique de novo")
             return
 
         try:
@@ -32911,7 +33122,11 @@ class SmcQuantApp(ctk.CTk):
         if _principal and not _principal.startswith("("):
             _lista = [_principal] + [j for j in _lista if j != _principal]
         salvar_janelas_monitoradas(_lista)
-        self._gravar_horario_global()
+        if self._gravar_horario_global() is False:
+            self._definir_estado_ligar(
+                "FALHOU", "horario global invalido (use HH:MM na aba "
+                          "Plataformas); nada foi ativado")
+            return
         salvar_config({"intervalo_minutos": intervalo_minutos})
 
         self.parar_solicitado = False
@@ -32919,9 +33134,230 @@ class SmcQuantApp(ctk.CTk):
         # herdaria o "morreu ao subir" da tentativa passada.
         self.motor_confirmado = False
         self.motor_morreu_ao_subir = False
-        self.btn_ligar.configure(state="disabled", text="Iniciando...")
-        self.log("Iniciando motor Node.js...")
-        threading.Thread(target=self._thread_iniciar_motor, daemon=True).start()
+        if _pre_voo is None:
+            self.btn_ligar.configure(state="disabled", text="Iniciando...")
+            self.log("Iniciando motor Node.js...")
+            threading.Thread(target=self._thread_iniciar_motor,
+                             daemon=True).start()
+            return
+        # PRE-VOO (28/12): um clique testa tudo antes de ativar, em
+        # thread separada (CDP/imagem nao travam a tela). Falha de
+        # plataforma desarma so o envio dela e sobe PARCIAL; falha de
+        # base nao sobe nada. Nenhuma ordem real sai do teste: a
+        # Tradovate e so lida (ticket/campos) e o Profit so passa
+        # pelos portoes existentes com imagem fresca da boleta.
+        self._definir_estado_ligar("TESTANDO", "salvando e testando...")
+        self.log("🧪 PRE-VOO do Ligar: testando base, horario, "
+                 "estacoes, Tradovate, Profit e risco. Sem ordem real.")
+        threading.Thread(target=self._thread_pre_voo_e_iniciar,
+                         daemon=True).start()
+
+    def _desarmar_envio_plataforma(self, plataforma_nome, motivo):
+        """Desarma SO o envio da plataforma que falhou no pre-voo."""
+        if plataforma_nome == "tradovate":
+            salvar_config({"tradovate": {"auto_ativo": False},
+                           "envio_plataformas": {"tradovate": {
+                               "envio_automatico": False}}})
+            self.after(0, lambda: self.tv_auto_var.set(False))
+            self.log(f"🚫 Envio Tradovate DESARMADO pelo pre-voo: "
+                     f"{motivo}. Analise e sugestao seguem; Profit "
+                     "nao mudou.")
+        elif plataforma_nome == "profit" and _profit_envio is not None:
+            novo = _profit_envio.desligar_profit(
+                self._profit_cfg_migrada())
+            salvar_config({"profit_envio": novo["profit_envio"],
+                           "envio_plataformas":
+                               novo["envio_plataformas"]})
+            self.after(0, lambda: self.profit_auto_var.set(False))
+            self.after(0, self._profit_atualizar_status)
+            self.log(f"🚫 Envio Profit DESARMADO pelo pre-voo: "
+                     f"{motivo}. Analise e sugestao seguem; Tradovate "
+                     "nao mudou.")
+
+    def _thread_pre_voo_e_iniciar(self):
+        itens = []
+        def item(nome, ok, motivo, plataforma_nome=None, base=False,
+                 nivel=None):
+            itens.append({"nome": nome, "ok": bool(ok),
+                          "motivo": motivo,
+                          "plataforma": plataforma_nome,
+                          "base": base, "nivel": nivel})
+            self.after(0, lambda n=nome: self._definir_estado_ligar(
+                "TESTANDO", n + "..."))
+        try:
+            node = plataforma.caminho_node()
+            item("Node", bool(node),
+                 f"encontrado em {node}" if node else
+                 "Node.js nao encontrado; instale e ligue de novo",
+                 base=True)
+            item("Chave de IA", True, "chave presente (valor nao lido "
+                                      "no teste)", base=True)
+            cfg = carregar_config()
+            if _estacoes is not None:
+                cfg = _estacoes.migrar_config(cfg)
+            horario = (_estacoes.horario_global(cfg)
+                       if _estacoes is not None else
+                       {"inicio": cfg.get("hora_inicio"),
+                        "fim": cfg.get("hora_fim")})
+            dentro = (_estacoes.sessao_ok(horario)
+                      if _estacoes is not None else True)
+            item("Horario global", True,
+                 f"{horario.get('inicio')}-{horario.get('fim')} para "
+                 "todos os terminais; " +
+                 ("dentro da janela agora" if dentro else
+                  "FORA da janela agora: motor sobe e o gate segura "
+                  "a analise ate abrir"),
+                 base=True, nivel="ok" if dentro else "aviso")
+            contas = {c.get("id"): c for c in cfg.get("contas") or []}
+            estacoes = cfg.get("estacoes") or []
+            ativas = [e for e in estacoes if e.get("ativa")]
+            if not ativas and not janelas_monitoradas():
+                item("Estacoes", False,
+                     "nenhuma estacao ativa nem janela monitorada; "
+                     "ative uma estacao na aba Plataformas",
+                     base=True)
+            else:
+                item("Estacoes", True,
+                     (f"{len(ativas)} ativa(s): " + ", ".join(
+                         f"{e.get('plataforma')}->{contas.get(e.get('conta_id'), {}).get('nome', e.get('conta_id'))}"
+                         for e in ativas)) if ativas else
+                     "sem estacao ativa; janela monitorada legada",
+                     base=True)
+            for e in estacoes:
+                if not e.get("ativa") and e.get("motivo_inativa"):
+                    item(f"Estacao {e.get('plataforma')}", False,
+                         str(e.get("motivo_inativa")),
+                         plataforma_nome=e.get("plataforma"))
+            for e in ativas:
+                titulo = e.get("titulo_janela") or e.get("padrao_titulo")
+                try:
+                    handle, titulo_vivo = plataforma.resolver_janela(
+                        titulo)
+                except Exception:
+                    handle, titulo_vivo = None, ""
+                minimizada = False
+                if handle is not None:
+                    try:
+                        minimizada = plataforma.janela_minimizada(handle)
+                    except Exception:
+                        minimizada = False
+                if handle is None:
+                    item(f"Janela {e.get('plataforma')}", False,
+                         f"janela '{titulo}' nao encontrada aberta; "
+                         "envio desta plataforma desarmado, analise "
+                         "das outras segue",
+                         plataforma_nome=e.get("plataforma"))
+                elif minimizada:
+                    item(f"Janela {e.get('plataforma')}", False,
+                         f"janela '{titulo_vivo or titulo}' "
+                         "minimizada; nao da para capturar",
+                         plataforma_nome=e.get("plataforma"))
+                else:
+                    item(f"Janela {e.get('plataforma')}", True,
+                         f"'{titulo_vivo or titulo}' aberta",
+                         plataforma_nome=e.get("plataforma"))
+            # Tradovate: so leitura, reaproveita a rota do Testar
+            # conexao sem o ensaio que preenche o ticket.
+            tv_ligado = (_profit_envio.botao_tradovate_ligado(cfg)
+                         if _profit_envio is not None else
+                         bool((cfg.get("tradovate") or {}).get(
+                             "auto_ativo")))
+            if not tv_ligado:
+                item("Tradovate", True,
+                     "envio desligado de proposito: modo sugestao",
+                     plataforma_nome="tradovate", nivel="aviso")
+            else:
+                conta_tv = next((contas.get(e.get("conta_id"))
+                                 for e in ativas
+                                 if e.get("plataforma") == "tradovate"),
+                                None)
+                plano_tv = (conta_tv or {}).get("plano_trading") or {}
+                risco_ok, faltas_risco = _pre_voo.risco_do_plano_ok(
+                    plano_tv)
+                if not risco_ok:
+                    item("Risco Tradovate", False,
+                         "; ".join(faltas_risco) +
+                         " (aba Plano de Trading)",
+                         plataforma_nome="tradovate")
+                bot = self._tv_conectar() if TRADOVATE_DISPONIVEL else None
+                if not bot:
+                    item("Tradovate CDP", False,
+                         "nao conectei ao Chrome/Tradovate; abra pelo "
+                         "cartao Tradovate e faca login",
+                         plataforma_nome="tradovate")
+                elif not (bot.localizar("Comprar")
+                          or bot.localizar("Vender")):
+                    item("Tradovate CDP", False,
+                         "conectei, mas nao achei o Chamado do "
+                         "pedido; deixe o ticket visivel",
+                         plataforma_nome="tradovate")
+                else:
+                    sem_campo = [r for r in (bot.ROTULO_PRECO,
+                                             bot.ROTULO_QTD)
+                                 if bot.ler_campo_por_rotulo(r) is None]
+                    if sem_campo:
+                        item("Tradovate ticket", False,
+                             "nao consigo mirar campo(s) " +
+                             ", ".join(sem_campo) +
+                             "; sem eles nao envio ordem",
+                             plataforma_nome="tradovate")
+                    else:
+                        item("Tradovate", True,
+                             "CDP responde, ticket e campos legiveis "
+                             "(so leitura, nenhuma ordem de teste)"
+                             + ("" if risco_ok else
+                                "; risco reprovado acima"),
+                             plataforma_nome="tradovate")
+            # Profit: portoes existentes, imagem fresca se boleta.
+            if _profit_envio is None:
+                if any(e.get("plataforma") == "profit" for e in ativas):
+                    item("Profit", False,
+                         "modulo de envio Profit nao carregou",
+                         plataforma_nome="profit")
+            else:
+                envio_pf = _profit_envio.normalizar_config_profit(cfg)
+                if not envio_pf.get("habilitado"):
+                    item("Profit", True,
+                         "envio desligado de proposito: modo "
+                         "sugestao na estacao Profit",
+                         plataforma_nome="profit", nivel="aviso")
+                else:
+                    estado_pf = self._profit_boleta_estado(
+                        cfg, forcar=True)
+                    ligado_pf, faltas_pf = \
+                        _profit_envio.botao_profit_ligado(
+                            cfg, boleta_estado=estado_pf)
+                    item("Profit", ligado_pf,
+                         ("portoes verdes em "
+                          f"{envio_pf.get('ambiente')}/"
+                          f"{envio_pf.get('rota')} (sem ordem de "
+                          "teste)") if ligado_pf else
+                         "; ".join(faltas_pf),
+                         plataforma_nome="profit")
+        except Exception as e:
+            item("Pre-voo", False, f"erro no teste: {e}", base=True)
+        veredito = _pre_voo.avaliar_pre_voo(itens)
+        for i in itens:
+            self.log("🧪 " + _pre_voo.linha_checklist(i))
+        for plat in veredito["desarmar"]:
+            motivos = "; ".join(
+                f"{i['nome']}: {i['motivo']}"
+                for i in veredito["falhas_plataforma"]
+                if i.get("plataforma") == plat)
+            self._desarmar_envio_plataforma(plat, motivos)
+        checklist = "\n".join(_pre_voo.linha_checklist(i)
+                                for i in itens)
+        if veredito["estado"] == "FALHOU":
+            self.log("⛔ PRE-VOO FALHOU: " + veredito["resumo"] +
+                     ". Nada foi ativado.")
+            self.after(0, lambda: self._definir_estado_ligar(
+                "FALHOU", veredito["resumo"], checklist))
+            return
+        self.log(f"✅ PRE-VOO {veredito['estado']}: "
+                 + veredito["resumo"] + ". Subindo o motor...")
+        self.after(0, lambda: self._definir_estado_ligar(
+            veredito["estado"], veredito["resumo"], checklist))
+        self._thread_iniciar_motor()
 
     def _thread_iniciar_motor(self):
         try:
@@ -32930,7 +33366,8 @@ class SmcQuantApp(ctk.CTk):
             self._subir_processo_node()
         except Exception as e:
             self.log(f"⚠️ Falha: {e}")
-            self.after(0, lambda: self.btn_ligar.configure(state="normal", text="▶️ LIGAR MOTOR", fg_color="green", hover_color="#1f8b4c"))
+            self.after(0, lambda e=e: self._definir_estado_ligar(
+                "FALHOU", f"motor Node nao subiu: {e}"))
             return
 
         threading.Thread(target=self._ler_saida_motor, daemon=True).start()
@@ -33100,8 +33537,15 @@ class SmcQuantApp(ctk.CTk):
         self.motor_confirmado = False   # só vira True quando a porta responder
         self.motor_rodando = True
         self.log(f"✅ Processo criado (PID {self.processo_motor.pid}). Aguardando resposta...")
-        self.after(0, lambda: self.btn_ligar.configure(
-            state="normal", text="⏹️ DESLIGAR MOTOR", fg_color="#8b1f1f", hover_color="#b52626"))
+        # Mantem LIGADO/LIGADO PARCIAL do pre-voo; sem pre-voo, LIGADO.
+        def _btn_motor_de_pe():
+            if getattr(self, "_estado_ligar", "") not in (
+                    "LIGADO", "LIGADO PARCIAL"):
+                self._definir_estado_ligar("LIGADO", "analise ativa")
+            else:
+                self._definir_estado_ligar(
+                    self._estado_ligar, self._pre_voo_resumo)
+        self.after(0, _btn_motor_de_pe)
 
         time.sleep(1.5)
         if self.processo_motor.poll() is not None:
@@ -33110,7 +33554,9 @@ class SmcQuantApp(ctk.CTk):
             self.log(f"⚠️ O processo do Node encerrou IMEDIATAMENTE (código {self.processo_motor.returncode}). "
                       "Causa mais provável: a porta 3939 já está ocupada por um processo de um teste "
                       f"anterior.\n{plataforma.como_matar_processo_travado(3939)}")
-            self.after(0, lambda: self.btn_ligar.configure(state="normal", text="▶️ LIGAR MOTOR", fg_color="green", hover_color="#1f8b4c"))
+            self.after(0, lambda: self._definir_estado_ligar(
+                "FALHOU", "processo do motor encerrou; veja o log e "
+                          "clique para testar de novo"))
             return
         self.motor_morreu_ao_subir = False
 
@@ -33179,7 +33625,9 @@ class SmcQuantApp(ctk.CTk):
             return
         if not self.parar_solicitado:
             self.log("⚠️ O processo do motor foi encerrado.")
-            self.after(0, lambda: self.btn_ligar.configure(state="normal", text="▶️ LIGAR MOTOR", fg_color="green", hover_color="#1f8b4c"))
+            self.after(0, lambda: self._definir_estado_ligar(
+                "FALHOU", "processo do motor encerrou; veja o log e "
+                          "clique para testar de novo"))
 
     def _porta_motor_responde(self):
         try:
@@ -34090,7 +34538,8 @@ class SmcQuantApp(ctk.CTk):
                         # estiver aberta no layout, volta zero e o painel diz
                         # exatamente isso — nada é inventado para preencher.
                         try:
-                            _n_fluxo, _ = self._coletar_order_flow()
+                            with self._trava_coleta_fluxo:
+                                _n_fluxo, _ = self._coletar_order_flow()
                             if _n_fluxo:
                                 self.log(f"📶 Fluxo: {_n_fluxo} negócio(s) novos "
                                          f"na fita · {self._texto_de_order_flow()}")
@@ -36719,7 +37168,7 @@ class SmcQuantApp(ctk.CTk):
                                     "Confirmo em seguida com o "
                                     "LocalOrderID. Para parar entradas "
                                     "novas, desligue o botão do Profit "
-                                    "na aba Estações.\n\n")
+                                    "na aba Plataformas.\n\n")
                             elif _autonomo_anuncio:
                                 _bloco_execucao_wpp = (
                                     ("🧪 *ENSAIO SOZINHA, SEM ENVIO* — modo "
