@@ -6212,14 +6212,281 @@ def fechar_posicao_manual(pos_id, preco_saida=None):
 MAX_CONTRATOS_PLAUSIVEL = 1000
 MAX_PNL_PLAUSIVEL = 1_000_000
 
-def sincronizar_posicoes_plataforma(linhas_lidas, log=None):
+
+# --- DUPLICIDADE ENTRE CONTAS (28/12/2026) -------------------------------
+# O defeito: a leitura da Tradovate rodou com o contexto da janela Profit
+# e importou SELL 20 MESH7 @ 7480,51 para a conta B3. A mesma posição
+# nasceu de novo na conta USD. Ao zerar, uma cópia encerrou/excluiu com
+# -US$298,75 e a outra ficou aberta, depois fechada com zero: o prejuízo
+# real sumiu do relatório e o diário afirmou posição que não existia.
+# Regra definitiva: instrumento manda na moeda da conta (MESH7 nunca na
+# B3, WIN nunca em conta USD), cópia entre contas do mesmo instrumento e
+# entrada é UMA operação, zerar na plataforma encerra todas as cópias e
+# o resultado real sobrevive no registro que conta, uma vez só.
+_PREFIXOS_MOEDA_DIARIO = (
+    ("WIN", "BRL"), ("WDO", "BRL"), ("IND", "BRL"), ("DOL", "BRL"),
+    ("MES", "USD"), ("MNQ", "USD"), ("MYM", "USD"), ("M2K", "USD"),
+    ("MGC", "USD"), ("MCL", "USD"), ("ES", "USD"), ("NQ", "USD"),
+    ("YM", "USD"), ("RTY", "USD"), ("GC", "USD"), ("CL", "USD"),
+)
+
+def _moeda_ativo_diario(ativo):
+    simbolo = re.sub(r"[^A-Z]", "", str(ativo or "").upper())
+    for prefixo, moeda in sorted(_PREFIXOS_MOEDA_DIARIO,
+                                  key=lambda x: len(x[0]), reverse=True):
+        if simbolo.startswith(prefixo):
+            return moeda
+    return None
+
+def _moeda_conta_diario(conta):
+    conta = conta or {}
+    moeda = str(conta.get("moeda") or "").upper()
+    if moeda in ("BRL", "USD"):
+        return moeda
+    return "BRL" if conta.get("plataforma") == "profit" else "USD"
+
+def _conta_destino_sincronizacao(ativo, preferida, contas):
+    """Conta compatível com o instrumento, ou None (nunca importa errado).
+
+    Ordem: conta preferida compatível, conta em edição compatível,
+    conta da estação ativa da plataforma do instrumento, primeira conta
+    compatível. É o que impede MESH7 de nascer na B3 quando o ciclo está
+    na janela Profit, e WIN de nascer em conta USD no ciclo Tradovate.
+    """
+    moeda = _moeda_ativo_diario(ativo)
+    contas = [c for c in (contas or []) if isinstance(c, dict) and c.get("id")]
+    if moeda is None:
+        return preferida
+    por_id = {c["id"]: c for c in contas}
+    compativeis = [c for c in contas if _moeda_conta_diario(c) == moeda]
+    if not compativeis:
+        return None
+    if preferida in por_id and _moeda_conta_diario(por_id[preferida]) == moeda:
+        return preferida
+    try:
+        editor = conta_editor_id()
+    except Exception:
+        editor = None
+    if editor in por_id and _moeda_conta_diario(por_id[editor]) == moeda:
+        return editor
+    plataforma = "profit" if moeda == "BRL" else "tradovate"
+    try:
+        cfg = carregar_config() or {}
+    except Exception:
+        cfg = {}
+    for est in cfg.get("estacoes") or []:
+        if not isinstance(est, dict) or est.get("plataforma") != plataforma:
+            continue
+        cid = est.get("conta_id")
+        if cid in por_id and _moeda_conta_diario(por_id[cid]) == moeda:
+            return cid
+    for c in compativeis:
+        if c.get("plataforma") == plataforma:
+            return c["id"]
+    return compativeis[0]["id"]
+
+def _entrada_chave_diario(pos):
+    try:
+        entrada = float(pos.get("entry"))
+    except (TypeError, ValueError):
+        return None
+    ativo = str(pos.get("ativo") or "").upper()
+    # WIN/IND às vezes lido em milhares (169,52) e às vezes em pontos
+    # (169520): mesma entrada, mesma chave.
+    if ativo.startswith(("WIN", "IND")) and 0 < entrada < 1000:
+        entrada *= 1000
+    return round(entrada, 2)
+
+def _chave_copia_diario(pos):
+    if pos.get("status") not in ("ABERTA", "PENDENTE", "FECHADA", "EXCLUIDA"):
+        return None
+    entrada = _entrada_chave_diario(pos)
+    try:
+        contratos = int(float(pos.get("contratos") or 0))
+    except (TypeError, ValueError):
+        contratos = 0
+    ativo = str(pos.get("ativo") or "").upper()
+    direcao = str(pos.get("direcao") or "").upper()
+    if not ativo or direcao not in ("BUY", "SELL") or contratos <= 0 \
+            or entrada is None:
+        return None
+    return (ativo, direcao, contratos, entrada)
+
+def _pnl_real_registro(pos):
+    for campo in ("pnl_final", "pnl_atual"):
+        try:
+            valor = float(pos.get(campo))
+        except (TypeError, ValueError):
+            continue
+        if valor != 0:
+            return round(valor, 2)
+    return 0.0
+
+def _corrigir_conta_registros_incompativeis(lista, contas, log=None):
+    """Registro PLATAFORMA em conta de moeda errada muda para a certa.
+
+    Não apaga nem zera resultado: MESH7 gravado na B3 passa a pertencer
+    à conta USD, WIN gravado em USD passa à B3, com o P&L intacto.
+    """
+    log = log or (lambda _m: None)
+    por_id = {c["id"]: c for c in (contas or [])
+              if isinstance(c, dict) and c.get("id")}
+    corrigidos = 0
+    for pos in lista or []:
+        if pos.get("origem") != "PLATAFORMA":
+            continue
+        if pos.get("status") not in ("ABERTA", "PENDENTE", "FECHADA",
+                                     "EXCLUIDA"):
+            continue
+        moeda_ativo = _moeda_ativo_diario(pos.get("ativo"))
+        conta_atual = por_id.get(pos.get("conta_id") or ID_CONTA_LEGADA)
+        if moeda_ativo is None or conta_atual is None:
+            continue
+        if _moeda_conta_diario(conta_atual) == moeda_ativo:
+            continue
+        destino = _conta_destino_sincronizacao(
+            pos.get("ativo"), pos.get("conta_id"), contas)
+        if not destino or destino == pos.get("conta_id"):
+            continue
+        log(f"🔗 {pos.get('direcao')} {pos.get('ativo')} estava no diário "
+            f"da conta {conta_atual.get('nome') or pos.get('conta_id')} "
+            f"({_moeda_conta_diario(conta_atual)}), incompatível com o "
+            f"instrumento ({moeda_ativo}). Movi o registro para a conta "
+            "certa, resultado intacto.")
+        pos["conta_id"] = destino
+        corrigidos += 1
+    return corrigidos
+
+def _deduplicar_copias_entre_contas(lista, contas=None, log=None):
+    """Funde cópias entre contas: mesmo instrumento, direção, contratos
+    e entrada, com ao menos uma origem PLATAFORMA ou moeda incompatível.
+
+    Sobrevive o registro da conta compatível (ROBO antes de PLATAFORMA,
+    aberto/fechado antes de excluído). As cópias viram FUNDIDA com
+    pnl_final zero, mas o resultado real, inclusive prejuízo, é
+    transferido ao sobrevivente quando o dele está zerado/ausente:
+    fundir nunca exclui dinheiro do relatório.
+    """
+    log = log or (lambda _m: None)
+    por_id = {c["id"]: c for c in (contas or [])
+              if isinstance(c, dict) and c.get("id")}
+    grupos = {}
+    for pos in lista or []:
+        chave = _chave_copia_diario(pos)
+        if chave:
+            grupos.setdefault(chave, []).append(pos)
+    fundidas = 0
+    for chave, copias in grupos.items():
+        if len(copias) < 2:
+            continue
+        contas_copias = {p.get("conta_id") or ID_CONTA_LEGADA for p in copias}
+        moeda_ativo = _moeda_ativo_diario(chave[0])
+        incompativel = any(
+            moeda_ativo and p.get("conta_id") in por_id
+            and _moeda_conta_diario(por_id[p["conta_id"]]) != moeda_ativo
+            for p in copias)
+        if len(contas_copias) < 2 and not incompativel:
+            continue
+        if not incompativel and not any(p.get("origem") == "PLATAFORMA"
+                                        for p in copias):
+            continue
+
+        def _forca(p):
+            conta = por_id.get(p.get("conta_id") or ID_CONTA_LEGADA) or {}
+            compativel = 1 if (moeda_ativo is None or not conta or
+                               _moeda_conta_diario(conta) == moeda_ativo) else 0
+            status = {"ABERTA": 3, "FECHADA": 3, "PENDENTE": 2,
+                      "EXCLUIDA": 1}.get(p.get("status"), 0)
+            origem = {"ROBO": 3, "MANUAL": 2, "PLATAFORMA": 1}.get(
+                p.get("origem"), 0)
+            return (compativel, status, origem, 1 if _pnl_real_registro(p) else 0)
+
+        copias_ordenadas = sorted(copias, key=_forca, reverse=True)
+        sobrevivente = copias_ordenadas[0]
+        # Resultado real: o do sobrevivente se houver; senão o de qualquer
+        # cópia. Prejuízo de cópia excluída NÃO some.
+        pnl_real = _pnl_real_registro(sobrevivente)
+        if not pnl_real:
+            for copia in copias_ordenadas[1:]:
+                pnl_real = _pnl_real_registro(copia)
+                if pnl_real:
+                    break
+        if sobrevivente.get("status") == "FECHADA":
+            try:
+                atual = float(sobrevivente.get("pnl_final"))
+            except (TypeError, ValueError):
+                atual = 0.0
+            if not atual and pnl_real:
+                sobrevivente["pnl_final"] = pnl_real
+                sobrevivente["pnl_atual"] = pnl_real
+        elif sobrevivente.get("status") == "ABERTA" and pnl_real:
+            try:
+                atual = float(sobrevivente.get("pnl_atual"))
+            except (TypeError, ValueError):
+                atual = 0.0
+            if not atual:
+                sobrevivente["pnl_atual"] = pnl_real
+        for copia in copias_ordenadas[1:]:
+            if copia.get("status") == "FUNDIDA":
+                continue
+            copia["status"] = "FUNDIDA"
+            copia["fundida_em"] = sobrevivente.get("id")
+            copia["pnl_final"] = 0.0
+            copia["duplicada_da_plataforma"] = True
+            if not copia.get("data_fechamento"):
+                copia["data_fechamento"] = time.strftime('%d/%m/%Y %H:%M')
+            fundidas += 1
+            log(f"🔗 {chave[1]} {chave[0]} {chave[2]} contrato(s) @ "
+                f"{chave[3]:g} existia em mais de uma conta. É a MESMA "
+                "operação: fundi as cópias num registro só, com o "
+                f"resultado real ({pnl_real:+.2f}) contado uma vez só.")
+    return fundidas
+
+def sincronizar_posicoes_plataforma(linhas_lidas, log=None, conta_id=None, _roteado=False):
     """linhas_lidas: lista de dicts {'ativo','qtd_liquida','preco_medio','pnl'}.
     Devolve um resumo {'criadas','atualizadas','encerradas','ignoradas'}."""
     log = log or (lambda _m: None)
     resumo = {"criadas": 0, "atualizadas": 0, "encerradas": 0, "ignoradas": 0,
               "corrigidas": 0, "confirmadas": 0, "fundidas": 0}
-    conta = conta_ativa_id()
+    try:
+        contas = carregar_contas() or []
+    except Exception:
+        contas = []
+    preferida = conta_id or conta_ativa_id()
+    if not _roteado:
+        # ROTEAMENTO POR INSTRUMENTO: a conta do contexto/editor nunca
+        # recebe instrumento de outra moeda. MESH7 lido durante o ciclo
+        # Profit vai para a conta USD; WIN lido no ciclo Tradovate vai
+        # para a B3. Sem conta compatível, ignora e diz, não importa
+        # para a conta errada.
+        grupos = {}
+        for ln in (linhas_lidas or []):
+            ativo_ln = str((ln or {}).get("ativo") or "").strip().upper()
+            destino = (_conta_destino_sincronizacao(ativo_ln, preferida, contas)
+                       if ativo_ln else preferida)
+            if destino is None:
+                resumo["ignoradas"] += 1
+                log(f"⚠️ Ignorei '{ativo_ln}': nenhuma conta "
+                    f"{_moeda_ativo_diario(ativo_ln)} cadastrada para "
+                    "receber este instrumento. Não importei para conta "
+                    "de outra moeda.")
+                continue
+            grupos.setdefault(destino, []).append(ln)
+        if grupos and (len(grupos) > 1 or preferida not in grupos):
+            for destino, linhas_destino in grupos.items():
+                parcial = sincronizar_posicoes_plataforma(
+                    linhas_destino, log=log, conta_id=destino, _roteado=True)
+                for chave_resumo in resumo:
+                    resumo[chave_resumo] += parcial.get(chave_resumo, 0)
+            return resumo
+    conta = preferida
     lista = carregar_posicoes()
+    # Cópias antigas entre contas fundem antes de qualquer conclusão, e
+    # registro em conta de moeda errada muda para a certa com o P&L.
+    resumo["fundidas"] += _deduplicar_copias_entre_contas(lista, contas, log)
+    resumo["corrigidas"] += _corrigir_conta_registros_incompativeis(
+        lista, contas, log)
+    resumo["fundidas"] += _deduplicar_copias_entre_contas(lista, contas, log)
 
     # --- 1) Valida e normaliza o que veio da plataforma ---
     # `observados` = ativos que a leitura REALMENTE viu na tela (mesmo zerados).
@@ -6280,10 +6547,58 @@ def sincronizar_posicoes_plataforma(linhas_lidas, log=None):
             continue
         validas[ativo] = {"ativo": ativo, "qtd": qtd, "preco": preco, "pnl": pnl}
 
+    # --- 1b) ZEROU NA PLATAFORMA: encerra TODAS as cópias ---
+    # Leitura zerada de um instrumento encerra cada grupo de cópias
+    # abertas dele, em qualquer conta. O sobrevivente fecha com o
+    # último P&L real conhecido, prejuízo incluído; as cópias fundem
+    # com zero para o resultado contar uma vez só. Registro ROBO só
+    # estimado, sem confirmação, não fecha aqui: volta a PENDENTE na
+    # reconciliação abaixo, como antes.
+    for ativo_zerado in sorted(observados - set(validas)):
+        copias_abertas = [p for p in lista
+                          if str(p.get("ativo", "")).upper() == ativo_zerado
+                          and p.get("status") == "ABERTA"]
+        grupos_zero = {}
+        for copia in copias_abertas:
+            chave_zero = _chave_copia_diario(copia) or ("ID", copia.get("id"))
+            grupos_zero.setdefault(chave_zero, []).append(copia)
+        for copias in grupos_zero.values():
+            confirmadas = [p for p in copias
+                           if p.get("origem") == "PLATAFORMA"
+                           or p.get("execucao") == "CONFIRMADA"]
+            if not confirmadas:
+                continue
+            sobrevivente = next(
+                (p for p in confirmadas if p.get("conta_id") == conta),
+                confirmadas[0])
+            pnl_real = _pnl_real_registro(sobrevivente)
+            if not pnl_real:
+                for copia in copias:
+                    pnl_real = _pnl_real_registro(copia)
+                    if pnl_real:
+                        break
+            sobrevivente["status"] = "FECHADA"
+            sobrevivente["data_fechamento"] = time.strftime('%d/%m/%Y %H:%M')
+            sobrevivente["pnl_final"] = pnl_real
+            sobrevivente["pnl_atual"] = pnl_real
+            resumo["encerradas"] += 1
+            for copia in copias:
+                if copia is sobrevivente:
+                    continue
+                copia["status"] = "FUNDIDA"
+                copia["fundida_em"] = sobrevivente.get("id")
+                copia["pnl_final"] = 0.0
+                copia["duplicada_da_plataforma"] = True
+                copia["data_fechamento"] = time.strftime('%d/%m/%Y %H:%M')
+                resumo["fundidas"] += 1
+            log(f"🔻 Posição encerrada na plataforma: "
+                f"{sobrevivente.get('direcao')} {ativo_zerado} — resultado "
+                f"{pnl_real:+.2f} (registrado no diário uma vez só; "
+                "todas as cópias entre contas encerradas).")
+
     # --- 2) Atualiza/encerra as posições PLATAFORMA já existentes ---
     abertas_plataforma = [p for p in lista
                           if p.get("origem") == "PLATAFORMA"
-                          and p.get("conta_id") == conta
                           and p.get("status") == "ABERTA"]
     for pos in abertas_plataforma:
         nome = str(pos.get("ativo", "")).upper()
@@ -6344,13 +6659,14 @@ def sincronizar_posicoes_plataforma(linhas_lidas, log=None):
     # espetacularmente ruim de decidir isso.
     consumidas = set()
     for _p in lista:
-        if (_p.get("origem") == "ROBO" and _p.get("conta_id") == conta
+        if (_p.get("origem") == "ROBO"
                 and _p.get("status") == "ABERTA"
                 and _p.get("execucao") == "CONFIRMADA"):
             consumidas.add((str(_p.get("ativo", "")).upper(), _p.get("direcao")))
 
+    lista.sort(key=lambda p: 0 if p.get("conta_id") == conta else 1)
     for pos in lista:
-        if pos.get("origem") != "ROBO" or pos.get("conta_id") != conta:
+        if pos.get("origem") != "ROBO":
             continue
         if pos.get("status") not in ("PENDENTE", "ABERTA"):
             continue
@@ -6403,7 +6719,6 @@ def sincronizar_posicoes_plataforma(linhas_lidas, log=None):
             gemeas = [g for g in lista
                       if g is not pos
                       and g.get("origem") == "PLATAFORMA"
-                      and g.get("conta_id") == conta
                       and str(g.get("ativo", "")).upper() == nome
                       and g.get("status") in ("ABERTA", "PENDENTE")
                       and g.get("direcao") == pos.get("direcao")]
@@ -6534,8 +6849,18 @@ def sincronizar_posicoes_plataforma(linhas_lidas, log=None):
     ja_no_diario = {str(p.get("ativo", "")).upper() for p in lista
                     if p.get("conta_id") == conta and p.get("status") in ("ABERTA", "PENDENTE")}
     for ativo, dados in validas.items():
-        if ativo in ja_no_diario:
-            continue      # mesma operação já registrada (sua ou do robô): não duplica
+        direcao_lida = "BUY" if dados["qtd"] > 0 else "SELL"
+        copia_entre_contas = any(
+            p.get("status") in ("ABERTA", "PENDENTE")
+            and str(p.get("ativo", "")).upper() == ativo
+            and p.get("direcao") == direcao_lida
+            and int(float(p.get("contratos") or 0)) == max(int(abs(dados["qtd"])), 1)
+            and (dados["preco"] is None
+                 or _entrada_chave_diario(p) == _entrada_chave_diario(
+                     {"ativo": ativo, "entry": dados["preco"]}))
+            for p in lista)
+        if ativo in ja_no_diario or copia_entre_contas:
+            continue      # mesma operação já registrada, em qualquer conta: não duplica
         direcao = "BUY" if dados["qtd"] > 0 else "SELL"
         pos = {
             "id": _novo_id_posicao(lista),
@@ -6564,7 +6889,7 @@ def sincronizar_posicoes_plataforma(linhas_lidas, log=None):
         onde = f" @ {dados['preco']}" if dados["preco"] is not None else ""
         log(f"🔎 Detectei que você está posicionado: {direcao} {ativo} "
             f"{pos['contratos']} contrato(s){onde} — incluído no diário "
-            f"da conta '{nome_conta_ativa()}'.")
+            f"da conta '{next((c.get('nome') for c in contas if c.get('id') == conta), conta)}'.")
         # POR QUE ESSA POSIÇÃO APARECE COM "stop None · alvo None": ela não veio
         # de uma sugestão minha, veio da plataforma. A leitura da tela dá ativo,
         # direção, quantidade e preço — não dá os níveis do bracket. Inventar um
@@ -7157,7 +7482,20 @@ def avaliar_prazo_de_execucao(criada_em, agora, minutos_prazo,
 def resultados_por_dia():
     """Agrega o P&L realizado por dia (posições fechadas) + P&L aberto de hoje.
     Retorna lista de (data_str, resultado_do_dia) em ordem cronológica."""
-    lista = posicoes_do_ciclo()
+    # Relatório sem duplicidade entre contas: cópia fundida/excluída não
+    # some com o prejuízo nem conta em dobro. A deduplicação em memória
+    # transfere o resultado real ao sobrevivente da conta certa antes
+    # de somar; a sincronização persiste a mesma fusão no diário.
+    todas = carregar_posicoes()
+    try:
+        contas_rel = carregar_contas() or []
+    except Exception:
+        contas_rel = []
+    _deduplicar_copias_entre_contas(todas, contas_rel)
+    _corrigir_conta_registros_incompativeis(todas, contas_rel)
+    _deduplicar_copias_entre_contas(todas, contas_rel)
+    lista = [p for p in todas
+             if _e_da_conta_ativa(p) and _dentro_do_ciclo(p, "data_criacao")]
     por_dia = {}
     cfg = carregar_config()
     for pos in lista:
