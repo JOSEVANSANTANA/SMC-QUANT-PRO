@@ -38,12 +38,26 @@ SESSAO_APEX_PADRAO = dict(HORARIO_GLOBAL_PADRAO)
 
 
 def horario_global(cfg):
-    """Fonte unica: hora_inicio/hora_fim programados por Josevan."""
+    """Fonte unica: hora_inicio/hora_fim programados por Josevan.
+
+    Sem o topo no config (migracao antiga), o espelho sessao das
+    contas ainda guarda o programado e vence o padrao: abrir nunca
+    troca o horario dele pelo padrao da casa.
+    """
     cfg = cfg or {}
-    return {"inicio": str(cfg.get("hora_inicio")
-                          or HORARIO_GLOBAL_PADRAO["inicio"]),
-            "fim": str(cfg.get("hora_fim")
-                       or HORARIO_GLOBAL_PADRAO["fim"]),
+    ini = str(cfg.get("hora_inicio") or "").strip()
+    fim = str(cfg.get("hora_fim") or "").strip()
+    if not ini or not fim:
+        for conta in cfg.get("contas") or []:
+            if not isinstance(conta, dict):
+                continue
+            sessao = conta.get("sessao") or {}
+            ini = ini or str(sessao.get("inicio") or "").strip()
+            fim = fim or str(sessao.get("fim") or "").strip()
+            if ini and fim:
+                break
+    return {"inicio": ini or HORARIO_GLOBAL_PADRAO["inicio"],
+            "fim": fim or HORARIO_GLOBAL_PADRAO["fim"],
             "fuso": "America/Sao_Paulo"}
 
 # Campos que Josevan configura na conta B3. Zero = não configurado =

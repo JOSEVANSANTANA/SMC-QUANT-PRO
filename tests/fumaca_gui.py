@@ -67,6 +67,12 @@ def passo(app, nome, fn):
 def main():
     # Pasta de dados limpa: o teste NUNCA toca no diário real do trader.
     os.environ["HOME"] = tempfile.mkdtemp(prefix="smc_fumaca_")
+    # Windows: a pasta de dados vem do APPDATA, nao do HOME. Sem
+    # isolar os dois, o teste de fumaca gravava horario e diario
+    # no config REAL de Josevan.
+    os.environ["APPDATA"] = tempfile.mkdtemp(prefix="smc_fumaca_appdata_")
+    os.environ["LOCALAPPDATA"] = tempfile.mkdtemp(
+        prefix="smc_fumaca_local_")
 
     import importlib.util
     spec = importlib.util.spec_from_file_location(
@@ -247,7 +253,8 @@ def main():
     # sem nunca ter exercitado a conta. Abre uma hora atrás, fecha em três.
     abre = (agora - mod.datetime.timedelta(hours=1)).strftime("%H:%M")
     fecha = (agora + mod.datetime.timedelta(hours=3)).strftime("%H:%M")
-    mod.salvar_config({"hora_inicio": abre, "hora_fim": fecha})
+    mod.salvar_config({"hora_inicio": abre, "hora_fim": fecha},
+                      permitir_horario=True)
     print(f"       pregão do teste: {abre} → {fecha} (aberto agora)")
     carimbo = (agora - mod.datetime.timedelta(hours=2)).strftime('%d/%m/%Y %H:%M')
     fim = agora.strftime('%d/%m/%Y %H:%M')

@@ -1121,7 +1121,49 @@ def carregar_config_leitura():
     dados = _ler_json_cache(CONFIG_FILE)
     return dados if isinstance(dados, dict) else {}
 
-def salvar_config(dados: dict, substituir: bool = False):
+def _aplicar_fonte_unica_horario_global(disco, resultado,
+                                        permitir_horario=False):
+    """Horario programado mora SO em hora_inicio/hora_fim do config.
+
+    Salvamento comum (abertura, migracao, conta, plataforma, chave,
+    intervalo) NUNCA muda o horario que Josevan programou, mesmo se
+    vier de uma copia antiga da tela ou de um dicionario inteiro
+    velho. So quem edita o horario de proposito passa
+    permitir_horario=True: campo editado na tela, comando dele no
+    chat ou teste isolado. A sessao de cada conta e espelho do
+    global, regravada aqui para nunca divergir da fonte unica.
+    """
+    if not isinstance(resultado, dict):
+        return resultado
+    if not permitir_horario and isinstance(disco, dict):
+        for chave in ("hora_inicio", "hora_fim"):
+            if disco.get(chave):
+                resultado[chave] = disco[chave]
+    ini = str(resultado.get("hora_inicio") or "").strip()
+    fim = str(resultado.get("hora_fim") or "").strip()
+    if ini and fim and isinstance(resultado.get("contas"), list):
+        for conta in resultado["contas"]:
+            if not isinstance(conta, dict):
+                continue
+            sessao = dict(conta.get("sessao") or {})
+            sessao.update({"inicio": ini, "fim": fim})
+            sessao.setdefault("fuso", "America/Sao_Paulo")
+            conta["sessao"] = sessao
+    return resultado
+
+
+def _horario_tela_foi_editado(exibido, atual):
+    """True so se Josevan mexeu no campo depois que ele foi exibido.
+
+    Campo igual ao exibido na abertura nao e edicao: e copia velha
+    da tela, e copia velha nunca sobrescreve o config programado
+    ao sair do campo ou clicar Ligar.
+    """
+    return tuple(atual or ()) != tuple(exibido or ())
+
+
+def salvar_config(dados: dict, substituir: bool = False,
+                  permitir_horario: bool = False):
     """`substituir=True` grava o dicionário INTEIRO, em vez de mesclar. É o
     único jeito de REMOVER uma chave do config (apagar a chave de um provedor,
     por exemplo) — com o merge, uma chave apagada voltaria na próxima leitura."""
@@ -1153,6 +1195,8 @@ def salvar_config(dados: dict, substituir: bool = False):
                 return novo
             return novo
         atual = _mesclar(atual, dados)
+    atual = _aplicar_fonte_unica_horario_global(
+        carregar_config(), atual, permitir_horario=permitir_horario)
     _tmp = CONFIG_FILE + ".tmp"
     with open(_tmp, "w", encoding="utf-8") as f:
         json.dump(atual, f, ensure_ascii=False, indent=2)
@@ -18311,12 +18355,19 @@ class SmcQuantApp(ctk.CTk):
         ctk.CTkLabel(frame_horario, text="Horário global (todos os terminais) de:").grid(row=0, column=0, padx=(4, 4), sticky="w")
         self.entry_hora_inicio = ctk.CTkEntry(frame_horario, width=60)
         self.entry_hora_inicio.grid(row=0, column=1, padx=4)
-        self.entry_hora_inicio.insert(0, config_atual.get("hora_inicio", "19:55"))
+        _hora_ini_exibida = str(config_atual.get("hora_inicio") or "19:55")
+        self.entry_hora_inicio.insert(0, _hora_ini_exibida)
 
         ctk.CTkLabel(frame_horario, text="até:").grid(row=0, column=2, padx=4, sticky="w")
         self.entry_hora_fim = ctk.CTkEntry(frame_horario, width=60)
         self.entry_hora_fim.grid(row=0, column=3, padx=4)
-        self.entry_hora_fim.insert(0, config_atual.get("hora_fim", "19:00"))
+        _hora_fim_exibida = str(config_atual.get("hora_fim") or "19:00")
+        self.entry_hora_fim.insert(0, _hora_fim_exibida)
+        # O que a tela EXIBIU na abertura. Se o campo continuar igual
+        # a isto, nao houve edicao e nada pode ser regravado por cima
+        # do horario programado no config (28/12: voltou 19:00->17:00).
+        self._horario_global_exibido = (_hora_ini_exibida,
+                                        _hora_fim_exibida)
         for _entry_h in (self.entry_hora_inicio, self.entry_hora_fim):
             _entry_h.bind("<FocusOut>", self._gravar_horario_global)
             _entry_h.bind("<Return>", self._gravar_horario_global)
@@ -21205,7 +21256,11 @@ class SmcQuantApp(ctk.CTk):
                 novo_plano[m["campo"]] = m["valor"]
         try:
             if novo_cfg:
-                salvar_config(novo_cfg)
+                salvar_config(
+                    novo_cfg,
+                    permitir_horario=any(
+                        c in novo_cfg
+                        for c in ("hora_inicio", "hora_fim")))
             if novo_plano != plano_antes:
                 if not alvo:
                     raise RuntimeError("nenhuma conta cadastrada para receber o plano")
@@ -21290,6 +21345,11 @@ class SmcQuantApp(ctk.CTk):
                 if campo in valores and widget is not None:
                     widget.delete(0, tk.END)
                     widget.insert(0, str(valores[campo]))
+            if (hasattr(self, "entry_hora_inicio")
+                    and hasattr(self, "entry_hora_fim")):
+                self._horario_global_exibido = (
+                    self.entry_hora_inicio.get().strip(),
+                    self.entry_hora_fim.get().strip())
             if "intervalo_minutos" in valores and hasattr(self, "intervalo_vivo_var"):
                 self.intervalo_vivo_var.set(str(int(valores["intervalo_minutos"])))
             if any(m["destino"] == "plano" for m in mudancas) and \
@@ -29337,13 +29397,31 @@ class SmcQuantApp(ctk.CTk):
             self.log("⚠️ Horário global inválido (use HH:MM) — nada gravado.")
             return False
         cfg = carregar_config()
+        exibido = getattr(self, "_horario_global_exibido", None)
+        if not _horario_tela_foi_editado(exibido, (ini, fim)):
+            # Nao editou nesta tela: sair do campo ou clicar Ligar
+            # NUNCA regrava a copia exibida por cima do programado.
+            # O config e a fonte unica; a tela se sincroniza dele.
+            disco = (str(cfg.get("hora_inicio") or ini),
+                     str(cfg.get("hora_fim") or fim))
+            if disco != (ini, fim):
+                for widget, valor in (
+                        (self.entry_hora_inicio, disco[0]),
+                        (self.entry_hora_fim, disco[1])):
+                    widget.delete(0, tk.END)
+                    widget.insert(0, valor)
+            self._horario_global_exibido = disco
+            return True
         if cfg.get("hora_inicio") == ini and cfg.get("hora_fim") == fim:
+            self._horario_global_exibido = (ini, fim)
             return True
         cfg["hora_inicio"], cfg["hora_fim"] = ini, fim
         if _estacoes is not None:
             cfg = _estacoes.migrar_config(cfg)
         salvar_config({"hora_inicio": ini, "hora_fim": fim,
-                       "contas": cfg.get("contas") or []})
+                       "contas": cfg.get("contas") or []},
+                      permitir_horario=True)
+        self._horario_global_exibido = (ini, fim)
         relido = carregar_config()
         self.log(f"⏰ Horário global gravado: {relido.get('hora_inicio')}"
                  f"–{relido.get('hora_fim')} para todos os terminais "
