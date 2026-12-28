@@ -502,13 +502,44 @@ class TestPortoesBoleta(unittest.TestCase):
 
 
 class TestLeituraTextoECapturaReal(unittest.TestCase):
+    def test_quantidade_e_a_caixinha_entre_c_e_v_mercado(self):
+        # Tela real 28/12/2026: quantidade sem rótulo entre os botões;
+        # 'Qtd:' da direita é posição, nunca quantidade da ordem.
+        self.assertEqual(pb.quantidade_da_linha_mercado(
+            "Mercado\n1\nV Mercado"), 1)
+        self.assertEqual(pb.quantidade_da_linha_mercado(
+            "C Mercado 3 V Mercado"), 3)
+        self.assertIsNone(pb.quantidade_da_linha_mercado("Qtd: 2"))
+        self.assertIsNone(pb.quantidade_da_linha_mercado("V Mercado"))
+        leitura = pb.leitura_de_texto(
+            "XP 2930144 - JOSEVAN\nWING27\nMercado\n1\nV Mercado\n"
+            "Qtd: -\nprova smc 100")
+        self.assertEqual(leitura.quantidade, 1)
+        self.assertEqual(leitura.posicao_qtd, 0)
+
+    def test_leitor_segunda_passada_linha_mercado_ampliada(self):
+        textos = iter([
+            "XP 2930144 - JOSEVAN\nWING27\nprova smc 100\nQtd:",
+            "Mercado\n1\nV Mercado"])
+        original = plataforma.ler_texto_da_imagem
+        plataforma.ler_texto_da_imagem = lambda caminho: next(textos)
+        try:
+            recorte = pb.Imagem(494, 295, bytes([255] * 494 * 295 * 3))
+            leitura = pb.LeitorOCRPlataforma()(recorte)
+        finally:
+            plataforma.ler_texto_da_imagem = original
+        self.assertEqual(leitura.quantidade, 1)
+        self.assertIn("XP 2930144", leitura.conta_rotulo)
+
     def test_leitura_de_texto_ocr(self):
         leitura = pb.leitura_de_texto(
-            "Simulador\nWING27 -0,73%\nQtd: 2\nPreço: 168.650\n"
+            "Simulador\nWING27 -0,73%\nC Mercado 2 V Mercado\nQtd: 2\n"
+            "Preço: 168.650\n"
             "<Nenhuma Estratégia>\nCancelada 11:59:28 C CSMG3 55,41 100")
         self.assertEqual(leitura.conta_rotulo, "Simulador")
         self.assertEqual(leitura.ativo, "WING27")
         self.assertEqual(leitura.quantidade, 2)
+        self.assertEqual(leitura.posicao_qtd, 2)
         self.assertEqual(leitura.ordens[0]["ativo"], "CSMG3")
         self.assertEqual(pb.classificar_conta("XP 2930144"), "real")
         sim = pb.leitura_de_texto(

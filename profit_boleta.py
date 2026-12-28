@@ -117,6 +117,51 @@ class Imagem:
         return Imagem(x1 - x0, y1 - y0, b"".join(linhas),
                       self.capturada_em, self.foreground_profit)
 
+    def ampliar(self, fator):
+        """Amplia com interpolação bilinear (stdlib, sem Pillow).
+
+        O OCR do Windows ignora dígito isolado no tamanho original da
+        boleta; a linha C/V Mercado ampliada 4x lê a quantidade, provado
+        na tela real em 28/12/2026. Vizinho mais próximo não leu.
+        """
+        fator = int(fator)
+        if fator <= 1:
+            return self
+        try:
+            from PIL import Image as PILImage
+            pil = PILImage.frombytes(
+                "RGB", (self.largura, self.altura), self.pixels)
+            pil = pil.resize((self.largura * fator, self.altura * fator),
+                             PILImage.LANCZOS)
+            return Imagem(pil.width, pil.height, pil.tobytes(),
+                          self.capturada_em, self.foreground_profit)
+        except Exception:
+            pass
+        larg, alt = self.largura * fator, self.altura * fator
+        saida = bytearray(larg * alt * 3)
+        for y in range(alt):
+            fy = min(max((y + 0.5) / fator - 0.5, 0.0), self.altura - 1)
+            y0 = int(fy)
+            y1 = min(y0 + 1, self.altura - 1)
+            ty = fy - y0
+            for x in range(larg):
+                fx = min(max((x + 0.5) / fator - 0.5, 0.0),
+                         self.largura - 1)
+                x0 = int(fx)
+                x1 = min(x0 + 1, self.largura - 1)
+                tx = fx - x0
+                i = (y * larg + x) * 3
+                for c in range(3):
+                    p00 = self.pixels[(y0 * self.largura + x0) * 3 + c]
+                    p10 = self.pixels[(y0 * self.largura + x1) * 3 + c]
+                    p01 = self.pixels[(y1 * self.largura + x0) * 3 + c]
+                    p11 = self.pixels[(y1 * self.largura + x1) * 3 + c]
+                    saida[i + c] = int(round(
+                        p00 * (1 - tx) * (1 - ty) + p10 * tx * (1 - ty)
+                        + p01 * (1 - tx) * ty + p11 * tx * ty))
+        return Imagem(larg, alt, bytes(saida), self.capturada_em,
+                      self.foreground_profit)
+
     def para_png(self):
         def chunk(tipo, dados):
             c = struct.pack(">I", len(dados)) + tipo + dados
@@ -576,10 +621,29 @@ def _numero(texto):
         return None
 
 
+def quantidade_da_linha_mercado(texto):
+    """Quantidade da caixinha sem rótulo entre C Mercado e V Mercado.
+
+    É esse o campo de quantidade da boleta; o 'Qtd:' da direita é a
+    POSIÇÃO, não a quantidade da ordem. O OCR lê a linha como
+    'Mercado / 1 / V Mercado' (dígito em linha própria) ou tudo numa
+    linha só. Sem os dois botões em volta do número, não chuta.
+    """
+    n = _norm(texto)
+    m = re.search(r"\bmercado\s+(\d{1,3})\s+v\s+mercado\b", n)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"\bc\s+mercado\s+(\d{1,3})\b", n)
+    if m and "v mercado" in n:
+        return int(m.group(1))
+    return None
+
+
 def leitura_de_texto(texto):
     """Texto OCR do RECORTE da boleta -> leitura estruturada. Não inventa:
     campo não casado fica vazio/None e o pré-clique bloqueia."""
     leitura = LeituraBoleta(texto_bruto=str(texto or ""))
+    leitura.quantidade = quantidade_da_linha_mercado(texto)
     linhas = [l.strip() for l in str(texto or "").splitlines() if l.strip()]
     for linha in linhas:
         n = _norm(linha)
@@ -593,9 +657,7 @@ def leitura_de_texto(texto):
         if "estrategia" in n or n.startswith("<nenhuma") or "smc" in n:
             if not leitura.estrategia:
                 leitura.estrategia = linha.strip()
-        m = re.search(r"\bqtd\.?\s*[:=]?\s*(\d{1,3})\b", n)
-        if m and leitura.quantidade is None and "qtd" in n:
-            leitura.quantidade = int(m.group(1))
+        # 'Qtd:' é posição (abaixo), nunca quantidade da ordem.
         m = re.search(r"\bpreco\s*[:=]?\s*([\d.,]+)", n)
         if m and leitura.preco is None:
             leitura.preco = _numero(m.group(1))
@@ -647,27 +709,51 @@ class LeitorOCRPlataforma:
     bloqueia como ilegível. Nunca lê a tela inteira: recebe só o recorte.
     """
 
-    def __call__(self, recorte):
-        try:
-            import plataforma
-        except Exception:
-            return LeituraBoleta()
+    # Linha C Mercado | quantidade | V Mercado, relativa ao painel
+    # ancorado (medida na captura real 1920x1032 de 28/12/2026).
+    LINHA_MERCADO_REL = (0.0, 0.16, 0.52, 0.29)
+
+    def _ocr(self, plataforma, imagem):
         caminho = None
         try:
             with tempfile.NamedTemporaryFile(
                     suffix=".png", delete=False) as f:
-                f.write(recorte.para_png())
+                f.write(imagem.para_png())
                 caminho = f.name
-            texto = plataforma.ler_texto_da_imagem(caminho)
+            return plataforma.ler_texto_da_imagem(caminho) or ""
         except Exception:
-            texto = ""
+            return ""
         finally:
             if caminho:
                 try:
                     os.unlink(caminho)
                 except OSError:
                     pass
-        return leitura_de_texto(texto)
+
+    def __call__(self, recorte):
+        try:
+            import plataforma
+        except Exception:
+            return LeituraBoleta()
+        texto = self._ocr(plataforma, recorte)
+        leitura = leitura_de_texto(texto)
+        if leitura.quantidade is None:
+            # O OCR do painel inteiro perde a caixinha de quantidade
+            # (dígito isolado, sem rótulo). Segunda passada só na linha
+            # C/V Mercado, ampliada 4x com interpolação: provado na tela
+            # real lendo 'Mercado / 1 / V Mercado'.
+            rx0, ry0, rx1, ry1 = self.LINHA_MERCADO_REL
+            linha = recorte.recorte(
+                int(rx0 * recorte.largura), int(ry0 * recorte.altura),
+                int(rx1 * recorte.largura), int(ry1 * recorte.altura))
+            texto_linha = self._ocr(plataforma, linha.ampliar(4))
+            qtd = quantidade_da_linha_mercado(texto_linha)
+            if qtd is not None:
+                leitura.quantidade = qtd
+            if texto_linha:
+                leitura.texto_bruto = (texto + "\n[linha mercado]\n"
+                                       + texto_linha)
+        return leitura
 
 
 class LeitorSomenteAncoras:
