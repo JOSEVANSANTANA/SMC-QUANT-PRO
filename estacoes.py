@@ -190,8 +190,14 @@ def migrar_config(cfg):
             if not titulo or _norm(titulo) in ("configuracoes", "configurações"):
                 continue
             plataforma = detectar_plataforma(titulo)
-            conta_id = ("conta_b3_profit" if plataforma == "profit"
-                        else conta_ativa)
+            # Vinculo nasce da PLATAFORMA da janela, nunca da conta em
+            # edicao no Plano: janela Tradovate com B3 no editor nao
+            # pode nascer amarrada na B3 (print 28/12 15:26).
+            conta_id = next(
+                (c["id"] for c in contas
+                 if c.get("plataforma") == plataforma),
+                "conta_b3_profit" if plataforma == "profit"
+                else conta_ativa)
             estacoes_brutas.append({
                 "titulo_janela": titulo, "plataforma": plataforma,
                 "conta_id": conta_id, "ativa": plataforma == "tradovate",
@@ -203,6 +209,17 @@ def migrar_config(cfg):
     ids = set()
     estacoes = []
     for bruta in estacoes_brutas:
+        # Reparo de vinculo cruzado ja gravado: conta de outra
+        # plataforma nunca e a conta da janela; reamarra na primeira
+        # conta da plataforma da janela.
+        _plat = bruta.get("plataforma") or detectar_plataforma(
+            bruta.get("titulo_janela"))
+        _conta_bruta = por_id.get(bruta.get("conta_id"))
+        if _conta_bruta is None or _conta_bruta.get("plataforma") != _plat:
+            _certa = next((c["id"] for c in contas
+                           if c.get("plataforma") == _plat), None)
+            if _certa:
+                bruta = dict(bruta, conta_id=_certa)
         e = normalizar_estacao(bruta, por_id, ids, rota_profit=rota_profit)
         ids.add(e["id"])
         estacoes.append(e)
@@ -219,6 +236,13 @@ def migrar_config(cfg):
         e["motivo_inativa"] = "aguardando Josevan ativar na aba Estações"
         estacoes.append(e)
     novo["estacoes"] = estacoes
+    # 28/12/2026 (print do Josevan): o seletor do Plano de Trading NAO
+    # seleciona conta ativa do motor. Ele so escolhe qual plano esta
+    # sendo EDITADO. Conta ativa do motor = conta vinculada a cada
+    # estacao ativa (podem ser duas ao mesmo tempo). conta_ativa fica
+    # como legado de migracao; quem manda no ciclo e o vinculo.
+    if novo.get("conta_editor_plano") not in por_id:
+        novo["conta_editor_plano"] = conta_ativa
     # Envio automatico POR PLATAFORMA, estado persistido e separado:
     # Tradovate espelha o interruptor historico tradovate.auto_ativo;
     # Profit nasce DESLIGADO e so liga com os portoes de profit_envio.
@@ -439,6 +463,44 @@ def trocar_conta_estacao(cfg, estacao_id, nova_conta_id, pendencias=0):
     estacao["conta_id"] = nova_conta_id
     estacao["vinculo_valido"] = True
     return novo, True, "vínculo trocado; vale do próximo ciclo"
+
+
+
+def vinculos_ativos(cfg):
+    """(janela, conta, moeda) de cada estacao ativa: as contas do motor."""
+    cfg = migrar_config(cfg)
+    por_id = {c["id"]: c for c in cfg["contas"]}
+    out = []
+    for est in cfg.get("estacoes") or []:
+        if not est.get("ativa"):
+            continue
+        conta = por_id.get(est.get("conta_id")) or {}
+        out.append({"estacao_id": est.get("id"),
+                    "titulo_janela": est.get("titulo_janela"),
+                    "plataforma": est.get("plataforma"),
+                    "conta_id": est.get("conta_id"),
+                    "conta_nome": conta.get("nome"),
+                    "moeda": conta.get("moeda")})
+    return out
+
+
+def contexto_por_ids(cfg, estacao_id=None, conta_id=None, agora=None):
+    """Contexto da estacao/conta carimbadas numa sugestao (acatar).
+
+    O acatar roda fora do ciclo que leu a janela; sem isto ele herdava
+    o contexto global da ultima janela lida (Profit/B3) e recusava
+    SELL MESH7 por moeda divergente (print 28/12 15:26).
+    """
+    cfg = migrar_config(cfg)
+    estacao = next((x for x in cfg.get("estacoes") or []
+                    if x.get("id") == estacao_id), None)
+    if estacao is None and conta_id:
+        estacao = next((x for x in cfg.get("estacoes") or []
+                        if x.get("conta_id") == conta_id), None)
+    if estacao is None:
+        return None
+    return contexto_da_estacao(cfg, estacao.get("titulo_janela"),
+                               agora=agora)
 
 
 LEGENDA_PROFIT_MEU_OPERADOR = (

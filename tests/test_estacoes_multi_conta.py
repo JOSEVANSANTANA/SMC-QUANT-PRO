@@ -146,6 +146,47 @@ class TestEstacoes(unittest.TestCase):
         self.assertEqual(bracket["alvo"]["quantidade"], 1)
         self.assertEqual(bracket["stop"]["tipo"], "stop_limit")
 
+    def test_print_1526_editor_b3_nao_carimba_tradovate(self):
+        # Regressao print 28/12 15:26: B3 selecionada no Plano, sugestao
+        # SELL MESH7 da janela Tradovate saiu carimbada B3 e foi recusada
+        # por moeda divergente. Editor nao manda no ciclo.
+        cfg = dict(CFG)
+        cfg["conta_ativa"] = "conta_b3_profit"
+        cfg["conta_editor_plano"] = "conta_b3_profit"
+        cfg["janelas_monitoradas"] = [
+            "Tradovate - MEU OPERADOR 5M - Google Chrome",
+            "ProfitPro - 5.0.4.51 - Registrado"]
+        cfg = estacoes.migrar_config(cfg)
+        for e in cfg["estacoes"]:
+            e["ativa"] = True
+        self.assertEqual(cfg["conta_editor_plano"], "conta_b3_profit")
+        ctx_tv = estacoes.contexto_da_estacao(
+            cfg, "Tradovate - MEU OPERADOR 5M - Google Chrome", agora=NOITE)
+        self.assertEqual(ctx_tv.conta_id, "apex1")
+        self.assertEqual(ctx_tv.moeda, "USD")
+        reg = estacoes.carimbar({"ativo": "MESH7", "direcao": "SELL"}, ctx_tv)
+        self.assertEqual(reg["conta_id"], "apex1")
+        ok, motivo = estacoes.pode_dimensionar(
+            ctx_tv, "MESH7", exigir_identidade=False)
+        self.assertTrue(ok, motivo)
+        ctx_pf = estacoes.contexto_da_estacao(
+            cfg, "ProfitPro - 5.0.4.51 - Registrado", agora=MANHA)
+        self.assertEqual(ctx_pf.conta_id, "conta_b3_profit")
+        self.assertEqual(ctx_pf.moeda, "BRL")
+        # acatar fora do ciclo: contexto vem do carimbo da sugestao
+        ctx_acatar = estacoes.contexto_por_ids(
+            cfg, estacao_id=reg["estacao_id"], conta_id=reg["conta_id"],
+            agora=NOITE)
+        self.assertEqual(ctx_acatar.conta_id, "apex1")
+        ok2, motivo2 = estacoes.pode_dimensionar(
+            ctx_acatar, "MESH7", exigir_identidade=False)
+        self.assertTrue(ok2, motivo2)
+        vinculos = {(v["plataforma"], v["conta_id"], v["moeda"])
+                    for v in estacoes.vinculos_ativos(cfg)}
+        self.assertEqual(vinculos, {("tradovate", "apex1", "USD"),
+                                    ("profit", "conta_b3_profit", "BRL")})
+        self.assertEqual(estacoes.migrar_config(cfg), cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

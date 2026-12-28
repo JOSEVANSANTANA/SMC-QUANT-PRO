@@ -89,7 +89,17 @@ except Exception:
     _profit_dll = None
     _profit_boleta = None
 # Contexto imutável da estação do ciclo atual (multi-conta 28/12).
-_CONTEXTO_CICLO_ATUAL = None
+# POR THREAD: o acatar autonomo roda fora do ciclo; com global, ele
+# herdava o contexto da ultima janela lida (Profit/B3) e recusava
+# SELL MESH7 da Tradovate por moeda divergente (print 28/12 15:26).
+_CTX_CICLO_LOCAL = threading.local()
+
+def contexto_ciclo_atual():
+    return getattr(_CTX_CICLO_LOCAL, "ctx", None)
+
+def definir_contexto_ciclo(ctx):
+    _CTX_CICLO_LOCAL.ctx = ctx
+    return ctx
 
 try:
     import atr_persistencia as _atr_persist
@@ -1489,24 +1499,40 @@ def carregar_contas():
     salvar_config({"contas": contas, "conta_ativa": ID_CONTA_LEGADA})
     return contas
 
-def conta_ativa_id():
-    """ID da conta selecionada. Se a salva não existir mais, cai na primeira."""
+def conta_editor_id():
+    """Conta cujo PLANO esta sendo editado na tela Plano de Trading.
+
+    NAO e a conta ativa do motor (28/12/2026, print do Josevan):
+    trocar aqui nao muda em qual conta nenhuma janela opera. Conta
+    do motor = conta vinculada a cada estacao ativa.
+    """
     cfg = carregar_config()
     contas = carregar_contas()
     if not contas:
         return ID_CONTA_LEGADA
     ids = [c["id"] for c in contas]
-    cid = cfg.get("conta_ativa")
+    cid = cfg.get("conta_editor_plano") or cfg.get("conta_ativa")
     if cid in ids:
         return cid
-    salvar_config({"conta_ativa": ids[0]})
+    salvar_config({"conta_editor_plano": ids[0]})
     return ids[0]
+
+def conta_ativa_id():
+    """Conta do contexto atual: no ciclo, a vinculada a janela lida;
+    fora dele (tela), a conta em edicao no Plano de Trading."""
+    ctx = contexto_ciclo_atual()
+    if ctx is not None and ctx.conta_id:
+        return ctx.conta_id
+    return conta_editor_id()
 
 def conta_ativa():
     cid = conta_ativa_id()
     return next((c for c in carregar_contas() if c["id"] == cid), None)
 
 def nome_conta_ativa():
+    ctx = contexto_ciclo_atual()
+    if ctx is not None and ctx.conta_nome:
+        return ctx.conta_nome
     """O nome da conta selecionada.
 
     O fallback "Conta 1" foi o que denunciou o ponteiro orfao: o titulo do
@@ -1553,6 +1579,9 @@ def plano_da_conta_ativa():
     primeira e DIZ que fez isso. Só volta ao padrão de zeros quando não há
     conta nenhuma — aí "margem não configurada" é a verdade.
     """
+    ctx = contexto_ciclo_atual()
+    if ctx is not None:
+        return plano_da_estacao(ctx)
     conta = conta_ativa()
     if conta is None:
         contas = carregar_contas()
@@ -1575,7 +1604,7 @@ def plano_da_conta_ativa():
 _AVISOU_CONTA_ORFA = False
 
 def salvar_plano_da_conta(plano, conta_id=None):
-    conta_id = conta_id or conta_ativa_id()
+    conta_id = conta_id or conta_editor_id()
     contas = carregar_contas()
     for c in contas:
         if c["id"] == conta_id:
@@ -1627,13 +1656,18 @@ def excluir_conta(conta_id):
     if len(restantes) == len(contas):
         return False
     salvar_config({"contas": restantes})
-    if conta_ativa_id() == conta_id:
-        salvar_config({"conta_ativa": restantes[0]["id"]})
+    if conta_editor_id() == conta_id:
+        salvar_config({"conta_editor_plano": restantes[0]["id"]})
     return True
 
 def definir_conta_ativa(conta_id):
+    """Define so a conta em EDICAO no Plano de Trading.
+
+    Nao seleciona conta do motor: cada janela opera na conta
+    vinculada a estacao dela (aba Estacoes), independente disto.
+    """
     if any(c["id"] == conta_id for c in carregar_contas()):
-        salvar_config({"conta_ativa": conta_id})
+        salvar_config({"conta_editor_plano": conta_id})
         return True
     return False
 
@@ -1659,7 +1693,7 @@ def plano_da_estacao(ctx):
     return plano
 
 def carimbar_registro_estacao(registro, ctx=None):
-    ctx = ctx or _CONTEXTO_CICLO_ATUAL
+    ctx = ctx or contexto_ciclo_atual()
     if _estacoes is not None and ctx is not None:
         return _estacoes.carimbar(registro, ctx)
     return registro
@@ -4778,7 +4812,7 @@ def dimensionar_pelo_plano(entry, stop, ativo, plano=None, restante_dia=None,
     Sem perfil, comportamento anterior preservado.
     """
     plano = plano if plano is not None else plano_da_conta_ativa()
-    _ctx_dim = _CONTEXTO_CICLO_ATUAL
+    _ctx_dim = contexto_ciclo_atual()
     if _estacoes is not None and _ctx_dim is not None:
         _ok_dim, _mot_dim = _estacoes.pode_dimensionar(
             _ctx_dim, ativo, exigir_identidade=False)
@@ -5413,7 +5447,7 @@ def abrir_posicao(origem, direcao, ativo, entry, stop, tp1, tp2, contratos, stat
     lista = carregar_posicoes()
     pos = {
         "id": _novo_id_posicao(lista),
-        "conta_id": conta_id or (_CONTEXTO_CICLO_ATUAL.conta_id if _CONTEXTO_CICLO_ATUAL else conta_ativa_id()),
+        "conta_id": conta_id or (contexto_ciclo_atual().conta_id if contexto_ciclo_atual() else conta_ativa_id()),
         # "ROBO" (acatou sugestão), "MANUAL" (diário) ou "PLATAFORMA" (detectada
         # automaticamente na corretora)
         "origem": origem,
@@ -9822,7 +9856,7 @@ def registrar_novo_sinal_log(direcao, entry, stop, tp1, tp2, ativo="DESCONHECIDO
     novo_id = int(time.time() * 1000)
     while novo_id in usados:
         novo_id += 1
-    _ctx_sinal = _CONTEXTO_CICLO_ATUAL
+    _ctx_sinal = contexto_ciclo_atual()
     _registro_sinal = {
         "id": novo_id,
         "conta_id": (_ctx_sinal.conta_id if _ctx_sinal else conta_ativa_id()),
@@ -17099,11 +17133,13 @@ class SmcQuantApp(ctk.CTk):
             atual = next((f"{c.get('nome')} ({c.get('moeda')})"
                           for c in compativeis
                           if c.get("id") == est.get("conta_id")), nomes[0])
-            ctk.CTkLabel(linha, wraplength=600, justify="left", text=(
-                f"{est.get('titulo_janela')}\n"
-                f"Plataforma: {est.get('plataforma')} · Execução: "
+            ctk.CTkLabel(linha, wraplength=700, justify="left", text=(
+                f"🪟 {est.get('titulo_janela')}  →  🏦 {atual}\n"
+                f"Esta janela opera SÓ nesta conta. Plataforma: "
+                f"{est.get('plataforma')} · Execução: "
                 f"{est.get('execucao')} · Ativo esperado: "
-                f"{est.get('ativo_esperado') or '-'}")).pack(
+                f"{est.get('ativo_esperado') or '-'} · "
+                f"{'ATIVA' if est.get('ativa') else 'inativa'}")).pack(
                     anchor="w", padx=8, pady=4)
             var_conta = tk.StringVar(value=atual)
             def _trocar(rotulo, est=est, compativeis=compativeis):
@@ -27041,13 +27077,16 @@ class SmcQuantApp(ctk.CTk):
         scroll.pack(fill="both", expand=True)
 
         # ================= BARRA DE CONTAS (multi-conta) =================
-        # Tudo abaixo desta barra — KPIs, gráficos, plano, diário e as próprias
-        # sugestões do robô — pertence à conta selecionada aqui.
+        # EDITOR, nao seletor do motor (28/12/2026): escolher aqui so
+        # muda qual plano esta sendo editado/exibido. Cada janela opera
+        # na conta vinculada a estacao dela (aba Estacoes): janela
+        # Profit -> B3 Profit (BRL), janela Tradovate -> legacy (USD),
+        # as duas ao mesmo tempo, independente desta escolha.
         frame_conta = ctk.CTkFrame(scroll, fg_color="#16213e", corner_radius=8,
                                     border_width=1, border_color="#2a4a7a")
         frame_conta.pack(padx=8, pady=(8, 2), fill="x")
 
-        ctk.CTkLabel(frame_conta, text="🏦 CONTA", font=ctk.CTkFont(size=11, weight="bold"),
+        ctk.CTkLabel(frame_conta, text="✏️ EDITANDO PLANO DE:", font=ctk.CTkFont(size=11, weight="bold"),
                      text_color=COR["dim"]).pack(side="left", padx=(12, 6), pady=10)
 
         self.conta_var = tk.StringVar(value=nome_conta_ativa())
@@ -27100,6 +27139,15 @@ class SmcQuantApp(ctk.CTk):
         self.lbl_conta_resumo = ctk.CTkLabel(frame_conta, text="", text_color=COR["dim"],
                                               font=ctk.CTkFont(size=10))
         self.lbl_conta_resumo.pack(side="right", padx=12, pady=10)
+        ctk.CTkLabel(
+            scroll, justify="left", wraplength=900, text_color=COR["amarelo"],
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text=("⚠️ Este seletor só escolhe qual plano você está EDITANDO. "
+                  "Ele NÃO seleciona a conta do motor. As contas ativas são "
+                  "as vinculadas nas estações ativas (aba Estações): janela "
+                  "Profit → B3 Profit (BRL) e janela Tradovate → legacy 25k "
+                  "aprovada (USD), operando separadamente ao mesmo tempo.")
+        ).pack(padx=12, pady=(2, 6), anchor="w")
 
         # ================= FAIXA DE KPIs (leitura instantânea) =================
         frame_kpis = ctk.CTkFrame(scroll, fg_color="transparent")
@@ -29101,8 +29149,9 @@ class SmcQuantApp(ctk.CTk):
         if not conta:
             return
         definir_conta_ativa(conta["id"])
-        self.log(f"🏦 Conta ativa: '{conta['nome']}'. Dashboard, plano e sugestões "
-                  "agora são desta conta.")
+        self.log(f"✏️ Editando plano de: '{conta['nome']}'. Isso NÃO muda a "
+                  "conta de nenhuma janela: cada estação opera na conta "
+                  "vinculada a ela (aba Estações).")
         self._aplicar_conta_na_tela()
 
     def _nova_conta(self):
@@ -30465,7 +30514,7 @@ class SmcQuantApp(ctk.CTk):
                 _inc = stats.get("incertas") or 0
                 txt_mc = f"  ·  👥 Multi-Contas ({mc}x simultâneas)" if mc > 1 else ""
                 self.lbl_conta_resumo.configure(
-                    text=f"Exibindo: {nome_conta_ativa()}{txt_mc}  ·  {stats['abertas']} posição(ões) aberta(s)"
+                    text=f"Editando plano de: {nome_conta_ativa()}{txt_mc}  ·  {stats['abertas']} posição(ões) aberta(s)"
                          f"  ·  {total_contas} conta(s) cadastrada(s)"
                          f"  ·  painel atualizado {time.strftime('%H:%M:%S')}"
                          + (f"  ·  ⚠️ {_inc} operação(ões) SEM desfecho confirmado — "
@@ -30474,7 +30523,7 @@ class SmcQuantApp(ctk.CTk):
                     text_color=COR["amarelo"] if _inc else COR["texto"])
             if hasattr(self, "lbl_titulo_plano"):
                 self.lbl_titulo_plano.configure(
-                    text=f"PLANO DE TRADING — {nome_conta_ativa().upper()}")
+                    text=f"EDITANDO PLANO DE — {nome_conta_ativa().upper()}")
 
             self._desenhar_equity_curve()
             self._desenhar_grafico_dias()
@@ -31425,6 +31474,13 @@ class SmcQuantApp(ctk.CTk):
                     for p in carregar_posicoes()
                 )
                 if not ja_aberta:
+                    # Contexto = estacao/conta CARIMBADAS na sugestao,
+                    # nunca a ultima janela lida nem o editor do Plano.
+                    if _estacoes is not None:
+                        definir_contexto_ciclo(_estacoes.contexto_por_ids(
+                            carregar_config(),
+                            estacao_id=sinal.get("estacao_id"),
+                            conta_id=sinal.get("conta_id")))
                     direcao = "BUY" if decisao == "ACATOU_COMPRA" else "SELL"
                     _plano_reg, _leitura_reg = self._plano_com_folego_lido()
                     sizing = dimensionar_pelo_plano(
@@ -33138,8 +33194,7 @@ class SmcQuantApp(ctk.CTk):
                     # posição da Tradovate enquanto se analisa o gráfico do
                     # Profit misturaria dois mundos diferentes.
                     _ctx_estacao = contexto_estacao_da_janela(nome_janela)
-                    global _CONTEXTO_CICLO_ATUAL
-                    _CONTEXTO_CICLO_ATUAL = _ctx_estacao
+                    definir_contexto_ciclo(_ctx_estacao)
                     if _ctx_estacao is not None:
                         self.plataforma_atual = _ctx_estacao.plataforma
                         if not _ctx_estacao.ativa:
@@ -33148,11 +33203,12 @@ class SmcQuantApp(ctk.CTk):
                         if not _ctx_estacao.em_sessao:
                             self.log(f"🌙 {_ctx_estacao.prefixo_alerta()} fora de sessão; janela pulada.")
                             continue
-                        self.log(f"🧭 {_ctx_estacao.prefixo_alerta()} · estação {_ctx_estacao.estacao_id} · { _ctx_estacao.execucao}")
+                        self.log(f"🧭 Janela '{nome_janela}' → {_ctx_estacao.prefixo_alerta()} · estação {_ctx_estacao.estacao_id} · {_ctx_estacao.execucao}")
+                    # Principal = primeira janela Tradovate vinculada,
+                    # independente da conta em edicao no Plano.
                     janela_principal = (_idx_janela == 0 and (
                         _ctx_estacao is None or (
                             _ctx_estacao.plataforma == "tradovate"
-                            and _ctx_estacao.conta_id == conta_ativa_id()
                             and not _ctx_estacao.somente_analise)))
                     est = estados_janela.setdefault(nome_janela, novo_estado_janela())
                     sinal_ativo = est["sinal_ativo"]
@@ -33575,8 +33631,8 @@ class SmcQuantApp(ctk.CTk):
                                if self._tem_fluxo_medido() else "")
                             + f"ÚLTIMO ESTADO DO LEDGER:\n{ledger_text_memory}\n"
                             f"CONTEXTO DA TELA: {DICAS_PLATAFORMA.get(self.plataforma_atual, DICAS_PLATAFORMA['outra'])}\n"
-                            + (f"ESTAÇÃO: {_CONTEXTO_CICLO_ATUAL.prefixo_alerta()} · ativo esperado {_CONTEXTO_CICLO_ATUAL.ativo_esperado} · execução {_CONTEXTO_CICLO_ATUAL.execucao}. Declare a conta selecionada lida na tela.\n"
-                               if _CONTEXTO_CICLO_ATUAL is not None else "")
+                            + (f"ESTAÇÃO: {contexto_ciclo_atual().prefixo_alerta()} · ativo esperado {contexto_ciclo_atual().ativo_esperado} · execução {contexto_ciclo_atual().execucao}. Declare a conta selecionada lida na tela.\n"
+                               if contexto_ciclo_atual() is not None else "")
                             + f"{contexto_meta}"
                             f"{bloco_licoes_prompt()}"
                             "REGRA DE OURO ANTI-CONTRADIÇÃO E ANTI-FACAS CAINDO:\n"
@@ -35572,11 +35628,11 @@ class SmcQuantApp(ctk.CTk):
                             # Dimensionamento de posição com base no Plano da Mesa
                             # (Margem, Risco%, Drawdown) e no valor por ponto do
                             # ativo identificado no gráfico, na CONTA SELECIONADA.
-                            if _CONTEXTO_CICLO_ATUAL is not None and (
-                                    _CONTEXTO_CICLO_ATUAL.somente_analise
-                                    or _CONTEXTO_CICLO_ATUAL.plataforma
+                            if contexto_ciclo_atual() is not None and (
+                                    contexto_ciclo_atual().somente_analise
+                                    or contexto_ciclo_atual().plataforma
                                     == "profit"):
-                                plano, _folego_lido = plano_da_estacao(_CONTEXTO_CICLO_ATUAL), None
+                                plano, _folego_lido = plano_da_estacao(contexto_ciclo_atual()), None
                             else:
                                 plano, _folego_lido = \
                                     self._plano_com_folego_lido()
@@ -35589,9 +35645,9 @@ class SmcQuantApp(ctk.CTk):
                                 atr_pts=_atr_dim,
                                 atr_referencia_pts=plano.get("atr_referencia_pts"),
                                 apenas_sugestao=(modo_execucao_e_sugestao(plano)
-                                    or bool(_CONTEXTO_CICLO_ATUAL is not None
-                                            and (_CONTEXTO_CICLO_ATUAL.somente_analise
-                                                 or (_CONTEXTO_CICLO_ATUAL.plataforma == "profit"
+                                    or bool(contexto_ciclo_atual() is not None
+                                            and (contexto_ciclo_atual().somente_analise
+                                                 or (contexto_ciclo_atual().plataforma == "profit"
                                                      and not (getattr(self, "profit_auto_var", None)
                                                               and self.profit_auto_var.get()))))))
 
@@ -35786,7 +35842,7 @@ class SmcQuantApp(ctk.CTk):
                             _fuga_virada = bool(_virada_recente) and (
                                 probabilidade >= PROB_MINIMA_FUGA_VIRADA
                                 and rr_sinal >= RR_MINIMO_FUGA_VIRADA)
-                            _ctx_ciclo = _CONTEXTO_CICLO_ATUAL
+                            _ctx_ciclo = contexto_ciclo_atual()
                             _eh_profit = bool(
                                 _ctx_ciclo is not None
                                 and _ctx_ciclo.plataforma == "profit")
@@ -35904,7 +35960,7 @@ class SmcQuantApp(ctk.CTk):
                                     "stop e alvo) na plataforma, ou *NÃO ACATAR* para dispensar.\n\n")
                             mensagem_wpp = (
                                 f"📘 *Estudo de Cenário — {ativo} · {_tf_rotulo}*\n"
-                                + (f"🧭 {_CONTEXTO_CICLO_ATUAL.prefixo_alerta()}\n" if _CONTEXTO_CICLO_ATUAL is not None else "")
+                                + (f"🧭 {contexto_ciclo_atual().prefixo_alerta()}\n" if contexto_ciclo_atual() is not None else "")
                                 + f"🕐 {time.strftime('%d/%m/%Y %H:%M:%S')}\n"
                                 f"Viés: *{'Alta (compradora)' if acao == 'BUY' else 'Baixa (vendedora)'}*\n"
                                 f"Confiança: *{confianca}%*  |  Probabilidade: *{probabilidade}%*\n\n"
