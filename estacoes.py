@@ -25,7 +25,8 @@ MOEDA_POR_PREFIXO = {
     "MGC": "USD", "GC": "USD", "MCL": "USD", "CL": "USD",
 }
 
-SESSAO_B3 = {"inicio": "09:00", "fim": "18:00", "fuso": "America/Sao_Paulo"}
+SESSAO_B3 = {"inicio": "09:00", "fim": "18:00",
+             "fuso": "America/Sao_Paulo", "dias_uteis": True}
 SESSAO_APEX_PADRAO = {"inicio": "19:55", "fim": "17:00",
                       "fuso": "America/Sao_Paulo"}
 
@@ -95,6 +96,20 @@ def normalizar_conta(conta, sessao_padrao=None):
     if not isinstance(c.get("sessao"), dict):
         c["sessao"] = dict(SESSAO_B3 if plataforma == "profit"
                            else (sessao_padrao or SESSAO_APEX_PADRAO))
+    elif plataforma == "profit":
+        # B3 tem sessao propria (9h-18h dias uteis America/Sao_Paulo),
+        # nunca a janela global do MES (19:55-17:00): as 17h05 de
+        # 28/12/2026 o ciclo Profit foi pulado com a B3 aberta.
+        _sess = dict(SESSAO_B3)
+        _sess.update({k: v for k, v in c["sessao"].items()
+                      if k not in ("inicio", "fim")})
+        if (str(c["sessao"].get("inicio")) != SESSAO_APEX_PADRAO["inicio"]
+                or str(c["sessao"].get("fim")) != SESSAO_APEX_PADRAO["fim"]):
+            _sess["inicio"] = c["sessao"].get("inicio") or SESSAO_B3["inicio"]
+            _sess["fim"] = c["sessao"].get("fim") or SESSAO_B3["fim"]
+        _sess["fuso"] = "America/Sao_Paulo"
+        _sess["dias_uteis"] = True
+        c["sessao"] = _sess
     if not isinstance(c.get("identidade_tela"), dict):
         plano = c.get("plano_trading") or {}
         c["identidade_tela"] = {
@@ -283,16 +298,55 @@ def _hora(texto):
         return None
 
 
+def _agora_na_sessao(sessao, agora=None):
+    """Agora no fuso da sessao. Naive = hora local da maquina (SP)."""
+    if agora is None:
+        try:
+            from zoneinfo import ZoneInfo
+            return datetime.datetime.now(
+                ZoneInfo(sessao.get("fuso") or "America/Sao_Paulo"))
+        except Exception:
+            return datetime.datetime.now()
+    if isinstance(agora, datetime.datetime) and agora.tzinfo is not None:
+        try:
+            from zoneinfo import ZoneInfo
+            return agora.astimezone(
+                ZoneInfo(sessao.get("fuso") or "America/Sao_Paulo"))
+        except Exception:
+            return agora
+    return agora
+
+
 def sessao_ok(conta, agora=None):
+    """Sessao DA CONTA da estacao, nunca a janela global do motor.
+
+    Profit/B3: 09:00-18:00 dias uteis America/Sao_Paulo.
+    Tradovate/Apex: janela dela (ex.: 19:55-17:00, vira o dia).
+    """
     sessao = (conta or {}).get("sessao") or {}
+    if not sessao and (conta or {}).get("plataforma") == "profit":
+        sessao = dict(SESSAO_B3)
     ini, fim = _hora(sessao.get("inicio")), _hora(sessao.get("fim"))
     if ini is None or fim is None:
         return True
-    agora = agora or datetime.datetime.now()
+    agora = _agora_na_sessao(sessao, agora)
+    if sessao.get("dias_uteis") and isinstance(agora, datetime.datetime):
+        if agora.weekday() >= 5:
+            return False
     hora = agora.time() if isinstance(agora, datetime.datetime) else agora
     if ini <= fim:
         return ini <= hora <= fim
     return hora >= ini or hora <= fim
+
+
+def rotulo_sessao(conta):
+    sessao = (conta or {}).get("sessao") or {}
+    if not sessao and (conta or {}).get("plataforma") == "profit":
+        sessao = dict(SESSAO_B3)
+    txt = f"{sessao.get('inicio', '?')}-{sessao.get('fim', '?')}"
+    if sessao.get("dias_uteis"):
+        txt += " dias uteis"
+    return txt + f" {sessao.get('fuso') or 'America/Sao_Paulo'}"
 
 
 @dataclass(frozen=True)
@@ -308,6 +362,7 @@ class ContextoCiclo:
     execucao: str = "somente_analise"
     ativa: bool = True
     em_sessao: bool = True
+    sessao: dict = field(default_factory=dict)
     vinculo_valido: bool = True
     identidade_esperada: dict = field(default_factory=dict)
     motivo: str = ""
@@ -330,6 +385,10 @@ class ContextoCiclo:
             "execucao_estacao": self.execucao,
             "somente_analise": self.somente_analise,
         }
+
+    def rotulo_sessao(self):
+        return rotulo_sessao({"sessao": self.sessao,
+                              "plataforma": self.plataforma})
 
     def prefixo_alerta(self):
         rotulo = "Profit WIN" if self.plataforma == "profit" else (
@@ -374,6 +433,7 @@ def contexto_da_estacao(cfg, titulo_janela, agora=None):
         execucao=estacao.get("execucao") or "somente_analise",
         ativa=bool(estacao.get("ativa")),
         em_sessao=sessao_ok(conta, agora),
+        sessao=copy.deepcopy(conta.get("sessao") or {}),
         vinculo_valido=valido,
         identidade_esperada=copy.deepcopy(
             conta.get("identidade_tela") or {}),
@@ -518,3 +578,27 @@ LEGENDA_PROFIT_MEU_OPERADOR = (
     "e a posição; se divergir da conta esperada da estação, declare a "
     "divergência. Sessão B3 das 9h às 18h."
 )
+
+
+def janelas_em_sessao(cfg, titulos, agora=None):
+    """Gate do ciclo POR ESTACAO: (rodam, puladas[(titulo, motivo)]).
+
+    Janela sem estacao (legado) roda: quem decide e o gate global
+    antigo no chamador. Estacao ativa fora da sessao dela pula SO
+    ela; as outras seguem no mesmo ciclo. As 17h05 a Profit/B3
+    (9h-18h) roda e a Tradovate (19:55-17:00) pula.
+    """
+    rodam, puladas = [], []
+    for titulo in titulos or []:
+        ctx = contexto_da_estacao(cfg, titulo, agora=agora)
+        if ctx is None:
+            rodam.append(titulo)
+        elif not ctx.ativa:
+            puladas.append((titulo, f"estacao {ctx.estacao_id} inativa"))
+        elif not ctx.em_sessao:
+            puladas.append((titulo,
+                            f"{ctx.prefixo_alerta()} fora de sessao "
+                            f"({ctx.rotulo_sessao()})"))
+        else:
+            rodam.append(titulo)
+    return rodam, puladas

@@ -187,6 +187,57 @@ class TestEstacoes(unittest.TestCase):
                                     ("profit", "conta_b3_profit", "BRL")})
         self.assertEqual(estacoes.migrar_config(cfg), cfg)
 
+    def test_1705_profit_roda_tradovate_pula(self):
+        # Regressao 28/12/2026 17h05: gate global 19:55-17:00 do MES
+        # pulava o ciclo inteiro com a B3 aberta ate as 18h.
+        cfg = dict(CFG)
+        cfg["janelas_monitoradas"] = [
+            "Tradovate - MEU OPERADOR 5M - Google Chrome",
+            "ProfitPro - 5.0.4.51 - Registrado"]
+        cfg = estacoes.migrar_config(cfg)
+        for e in cfg["estacoes"]:
+            e["ativa"] = True
+        segunda_1705 = datetime.datetime(2026, 12, 28, 17, 5)
+        self.assertEqual(segunda_1705.weekday(), 0)
+        ctx_pf = estacoes.contexto_da_estacao(
+            cfg, "ProfitPro - 5.0.4.51 - Registrado", agora=segunda_1705)
+        self.assertTrue(ctx_pf.em_sessao, ctx_pf.rotulo_sessao())
+        self.assertIn("09:00-18:00", ctx_pf.rotulo_sessao())
+        ctx_tv = estacoes.contexto_da_estacao(
+            cfg, "Tradovate - MEU OPERADOR 5M - Google Chrome",
+            agora=segunda_1705)
+        self.assertFalse(ctx_tv.em_sessao, ctx_tv.rotulo_sessao())
+        rodam, puladas = estacoes.janelas_em_sessao(
+            cfg, cfg["janelas_monitoradas"], agora=segunda_1705)
+        self.assertEqual(rodam, ["ProfitPro - 5.0.4.51 - Registrado"])
+        self.assertEqual([t for t, _ in puladas],
+                         ["Tradovate - MEU OPERADOR 5M - Google Chrome"])
+        self.assertIn("fora de sessao", puladas[0][1])
+        # B3 nao roda fim de semana nem depois das 18h; Tradovate
+        # segue a janela dela de madrugada.
+        sabado = datetime.datetime(2027, 1, 2, 10, 0)
+        self.assertEqual(sabado.weekday(), 5)
+        self.assertFalse(estacoes.contexto_da_estacao(
+            cfg, "ProfitPro - Registrado", agora=sabado).em_sessao)
+        self.assertFalse(estacoes.contexto_da_estacao(
+            cfg, "ProfitPro - Registrado",
+            agora=datetime.datetime(2026, 12, 28, 18, 5)).em_sessao)
+        self.assertTrue(estacoes.contexto_da_estacao(
+            cfg, "Tradovate - MEU OPERADOR 5M - Google Chrome",
+            agora=datetime.datetime(2026, 12, 29, 2, 0)).em_sessao)
+        # envio/dimensionamento da Profit as 17h05 nao morre por sessao
+        for c in cfg["contas"]:
+            if c["id"] == "conta_b3_profit":
+                c["plano_trading"].update({
+                    "margem": 10000, "risco_pct": 4,
+                    "drawdown_maximo": 1000, "max_contratos": 3})
+        ctx_pf2 = estacoes.contexto_da_estacao(
+            cfg, "ProfitPro - Registrado", agora=segunda_1705)
+        ok, motivo = estacoes.pode_dimensionar(
+            ctx_pf2, "WING27", exigir_identidade=False)
+        self.assertTrue(ok, motivo)
+        self.assertEqual(estacoes.migrar_config(cfg), cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

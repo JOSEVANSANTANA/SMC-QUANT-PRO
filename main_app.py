@@ -17051,6 +17051,18 @@ class SmcQuantApp(ctk.CTk):
         esperar, e o ciclo de análise não pode travar nisso. Falha vira log
         e aviso, nunca ordem pela Tradovate.
         """
+        # Gate de sessao da estacao Profit no ENVIO: B3 9h-18h dias
+        # uteis. Sugestao nascida em sessao nao envia fora dela, e a
+        # janela global do MES nao segura envio B3 as 17h05.
+        if _estacoes is not None:
+            _ctx_envio = _estacoes.contexto_por_ids(
+                carregar_config(), conta_id="conta_b3_profit")
+            if _ctx_envio is not None and not _ctx_envio.em_sessao:
+                self.log(
+                    f"🌙 Envio Profit não saiu: {_ctx_envio.prefixo_alerta()} "
+                    f"fora de sessão ({_ctx_envio.rotulo_sessao()}). "
+                    "Nenhuma ordem foi mandada.")
+                return False
         def _trabalho():
             try:
                 cfg = self._profit_cfg_migrada()
@@ -32977,8 +32989,10 @@ class SmcQuantApp(ctk.CTk):
         capturas_congeladas = 0
         preco_anterior_lido = None
         ciclos_preco_igual = 0
-        self.log(f"⚙️ Intervalo: {INTERVALO_MINUTOS} min | Pregão: {HORA_INICIO}–{HORA_FIM} "
-                  "(fora desse horário, ciclos são pulados pra economizar cota da API)")
+        self.log(f"⚙️ Intervalo: {INTERVALO_MINUTOS} min | Sessão por estação: "
+                  f"Tradovate {HORA_INICIO}–{HORA_FIM} · Profit/B3 09:00–18:00 "
+                  "dias úteis America/Sao_Paulo (cada janela pula só fora "
+                  "da sessão dela)")
 
         def horario_pregao_atual():
             """Relê o horário a CADA ciclo — a TIGER pode reconfigurar o pregão
@@ -33120,10 +33134,41 @@ class SmcQuantApp(ctk.CTk):
                 if self.parar_solicitado:
                     break
 
-                if not dentro_do_horario_pregao():
+                # SESSAO POR ESTACAO (28/12 17h05): o gate global
+                # 19:55-17:00 do MES pulava o ciclo inteiro com a B3
+                # aberta ate as 18h. Agora cada janela decide pela
+                # sessao da conta vinculada: Profit/B3 9h-18h dias
+                # uteis roda as 17h05, Tradovate fora da janela dela
+                # pula so ela. Janela legada sem estacao segue o gate
+                # global antigo.
+                _janelas_gate = janelas_para_analisar()
+                _rodam_gate, _puladas_gate = (_janelas_gate, [])
+                if _estacoes is not None:
+                    try:
+                        _rodam_gate, _puladas_gate = \
+                            _estacoes.janelas_em_sessao(
+                                carregar_config(), _janelas_gate)
+                    except Exception:
+                        _rodam_gate, _puladas_gate = _janelas_gate, []
+                _legadas_gate = [j for j in _rodam_gate
+                                 if contexto_estacao_da_janela(j) is None]
+                if _legadas_gate and not dentro_do_horario_pregao():
+                    _rodam_gate = [j for j in _rodam_gate
+                                   if j not in _legadas_gate]
                     _ini, _fim = horario_pregao_atual()
-                    self.log(f"🌙 Fora do horário de pregão ({_ini}–{_fim}) — ciclo pulado sem consumir a API.")
+                    _puladas_gate = _puladas_gate + [
+                        (j, f"janela legada fora do pregão global "
+                            f"{_ini}-{_fim}") for j in _legadas_gate]
+                if not _rodam_gate:
+                    for _jn_gate, _mot_gate in _puladas_gate:
+                        self.log(f"🌙 '{_jn_gate}': {_mot_gate}; "
+                                 "janela pulada.")
+                    self.log("🌙 Nenhuma estação em sessão — ciclo "
+                             "pulado sem consumir a API.")
                     continue
+                for _jn_gate, _mot_gate in _puladas_gate:
+                    self.log(f"🌙 '{_jn_gate}': {_mot_gate}; janela "
+                             "pulada, as outras estações seguem.")
 
                 # --------------------------------------------------------
                 # CAPTURA EM SEGUNDO PLANO: pega o conteúdo da janela da
@@ -33145,7 +33190,7 @@ class SmcQuantApp(ctk.CTk):
                     self._avisar_olho_cego_no_autonomo()
                 except Exception:
                     pass
-                _janelas_ciclo = janelas_para_analisar()
+                _janelas_ciclo = _rodam_gate
                 # TIMEFRAME REAL por janela, a cada ciclo, pelo DOM da
                 # aba (21/12). Papel pelo tempo relativo: maior contexto,
                 # menor gatilho; nome da janela e so endereco.
@@ -33205,9 +33250,9 @@ class SmcQuantApp(ctk.CTk):
                             self.log(f"🧭 Estação {_ctx_estacao.estacao_id} inativa; janela pulada.")
                             continue
                         if not _ctx_estacao.em_sessao:
-                            self.log(f"🌙 {_ctx_estacao.prefixo_alerta()} fora de sessão; janela pulada.")
+                            self.log(f"🌙 {_ctx_estacao.prefixo_alerta()} fora de sessão ({_ctx_estacao.rotulo_sessao()}); janela pulada, outras estações seguem.")
                             continue
-                        self.log(f"🧭 Janela '{nome_janela}' → {_ctx_estacao.prefixo_alerta()} · estação {_ctx_estacao.estacao_id} · {_ctx_estacao.execucao}")
+                        self.log(f"🧭 Janela '{nome_janela}' → {_ctx_estacao.prefixo_alerta()} · estação {_ctx_estacao.estacao_id} · {_ctx_estacao.execucao} · sessão {_ctx_estacao.rotulo_sessao()}")
                     # Principal = primeira janela Tradovate vinculada,
                     # independente da conta em edicao no Plano.
                     janela_principal = (_idx_janela == 0 and (
