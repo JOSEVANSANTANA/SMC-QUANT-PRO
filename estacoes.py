@@ -119,7 +119,8 @@ def _id_estacao(titulo, existentes):
     return candidato
 
 
-def normalizar_estacao(estacao, contas_por_id, existentes=()):
+def normalizar_estacao(estacao, contas_por_id, existentes=(),
+                       rota_profit="profitdll"):
     e = copy.deepcopy(estacao or {})
     titulo = str(e.get("titulo_janela") or "").strip()
     plataforma = e.get("plataforma") or detectar_plataforma(titulo)
@@ -130,13 +131,20 @@ def normalizar_estacao(estacao, contas_por_id, existentes=()):
     e.setdefault("id", _id_estacao(titulo, set(existentes)))
     e.setdefault("ativo_esperado",
                  "WING27" if plataforma == "profit" else None)
-    # Capacidade, nao preferencia: Tradovate envia por CDP, Profit envia
-    # pela ProfitDLL externa quando o botao dele estiver ligado e todos
-    # os portoes provados (profit_envio). Capacidade nao e autorizacao:
-    # Profit nasce desligado e sem portao nao liga.
-    e["execucao"] = ("automatica_cdp" if plataforma == "tradovate"
-                     else "automatica_profitdll" if plataforma == "profit"
-                     else "somente_analise")
+    # Capacidade, nao preferencia: Tradovate envia por CDP; Profit envia
+    # pela rota que Josevan configurou em profit_envio (boleta por
+    # coordenada+imagem ou ProfitDLL externa), quando o botao dele
+    # estiver ligado e todos os portoes provados. Capacidade nao e
+    # autorizacao: Profit nasce desligado e sem portao nao liga.
+    # 28/12/2026: a estacao dizia automatica_profitdll mesmo com a rota
+    # boleta configurada e calibrada; o rotulo tem que seguir a rota.
+    if plataforma == "tradovate":
+        e["execucao"] = "automatica_cdp"
+    elif plataforma == "profit":
+        e["execucao"] = ("automatica_boleta" if rota_profit == "boleta"
+                         else "automatica_profitdll")
+    else:
+        e["execucao"] = "somente_analise"
     e.setdefault("ativa", True)
     conta = contas_por_id.get(e.get("conta_id"))
     e["vinculo_valido"] = bool(conta) and conta.get("plataforma") == plataforma
@@ -188,10 +196,14 @@ def migrar_config(cfg):
                 "titulo_janela": titulo, "plataforma": plataforma,
                 "conta_id": conta_id, "ativa": plataforma == "tradovate",
             })
+    _rota_raw = str((novo.get("profit_envio") or {}).get("rota")
+                    or "").strip().lower()
+    rota_profit = ("boleta" if _rota_raw in ("boleta", "boleta_simulador")
+                   else "profitdll")
     ids = set()
     estacoes = []
     for bruta in estacoes_brutas:
-        e = normalizar_estacao(bruta, por_id, ids)
+        e = normalizar_estacao(bruta, por_id, ids, rota_profit=rota_profit)
         ids.add(e["id"])
         estacoes.append(e)
     if not any(e.get("plataforma") == "profit" for e in estacoes):
@@ -203,7 +215,7 @@ def migrar_config(cfg):
             "conta_id": "conta_b3_profit",
             "ativo_esperado": "WING27",
             "ativa": False,
-        }, por_id, ids)
+        }, por_id, ids, rota_profit=rota_profit)
         e["motivo_inativa"] = "aguardando Josevan ativar na aba Estações"
         estacoes.append(e)
     novo["estacoes"] = estacoes
@@ -279,7 +291,8 @@ class ContextoCiclo:
     @property
     def somente_analise(self):
         return self.execucao not in ("automatica_cdp",
-                                     "automatica_profitdll") \
+                                     "automatica_profitdll",
+                                     "automatica_boleta") \
             or not self.vinculo_valido
 
     def carimbo(self):

@@ -743,6 +743,16 @@ class TestPrecoContraOTitulo(unittest.TestCase):
         for p in (7784.0, 7784.25, 7788.25, 7780.0, 7790.0):
             self.assertTrue(ns["preco_bate_com_o_titulo"](p, self.TITULO)[0], p)
 
+    def test_versao_do_profitpro_nao_e_preco(self):
+        """28/12/2026: 'ProfitPro - 5.0.4.51 - Registrado' virava preco
+        504.51 e a leitura boa do WING27 a 169050 era descartada."""
+        ns = self._ns()
+        titulo = "ProfitPro - 5.0.4.51 - Registrado"
+        self.assertIsNone(ns["preco_do_titulo"](titulo))
+        bate, do_titulo = ns["preco_bate_com_o_titulo"](169050.0, titulo)
+        self.assertTrue(bate)
+        self.assertIsNone(do_titulo)
+
     def test_sem_titulo_com_preco_nada_e_reprovado(self):
         """Ausência de referência nunca vira reprovação — é a mesma regra do
         piso de qualidade e da distância da entrada."""

@@ -4390,6 +4390,12 @@ def preco_do_titulo(titulo):
     na parte inteira): '7.784,00' vale, '+0.23' e '2026' do nome do contrato
     não. None significa 'o título não diz o preço' — nunca 'não há preço'."""
     t = str(titulo or "")
+    # Versao de programa nao e preco: o ProfitPro escreve a versao no
+    # titulo ('ProfitPro - 5.0.4.51 - Registrado') e o leitor de numeros
+    # juntava os pedacos e devolvia 504.51, descartando leitura boa de
+    # WING27 a 169050 em 28/12/2026. Numero com dois ou mais pontos e
+    # versao; preco pt-BR tem um ponto de milhar e virgula decimal.
+    t = re.sub(r"\b\d+(?:\.\d+){2,}\b", " ", t)
     # O ticker traz o ano colado (MESU2026); tirar o ticker evita ler 2026
     # como se fosse cotação.
     t = re.sub(r"\b[A-Z]{2,4}[FGHJKMNQUVXZ]?\d{1,4}\b", " ", t)

@@ -40,6 +40,24 @@ class TestEstacoes(unittest.TestCase):
         # idempotente
         self.assertEqual(estacoes.migrar_config(cfg), cfg)
 
+    def test_rota_boleta_muda_execucao_da_estacao_profit(self):
+        # 28/12/2026: rota boleta configurada e calibrada, mas a estacao
+        # seguia automatica_profitdll no ciclo. O rotulo segue a rota.
+        cfg = dict(CFG)
+        cfg["profit_envio"] = {"rota": "boleta", "ambiente": "real"}
+        cfg = estacoes.migrar_config(cfg)
+        profit = next(e for e in cfg["estacoes"]
+                      if e["plataforma"] == "profit")
+        self.assertEqual(profit["execucao"], "automatica_boleta")
+        for e in cfg["estacoes"]:
+            if e["plataforma"] == "profit":
+                e["ativa"] = True
+        ctx = estacoes.contexto_da_estacao(
+            cfg, "ProfitPro - 5.0.4.51 - Registrado", agora=MANHA)
+        self.assertEqual(ctx.execucao, "automatica_boleta")
+        self.assertFalse(ctx.somente_analise)
+        self.assertEqual(estacoes.migrar_config(cfg), cfg)
+
     def test_vinculo_outra_plataforma_recusado(self):
         cfg = estacoes.migrar_config(CFG)
         novo, ok, motivo = estacoes.trocar_conta_estacao(
