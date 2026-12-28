@@ -10,7 +10,7 @@ import profit_envio
 
 
 CFG = {
-    "hora_inicio": "19:55", "hora_fim": "17:00",
+    "hora_inicio": "19:55", "hora_fim": "19:00",
     "conta_ativa": "apex1",
     "contas": [{"id": "apex1", "nome": "legacy 25k",
                 "plano_trading": {"margem": 25000, "risco_pct": 1}}],
@@ -87,7 +87,8 @@ class TestEstacoes(unittest.TestCase):
         self.assertIn("conta_b3_profit", reg["chave_aprendizado"])
         ctx_noite = estacoes.contexto_da_estacao(
             cfg, "ProfitPro - Registrado", agora=NOITE)
-        self.assertFalse(ctx_noite.em_sessao)
+        # Horario global unico 19:55-19:00: 20h dentro, Profit tambem.
+        self.assertTrue(ctx_noite.em_sessao)
 
     def test_moeda_divergente_recusa(self):
         cfg = estacoes.migrar_config(CFG)
@@ -187,57 +188,63 @@ class TestEstacoes(unittest.TestCase):
                                     ("profit", "conta_b3_profit", "BRL")})
         self.assertEqual(estacoes.migrar_config(cfg), cfg)
 
-    def test_1705_profit_roda_tradovate_pula(self):
-        # Regressao 28/12/2026 17h05: gate global 19:55-17:00 do MES
-        # pulava o ciclo inteiro com a B3 aberta ate as 18h.
+    def test_horario_global_unico_todos_os_terminais(self):
+        # Ordem de Josevan 28/12/2026 18h10: horario global unico que
+        # ele programa (19:55-19:00) vale para Profit e Tradovate,
+        # sem sessao por estacao imposta.
         cfg = dict(CFG)
         cfg["janelas_monitoradas"] = [
             "Tradovate - MEU OPERADOR 5M - Google Chrome",
             "ProfitPro - 5.0.4.51 - Registrado"]
+        # Sessao antiga divergente nas contas nao manda: vira espelho.
+        cfg["contas"] = [dict(cfg["contas"][0],
+                              sessao={"inicio": "09:00", "fim": "18:00"})]
         cfg = estacoes.migrar_config(cfg)
         for e in cfg["estacoes"]:
             e["ativa"] = True
-        segunda_1705 = datetime.datetime(2026, 12, 28, 17, 5)
-        self.assertEqual(segunda_1705.weekday(), 0)
-        ctx_pf = estacoes.contexto_da_estacao(
-            cfg, "ProfitPro - 5.0.4.51 - Registrado", agora=segunda_1705)
-        self.assertTrue(ctx_pf.em_sessao, ctx_pf.rotulo_sessao())
-        self.assertIn("09:00-18:00", ctx_pf.rotulo_sessao())
-        ctx_tv = estacoes.contexto_da_estacao(
-            cfg, "Tradovate - MEU OPERADOR 5M - Google Chrome",
-            agora=segunda_1705)
-        self.assertFalse(ctx_tv.em_sessao, ctx_tv.rotulo_sessao())
+        self.assertEqual((cfg["hora_inicio"], cfg["hora_fim"]),
+                         ("19:55", "19:00"))
+        for c in cfg["contas"]:
+            self.assertEqual(c["sessao"]["inicio"], "19:55")
+            self.assertEqual(c["sessao"]["fim"], "19:00")
+        # Dentro da janela (17h05): os dois terminais rodam.
+        dentro = datetime.datetime(2026, 12, 28, 17, 5)
+        for titulo in cfg["janelas_monitoradas"]:
+            ctx = estacoes.contexto_da_estacao(cfg, titulo, agora=dentro)
+            self.assertTrue(ctx.em_sessao, ctx.rotulo_sessao())
+            self.assertIn("horario global 19:55-19:00",
+                          ctx.rotulo_sessao())
         rodam, puladas = estacoes.janelas_em_sessao(
-            cfg, cfg["janelas_monitoradas"], agora=segunda_1705)
-        self.assertEqual(rodam, ["ProfitPro - 5.0.4.51 - Registrado"])
+            cfg, cfg["janelas_monitoradas"], agora=dentro)
+        self.assertEqual(rodam, cfg["janelas_monitoradas"])
+        self.assertEqual(puladas, [])
+        # Fora da janela (19h30): os dois pulam, log nomeia o global.
+        fora = datetime.datetime(2026, 12, 28, 19, 30)
+        rodam, puladas = estacoes.janelas_em_sessao(
+            cfg, cfg["janelas_monitoradas"], agora=fora)
+        self.assertEqual(rodam, [])
         self.assertEqual([t for t, _ in puladas],
-                         ["Tradovate - MEU OPERADOR 5M - Google Chrome"])
-        self.assertIn("fora de sessao", puladas[0][1])
-        # B3 nao roda fim de semana nem depois das 18h; Tradovate
-        # segue a janela dela de madrugada.
+                         cfg["janelas_monitoradas"])
+        for _, motivo in puladas:
+            self.assertIn("fora do horario global programado", motivo)
+            self.assertIn("19:55-19:00", motivo)
+        # Sem trava de dia util imposta: sabado dentro da janela roda.
         sabado = datetime.datetime(2027, 1, 2, 10, 0)
         self.assertEqual(sabado.weekday(), 5)
-        self.assertFalse(estacoes.contexto_da_estacao(
-            cfg, "ProfitPro - Registrado", agora=sabado).em_sessao)
-        self.assertFalse(estacoes.contexto_da_estacao(
-            cfg, "ProfitPro - Registrado",
-            agora=datetime.datetime(2026, 12, 28, 18, 5)).em_sessao)
         self.assertTrue(estacoes.contexto_da_estacao(
-            cfg, "Tradovate - MEU OPERADOR 5M - Google Chrome",
-            agora=datetime.datetime(2026, 12, 29, 2, 0)).em_sessao)
-        # envio/dimensionamento da Profit as 17h05 nao morre por sessao
+            cfg, "ProfitPro - Registrado", agora=sabado).em_sessao)
+        # Dimensionamento Profit dentro do global nao morre por sessao.
         for c in cfg["contas"]:
             if c["id"] == "conta_b3_profit":
                 c["plano_trading"].update({
                     "margem": 10000, "risco_pct": 4,
                     "drawdown_maximo": 1000, "max_contratos": 3})
-        ctx_pf2 = estacoes.contexto_da_estacao(
-            cfg, "ProfitPro - Registrado", agora=segunda_1705)
+        ctx_pf = estacoes.contexto_da_estacao(
+            cfg, "ProfitPro - Registrado", agora=dentro)
         ok, motivo = estacoes.pode_dimensionar(
-            ctx_pf2, "WING27", exigir_identidade=False)
+            ctx_pf, "WING27", exigir_identidade=False)
         self.assertTrue(ok, motivo)
         self.assertEqual(estacoes.migrar_config(cfg), cfg)
-
 
 if __name__ == "__main__":
     unittest.main()

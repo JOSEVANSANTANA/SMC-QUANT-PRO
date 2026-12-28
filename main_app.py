@@ -8855,7 +8855,7 @@ def texto_da_mesa_multiativo(registro, posicoes=None,
         # convite para preencher. Aqui o vazio vem com a proibição junto.
         try:
             _cfg = carregar_config() or {}
-            _ini, _fim = _cfg.get("hora_inicio", "09:00"), _cfg.get("hora_fim", "17:00")
+            _ini, _fim = _cfg.get("hora_inicio", "19:55"), _cfg.get("hora_fim", "19:00")
             _agora = time.strftime("%H:%M")
             _fora = not (_ini <= _agora <= _fim) if _ini <= _fim else not (_agora >= _ini or _agora <= _fim)
             _motivo = (f" Motivo provavel: agora sao {_agora}, fora do horario de "
@@ -13542,14 +13542,14 @@ def extrair_licao(texto):
 # DISCO, e só então confirma, mostrando o valor de antes e o de depois. Se a
 # releitura não bater, ela diz que NÃO conseguiu, em vez de dizer que fez.
 PADRAO_CONFIG_APP = {
-    "hora_inicio": "09:00",
-    "hora_fim": "17:00",
+    "hora_inicio": "19:55",
+    "hora_fim": "19:00",
     "intervalo_minutos": 15,
 }
 
 ROTULO_CONFIG = {
-    "hora_inicio": "início do pregão",
-    "hora_fim": "fim do pregão",
+    "hora_inicio": "início do horário global (todos os terminais)",
+    "hora_fim": "fim do horário global (todos os terminais)",
     "intervalo_minutos": "intervalo entre análises",
     "margem": "margem (banca)",
     "meta_alvo": "meta do ciclo",
@@ -17130,16 +17130,16 @@ class SmcQuantApp(ctk.CTk):
         esperar, e o ciclo de análise não pode travar nisso. Falha vira log
         e aviso, nunca ordem pela Tradovate.
         """
-        # Gate de sessao da estacao Profit no ENVIO: B3 9h-18h dias
-        # uteis. Sugestao nascida em sessao nao envia fora dela, e a
-        # janela global do MES nao segura envio B3 as 17h05.
+        # Gate do HORARIO GLOBAL no ENVIO: a mesma janela programada
+        # por Josevan vale para Profit e Tradovate; sugestao nascida
+        # dentro nao envia fora dela.
         if _estacoes is not None:
             _ctx_envio = _estacoes.contexto_por_ids(
                 carregar_config(), conta_id="conta_b3_profit")
             if _ctx_envio is not None and not _ctx_envio.em_sessao:
                 self.log(
                     f"🌙 Envio Profit não saiu: {_ctx_envio.prefixo_alerta()} "
-                    f"fora de sessão ({_ctx_envio.rotulo_sessao()}). "
+                    f"fora do horário global programado ({_ctx_envio.rotulo_sessao()}). "
                     "Nenhuma ordem foi mandada.")
                 return False
         def _trabalho():
@@ -17853,20 +17853,27 @@ class SmcQuantApp(ctk.CTk):
         frame_horario = ctk.CTkFrame(sec_horario, fg_color="transparent")
         frame_horario.pack(pady=6)
 
-        ctk.CTkLabel(frame_horario, text="Pregão de:").grid(row=0, column=0, padx=(4, 4), sticky="w")
+        # HORARIO GLOBAL UNICO (Josevan, 28/12/2026): estes campos sao
+        # a fonte unica; valem para Profit e Tradovate, sem sessao por
+        # estacao. Gravam ao sair do campo/Enter, no mesmo
+        # hora_inicio/hora_fim que o gate do ciclo le a cada volta.
+        ctk.CTkLabel(frame_horario, text="Horário global (todos os terminais) de:").grid(row=0, column=0, padx=(4, 4), sticky="w")
         self.entry_hora_inicio = ctk.CTkEntry(frame_horario, width=60)
         self.entry_hora_inicio.grid(row=0, column=1, padx=4)
-        self.entry_hora_inicio.insert(0, config_atual.get("hora_inicio", "09:00"))
+        self.entry_hora_inicio.insert(0, config_atual.get("hora_inicio", "19:55"))
 
         ctk.CTkLabel(frame_horario, text="até:").grid(row=0, column=2, padx=4, sticky="w")
         self.entry_hora_fim = ctk.CTkEntry(frame_horario, width=60)
         self.entry_hora_fim.grid(row=0, column=3, padx=4)
-        self.entry_hora_fim.insert(0, config_atual.get("hora_fim", "17:00"))
+        self.entry_hora_fim.insert(0, config_atual.get("hora_fim", "19:00"))
+        for _entry_h in (self.entry_hora_inicio, self.entry_hora_fim):
+            _entry_h.bind("<FocusOut>", self._gravar_horario_global)
+            _entry_h.bind("<Return>", self._gravar_horario_global)
 
         ctk.CTkLabel(
             sec_horario,
-            text="Dica: no plano gratuito da API Gemini (20 análises/dia por modelo), 15 min\n"
-                 "dentro do horário de pregão cabe folgado na cota. A cada 5 min estoura rápido.",
+            text="Este horário vale para todos os terminais (Profit e Tradovate).\n"
+                 "Grava ao sair do campo e vale no próximo ciclo, sem reiniciar.",
             text_color="gray", font=ctk.CTkFont(size=11), justify="left"
         ).pack(pady=(0, 4))
 
@@ -28855,6 +28862,34 @@ class SmcQuantApp(ctk.CTk):
         if hasattr(self, "plataforma_var"):
             self._ao_trocar_janela(selecionar)
 
+    def _gravar_horario_global(self, _evento=None):
+        """Grava o horario global unico onde o gate le.
+
+        Fonte unica: hora_inicio/hora_fim do config. A sessao de cada
+        conta e regravada como espelho do global (migrar_config), para
+        tela, log e gate nunca divergirem. Vale no proximo ciclo.
+        """
+        try:
+            ini = self.entry_hora_inicio.get().strip()
+            fim = self.entry_hora_fim.get().strip()
+            for valor in (ini, fim):
+                datetime.datetime.strptime(valor, "%H:%M")
+        except Exception:
+            self.log("⚠️ Horário global inválido (use HH:MM) — nada gravado.")
+            return
+        cfg = carregar_config()
+        if cfg.get("hora_inicio") == ini and cfg.get("hora_fim") == fim:
+            return
+        cfg["hora_inicio"], cfg["hora_fim"] = ini, fim
+        if _estacoes is not None:
+            cfg = _estacoes.migrar_config(cfg)
+        salvar_config({"hora_inicio": ini, "hora_fim": fim,
+                       "contas": cfg.get("contas") or []})
+        relido = carregar_config()
+        self.log(f"⏰ Horário global gravado: {relido.get('hora_inicio')}"
+                 f"–{relido.get('hora_fim')} para todos os terminais "
+                 "(Profit e Tradovate), vale no próximo ciclo.")
+
     def _alterar_intervalo_ao_vivo(self, novo_valor):
         try:
             minutos = max(int(novo_valor), 1)
@@ -32538,11 +32573,8 @@ class SmcQuantApp(ctk.CTk):
         if _principal and not _principal.startswith("("):
             _lista = [_principal] + [j for j in _lista if j != _principal]
         salvar_janelas_monitoradas(_lista)
-        salvar_config({
-            "intervalo_minutos": intervalo_minutos,
-            "hora_inicio": self.entry_hora_inicio.get().strip() or "09:00",
-            "hora_fim": self.entry_hora_fim.get().strip() or "17:00",
-        })
+        self._gravar_horario_global()
+        salvar_config({"intervalo_minutos": intervalo_minutos})
 
         self.parar_solicitado = False
         # Zera o veredito da tentativa anterior: sem isto, um LIGAR MOTOR novo
@@ -33116,8 +33148,8 @@ class SmcQuantApp(ctk.CTk):
         # sugestão continua aparecendo para acatar à mão.
         JANELA_VIRADA_SEG = 7 * 60
         MARGEM_ANTI_CHICOTE = 10.0
-        HORA_INICIO = config_horario.get("hora_inicio", "09:00")
-        HORA_FIM = config_horario.get("hora_fim", "17:00")
+        HORA_INICIO = config_horario.get("hora_inicio", "19:55")
+        HORA_FIM = config_horario.get("hora_fim", "19:00")
         # ---------------- ESTADO POR JANELA (multi-ativo) ----------------
         # Cada janela monitorada é um ATIVO DIFERENTE, e cada uma precisa da sua
         # própria memória de ciclo. Se o cenário ativo, o hash da última captura
@@ -33176,10 +33208,9 @@ class SmcQuantApp(ctk.CTk):
         capturas_congeladas = 0
         preco_anterior_lido = None
         ciclos_preco_igual = 0
-        self.log(f"⚙️ Intervalo: {INTERVALO_MINUTOS} min | Sessão por estação: "
-                  f"Tradovate {HORA_INICIO}–{HORA_FIM} · Profit/B3 09:00–18:00 "
-                  "dias úteis America/Sao_Paulo (cada janela pula só fora "
-                  "da sessão dela)")
+        self.log(f"⚙️ Intervalo: {INTERVALO_MINUTOS} min | Horário global "
+                  f"programado {HORA_INICIO}–{HORA_FIM} America/Sao_Paulo "
+                  "para todos os terminais (Profit e Tradovate)")
 
         def horario_pregao_atual():
             """Relê o horário a CADA ciclo — a TIGER pode reconfigurar o pregão
@@ -33321,13 +33352,12 @@ class SmcQuantApp(ctk.CTk):
                 if self.parar_solicitado:
                     break
 
-                # SESSAO POR ESTACAO (28/12 17h05): o gate global
-                # 19:55-17:00 do MES pulava o ciclo inteiro com a B3
-                # aberta ate as 18h. Agora cada janela decide pela
-                # sessao da conta vinculada: Profit/B3 9h-18h dias
-                # uteis roda as 17h05, Tradovate fora da janela dela
-                # pula so ela. Janela legada sem estacao segue o gate
-                # global antigo.
+                # HORARIO GLOBAL UNICO (Josevan, 28/12 18h10): o
+                # horario programado nos campos da tela
+                # (hora_inicio/hora_fim) vale para TODOS os
+                # terminais, Profit e Tradovate. Nada de sessao por
+                # estacao imposta: dentro da janela todos rodam,
+                # fora todos pulam, e o log nomeia a janela global.
                 _janelas_gate = janelas_para_analisar()
                 _rodam_gate, _puladas_gate = (_janelas_gate, [])
                 if _estacoes is not None:
@@ -33344,18 +33374,20 @@ class SmcQuantApp(ctk.CTk):
                                    if j not in _legadas_gate]
                     _ini, _fim = horario_pregao_atual()
                     _puladas_gate = _puladas_gate + [
-                        (j, f"janela legada fora do pregão global "
+                        (j, f"janela legada fora do horário global programado "
                             f"{_ini}-{_fim}") for j in _legadas_gate]
                 if not _rodam_gate:
                     for _jn_gate, _mot_gate in _puladas_gate:
                         self.log(f"🌙 '{_jn_gate}': {_mot_gate}; "
                                  "janela pulada.")
-                    self.log("🌙 Nenhuma estação em sessão — ciclo "
-                             "pulado sem consumir a API.")
+                    _ini_g, _fim_g = horario_pregao_atual()
+                    self.log(f"🌙 Fora do horário global programado "
+                             f"{_ini_g}–{_fim_g} — ciclo pulado sem "
+                             "consumir a API.")
                     continue
                 for _jn_gate, _mot_gate in _puladas_gate:
                     self.log(f"🌙 '{_jn_gate}': {_mot_gate}; janela "
-                             "pulada, as outras estações seguem.")
+                             "pulada.")
 
                 # --------------------------------------------------------
                 # CAPTURA EM SEGUNDO PLANO: pega o conteúdo da janela da
@@ -33461,9 +33493,9 @@ class SmcQuantApp(ctk.CTk):
                             self.log(f"🧭 Estação {_ctx_estacao.estacao_id} inativa; janela pulada.")
                             continue
                         if not _ctx_estacao.em_sessao:
-                            self.log(f"🌙 {_ctx_estacao.prefixo_alerta()} fora de sessão ({_ctx_estacao.rotulo_sessao()}); janela pulada, outras estações seguem.")
+                            self.log(f"🌙 {_ctx_estacao.prefixo_alerta()} fora do horário global programado ({_ctx_estacao.rotulo_sessao()}); janela pulada.")
                             continue
-                        self.log(f"🧭 Janela '{nome_janela}' → {_ctx_estacao.prefixo_alerta()} · estação {_ctx_estacao.estacao_id} · {_ctx_estacao.execucao} · sessão {_ctx_estacao.rotulo_sessao()}")
+                        self.log(f"🧭 Janela '{nome_janela}' → {_ctx_estacao.prefixo_alerta()} · estação {_ctx_estacao.estacao_id} · {_ctx_estacao.execucao} · {_ctx_estacao.rotulo_sessao()}")
                     # Principal = primeira janela Tradovate vinculada,
                     # independente da conta em edicao no Plano.
                     janela_principal = (_idx_janela == 0 and (

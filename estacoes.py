@@ -25,10 +25,26 @@ MOEDA_POR_PREFIXO = {
     "MGC": "USD", "GC": "USD", "MCL": "USD", "CL": "USD",
 }
 
-SESSAO_B3 = {"inicio": "09:00", "fim": "18:00",
-             "fuso": "America/Sao_Paulo", "dias_uteis": True}
-SESSAO_APEX_PADRAO = {"inicio": "19:55", "fim": "17:00",
-                      "fuso": "America/Sao_Paulo"}
+# HORARIO GLOBAL UNICO (ordem de Josevan, 28/12/2026 18h10): o horario
+# que ele programa nos campos da tela (hora_inicio/hora_fim do config)
+# vale para TODOS os terminais, Profit e Tradovate, sem sessao por
+# estacao imposta. conta["sessao"] e so espelho gravado do global para
+# leitura na tela/log; a fonte unica do gate e hora_inicio/hora_fim.
+HORARIO_GLOBAL_PADRAO = {"inicio": "19:55", "fim": "19:00",
+                         "fuso": "America/Sao_Paulo"}
+# Aliases de compatibilidade: nao impoem janela nenhuma.
+SESSAO_B3 = dict(HORARIO_GLOBAL_PADRAO)
+SESSAO_APEX_PADRAO = dict(HORARIO_GLOBAL_PADRAO)
+
+
+def horario_global(cfg):
+    """Fonte unica: hora_inicio/hora_fim programados por Josevan."""
+    cfg = cfg or {}
+    return {"inicio": str(cfg.get("hora_inicio")
+                          or HORARIO_GLOBAL_PADRAO["inicio"]),
+            "fim": str(cfg.get("hora_fim")
+                       or HORARIO_GLOBAL_PADRAO["fim"]),
+            "fuso": "America/Sao_Paulo"}
 
 # Campos que Josevan configura na conta B3. Zero = não configurado =
 # não dimensiona. Nenhum valor é inventado como se fosse dele.
@@ -66,7 +82,7 @@ def detectar_plataforma(titulo):
     return "outra"
 
 
-def conta_b3_padrao():
+def conta_b3_padrao(sessao_global=None):
     """Conta B3 editável, segura: sem capital/risco, somente análise."""
     plano = {
         "margem": 0, "meta_alvo": 0, "drawdown_maximo": 0,
@@ -81,7 +97,7 @@ def conta_b3_padrao():
         "nome": "B3 Profit (configurar)",
         "plataforma": "profit",
         "moeda": "BRL",
-        "sessao": dict(SESSAO_B3),
+        "sessao": dict(sessao_global or HORARIO_GLOBAL_PADRAO),
         "identidade_tela": {"final_conta": None,
                             "rotulo_esperado": "Simulador"},
         "plano_trading": plano,
@@ -93,23 +109,8 @@ def normalizar_conta(conta, sessao_padrao=None):
     plataforma = c.get("plataforma") or "tradovate"
     c["plataforma"] = plataforma
     c.setdefault("moeda", "BRL" if plataforma == "profit" else "USD")
-    if not isinstance(c.get("sessao"), dict):
-        c["sessao"] = dict(SESSAO_B3 if plataforma == "profit"
-                           else (sessao_padrao or SESSAO_APEX_PADRAO))
-    elif plataforma == "profit":
-        # B3 tem sessao propria (9h-18h dias uteis America/Sao_Paulo),
-        # nunca a janela global do MES (19:55-17:00): as 17h05 de
-        # 28/12/2026 o ciclo Profit foi pulado com a B3 aberta.
-        _sess = dict(SESSAO_B3)
-        _sess.update({k: v for k, v in c["sessao"].items()
-                      if k not in ("inicio", "fim")})
-        if (str(c["sessao"].get("inicio")) != SESSAO_APEX_PADRAO["inicio"]
-                or str(c["sessao"].get("fim")) != SESSAO_APEX_PADRAO["fim"]):
-            _sess["inicio"] = c["sessao"].get("inicio") or SESSAO_B3["inicio"]
-            _sess["fim"] = c["sessao"].get("fim") or SESSAO_B3["fim"]
-        _sess["fuso"] = "America/Sao_Paulo"
-        _sess["dias_uteis"] = True
-        c["sessao"] = _sess
+    # Espelho do horario global unico; nunca fonte propria.
+    c["sessao"] = dict(sessao_padrao or HORARIO_GLOBAL_PADRAO)
     if not isinstance(c.get("identidade_tela"), dict):
         plano = c.get("plano_trading") or {}
         c["identidade_tela"] = {
@@ -179,15 +180,13 @@ def migrar_config(cfg):
     Josevan vincular/ativar na aba Estações. Nada é ativado sozinho.
     """
     novo = copy.deepcopy(cfg or {})
-    sessao_global = {
-        "inicio": str(novo.get("hora_inicio") or "19:55"),
-        "fim": str(novo.get("hora_fim") or "17:00"),
-        "fuso": "America/Sao_Paulo",
-    }
+    sessao_global = horario_global(novo)
+    novo["hora_inicio"] = sessao_global["inicio"]
+    novo["hora_fim"] = sessao_global["fim"]
     contas = [normalizar_conta(c, sessao_global)
               for c in (novo.get("contas") or []) if isinstance(c, dict)]
     if not any(c.get("id") == "conta_b3_profit" for c in contas):
-        contas.append(conta_b3_padrao())
+        contas.append(conta_b3_padrao(sessao_global))
     novo["contas"] = contas
     por_id = {c["id"]: c for c in contas if c.get("id")}
     conta_ativa = novo.get("conta_ativa")
@@ -318,21 +317,17 @@ def _agora_na_sessao(sessao, agora=None):
 
 
 def sessao_ok(conta, agora=None):
-    """Sessao DA CONTA da estacao, nunca a janela global do motor.
+    """Gate do HORARIO GLOBAL unico programado por Josevan.
 
-    Profit/B3: 09:00-18:00 dias uteis America/Sao_Paulo.
-    Tradovate/Apex: janela dela (ex.: 19:55-17:00, vira o dia).
+    Aceita a sessao espelhada da conta ou o dict do horario global;
+    ambos nascem de hora_inicio/hora_fim. Vale igual para Profit e
+    Tradovate, sem janela por estacao e sem trava de dia util.
     """
-    sessao = (conta or {}).get("sessao") or {}
-    if not sessao and (conta or {}).get("plataforma") == "profit":
-        sessao = dict(SESSAO_B3)
+    sessao = (conta or {}).get("sessao") or conta or {}
     ini, fim = _hora(sessao.get("inicio")), _hora(sessao.get("fim"))
     if ini is None or fim is None:
         return True
     agora = _agora_na_sessao(sessao, agora)
-    if sessao.get("dias_uteis") and isinstance(agora, datetime.datetime):
-        if agora.weekday() >= 5:
-            return False
     hora = agora.time() if isinstance(agora, datetime.datetime) else agora
     if ini <= fim:
         return ini <= hora <= fim
@@ -340,13 +335,10 @@ def sessao_ok(conta, agora=None):
 
 
 def rotulo_sessao(conta):
-    sessao = (conta or {}).get("sessao") or {}
-    if not sessao and (conta or {}).get("plataforma") == "profit":
-        sessao = dict(SESSAO_B3)
-    txt = f"{sessao.get('inicio', '?')}-{sessao.get('fim', '?')}"
-    if sessao.get("dias_uteis"):
-        txt += " dias uteis"
-    return txt + f" {sessao.get('fuso') or 'America/Sao_Paulo'}"
+    sessao = (conta or {}).get("sessao") or conta or {}
+    return (f"horario global {sessao.get('inicio', '?')}-"
+            f"{sessao.get('fim', '?')} "
+            f"{sessao.get('fuso') or 'America/Sao_Paulo'}")
 
 
 @dataclass(frozen=True)
@@ -469,7 +461,7 @@ def pode_dimensionar(ctx, ativo, texto_tela=None, exigir_identidade=True):
     if not ctx.ativa:
         return False, "estação inativa"
     if not ctx.em_sessao:
-        return False, "fora da sessão da conta"
+        return False, "fora do horario global programado"
     moeda_ativo = moeda_do_ativo(ativo)
     if moeda_ativo and moeda_ativo != ctx.moeda:
         return False, (f"moeda divergente: ativo {ativo} é {moeda_ativo}, "
@@ -576,29 +568,30 @@ LEGENDA_PROFIT_MEU_OPERADOR = (
     "Tick de 5 pontos, R$ 0,20 por ponto por contrato. "
     "Confira no ticket qual conta está selecionada (Simulador ou real) "
     "e a posição; se divergir da conta esperada da estação, declare a "
-    "divergência. Sessão B3 das 9h às 18h."
+    "divergência. O horario de funcionamento e o global programado por "
+    "Josevan, igual para todos os terminais."
 )
 
 
 def janelas_em_sessao(cfg, titulos, agora=None):
-    """Gate do ciclo POR ESTACAO: (rodam, puladas[(titulo, motivo)]).
+    """Gate do ciclo pelo HORARIO GLOBAL unico: (rodam, puladas).
 
-    Janela sem estacao (legado) roda: quem decide e o gate global
-    antigo no chamador. Estacao ativa fora da sessao dela pula SO
-    ela; as outras seguem no mesmo ciclo. As 17h05 a Profit/B3
-    (9h-18h) roda e a Tradovate (19:55-17:00) pula.
+    Fora da janela programada (hora_inicio/hora_fim), TODOS os
+    terminais pulam, Profit e Tradovate. Dentro dela, todos rodam.
+    Estacao inativa pula pelo vinculo, nunca por sessao propria.
     """
+    global_cfg = horario_global(cfg)
+    dentro = sessao_ok(global_cfg, agora)
     rodam, puladas = [], []
     for titulo in titulos or []:
         ctx = contexto_da_estacao(cfg, titulo, agora=agora)
-        if ctx is None:
-            rodam.append(titulo)
-        elif not ctx.ativa:
+        if ctx is not None and not ctx.ativa:
             puladas.append((titulo, f"estacao {ctx.estacao_id} inativa"))
-        elif not ctx.em_sessao:
+        elif not dentro:
+            nome = ctx.prefixo_alerta() if ctx is not None else titulo
             puladas.append((titulo,
-                            f"{ctx.prefixo_alerta()} fora de sessao "
-                            f"({ctx.rotulo_sessao()})"))
+                            f"{nome} fora do horario global programado "
+                            f"({rotulo_sessao(global_cfg)})"))
         else:
             rodam.append(titulo)
     return rodam, puladas
