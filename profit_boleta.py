@@ -1,0 +1,1138 @@
+"""Boleta ProfitPRO por coordenada com conferência por imagem. SÓ simulador.
+
+Rota escolhida por Josevan em 28/12/2026. A boleta do ProfitPRO não expõe
+acessibilidade (zero controles UIA): é desenho em painel. Por isso esta rota
+é coordenada RELATIVA ancorada em imagem, com conferência antes e depois do
+clique, e nasce fail-closed:
+
+- conta real (ex. XP com número) bloqueia SEMPRE, sem exceção por config
+  manual nesta fase; o rótulo da conta tem de ser IGUALDADE EXATA com o
+  rótulo de simulador calibrado (não "contém"): rótulo desconhecido ou
+  truncado bloqueia, nunca se chuta;
+- OCR só do painel da boleta ancorado, nunca da tela inteira: o SuperDOM à
+  direita é zona de exclusão e nenhum ponto de clique pode cair nela;
+- cor não é semântica: status/conta vêm de TEXTO, conferidos com geometria
+  (âncoras) e cor média apenas como reforço, nunca sozinha;
+- captura fresca (<500 ms) reconferida imediatamente antes do clique,
+  Profit em primeiro plano, snapshot prévio da grade e idempotência
+  persistidos ANTES do clique, UM clique por intenção, sem retry;
+- Zerar/Inverter/Cancel/presets de quantidade/SuperDOM são proibidos na v1:
+  o executor recusa essas ações e, no bracket, perna oposta trabalhando gera
+  pausa e alerta, nunca clique em Cancel;
+- pós-clique em série de capturas casa a ordem nova por ativo+lado+qtd e
+  Criação >= clique (ou linha ausente no snapshot prévio): linha antiga da
+  grade não filtrada (ex. Cancelada CSMG3 qtd 100) nunca classifica o envio;
+- resultado desconhecido pausa entradas, alerta Josevan e nunca reenvia.
+
+Referência medida nas capturas profit-leituras (1920x1032): painel aprox.
+x1138-1632, y660-925; C Mercado centro ~(1186,731); V Mercado ~(1362,731);
+quantidade entre os dois; conta x1148-1370, y700-720 (truncada na captura
+com conta real); estratégia x1405-1610. A boleta só aparece na captura das
+12:38; ausente nas de 12:28/12:34, âncora ausente bloqueia. A de 12:38, com
+conta XP real, é fixture permanente de bloqueio.
+
+OCR: o projeto já tem motor local (plataforma.ler_texto_da_imagem:
+Windows.Media.Ocr no Windows, Vision no Mac, Tesseract se houver). Este
+módulo usa esse leitor sobre o RECORTE da boleta; sem OCR legível, bloqueia.
+O rótulo exato de simulador e os textos exatos de status ainda são
+desconhecidos até a calibração com a conta em Simulador: desconhecido
+bloqueia, não se inventa leitura.
+
+Clique, captura e leitura são injetáveis. Testes usam fakes: nenhum clique
+real, nenhuma ordem.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import struct
+import tempfile
+import time
+import unicodedata
+import uuid
+import zlib
+from dataclasses import dataclass, field
+
+# Referência 1920x1032 (captura 12:38). Só geometria de partida para
+# calibrar; sem âncoras assinadas de uma captura em Simulador, bloqueia.
+REFERENCIA_1920X1032 = {
+    "janela": (1920, 1032),
+    "painel": (1138, 660, 1632, 925),          # x0, y0, x1, y1 aprox.
+    "centros": {"compra_mercado": (1186, 731), "venda_mercado": (1362, 731)},
+    "conta_rect": (1148, 700, 1370, 720),
+    "estrategia_rect": (1405, 700, 1610, 720),
+}
+
+ACOES_PROIBIDAS_V1 = {"zerar", "inverter", "cancel", "cancelar",
+                      "cancel_ord", "preset", "presets", "superdom"}
+STATUS_CONHECIDOS = {"executada", "trabalhando", "cancelada", "rejeitada",
+                     "parcial", "expirada"}
+STATUS_TERMINAIS = {"executada", "cancelada", "rejeitada", "expirada"}
+IDADE_MAX_CAPTURA_SEG = 0.5
+TOLERANCIA_OFFSET_PX = 3        # escala 1.0; desvio maior = recalibrar
+TOLERANCIA_TAMANHO_PX = 3       # DPI/escala diferente bloqueia
+
+
+class BoletaBloqueada(RuntimeError):
+    """Bloqueio fail-closed: nada foi clicado. `motivos` diz exatamente por quê."""
+
+    def __init__(self, motivos):
+        self.motivos = list(motivos)
+        super().__init__("Boleta Profit bloqueada: " + "; ".join(self.motivos))
+
+
+def _norm(texto):
+    t = unicodedata.normalize("NFKD", str(texto or ""))
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    return re.sub(r"\s+", " ", t).strip().lower()
+
+
+# --------------------------------------------------------------------------
+# Imagem mínima (stdlib): RGB cru, PNG lê/escreve sem Pillow.
+# --------------------------------------------------------------------------
+@dataclass
+class Imagem:
+    largura: int
+    altura: int
+    pixels: bytes                       # RGB, linha a linha
+    capturada_em: float | None = None   # relógio do capturador
+    foreground_profit: bool | None = None
+
+    def pixel(self, x, y):
+        x = min(max(int(x), 0), self.largura - 1)
+        y = min(max(int(y), 0), self.altura - 1)
+        i = (y * self.largura + x) * 3
+        return tuple(self.pixels[i:i + 3])
+
+    def recorte(self, x0, y0, x1, y1):
+        x0, y0 = max(0, int(x0)), max(0, int(y0))
+        x1, y1 = min(self.largura, int(x1)), min(self.altura, int(y1))
+        if x1 <= x0 or y1 <= y0:
+            raise ValueError("recorte vazio")
+        linhas = []
+        for y in range(y0, y1):
+            i = (y * self.largura + x0) * 3
+            linhas.append(self.pixels[i:i + (x1 - x0) * 3])
+        return Imagem(x1 - x0, y1 - y0, b"".join(linhas),
+                      self.capturada_em, self.foreground_profit)
+
+    def para_png(self):
+        def chunk(tipo, dados):
+            c = struct.pack(">I", len(dados)) + tipo + dados
+            return c + struct.pack(">I", zlib.crc32(tipo + dados) & 0xFFFFFFFF)
+        bruto = b"".join(
+            b"\x00" + self.pixels[y * self.largura * 3:(y + 1) * self.largura * 3]
+            for y in range(self.altura))
+        ihdr = struct.pack(">IIBBBBB", self.largura, self.altura, 8, 2, 0, 0, 0)
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+                + chunk(b"IDAT", zlib.compress(bruto)) + chunk(b"IEND", b""))
+
+
+def ler_png(dados):
+    """PNG 8 bits não entrelaçado (cinza/RGB/RGBA/paleta) -> Imagem RGB."""
+    if dados[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("não é PNG")
+    pos, idat, paleta = 8, b"", None
+    larg = alt = tipo_cor = None
+    while pos < len(dados):
+        tam = struct.unpack(">I", dados[pos:pos + 4])[0]
+        tipo = dados[pos + 4:pos + 8]
+        corpo = dados[pos + 8:pos + 8 + tam]
+        pos += 12 + tam
+        if tipo == b"IHDR":
+            larg, alt, prof, tipo_cor, _, _, entrelace = struct.unpack(
+                ">IIBBBBB", corpo)
+            if prof != 8 or entrelace:
+                raise ValueError(f"PNG não suportado: profundidade {prof}, "
+                                 f"entrelace {entrelace}")
+        elif tipo == b"PLTE":
+            paleta = corpo
+        elif tipo == b"IDAT":
+            idat += corpo
+        elif tipo == b"IEND":
+            break
+    canais = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[tipo_cor]
+    bruto = zlib.decompress(idat)
+    passo = larg * canais
+    saida = bytearray()
+    anterior = bytearray(passo)
+    p = 0
+    for _y in range(alt):
+        filtro = bruto[p]; p += 1
+        linha = bytearray(bruto[p:p + passo]); p += passo
+        for i in range(passo):
+            esq = linha[i - canais] if i >= canais else 0
+            cima = anterior[i]
+            diag = anterior[i - canais] if i >= canais else 0
+            if filtro == 1:
+                linha[i] = (linha[i] + esq) & 0xFF
+            elif filtro == 2:
+                linha[i] = (linha[i] + cima) & 0xFF
+            elif filtro == 3:
+                linha[i] = (linha[i] + (esq + cima) // 2) & 0xFF
+            elif filtro == 4:
+                pa, pb, pc = abs(cima - diag), abs(esq - diag), \
+                    abs(esq + cima - 2 * diag)
+                pred = esq if (pa <= pb and pa <= pc) else \
+                    (cima if pb <= pc else diag)
+                linha[i] = (linha[i] + pred) & 0xFF
+            elif filtro != 0:
+                raise ValueError(f"filtro PNG {filtro} desconhecido")
+        anterior = linha
+        if tipo_cor == 2:
+            saida += linha
+        elif tipo_cor == 6:
+            for i in range(0, passo, 4):
+                saida += linha[i:i + 3]
+        elif tipo_cor == 0:
+            for v in linha:
+                saida += bytes((v, v, v))
+        elif tipo_cor == 4:
+            for i in range(0, passo, 2):
+                saida += bytes((linha[i],) * 3)
+        elif tipo_cor == 3:
+            for idx in linha:
+                saida += paleta[idx * 3:idx * 3 + 3]
+    return Imagem(larg, alt, bytes(saida))
+
+
+def imagem_sintetica(largura, altura, fundo=(240, 240, 240), retangulos=()):
+    """Imagem de teste: fundo + retângulos (x0,y0,x1,y1,cor)."""
+    px = bytearray(bytes(fundo) * largura * altura)
+    for x0, y0, x1, y1, cor in retangulos:
+        for y in range(max(0, y0), min(altura, y1)):
+            for x in range(max(0, x0), min(largura, x1)):
+                i = (y * largura + x) * 3
+                px[i:i + 3] = bytes(cor)
+    return Imagem(largura, altura, bytes(px))
+
+
+# --------------------------------------------------------------------------
+# Calibração: coordenadas relativas ao painel, âncoras assinadas.
+# --------------------------------------------------------------------------
+def _assinatura(imagem, x0, y0, x1, y1):
+    """Hash perceptual 16x16 (luminância amostrada) + cor média.
+
+    Amostragem determinística (até 3x3 pontos por célula): calibrar e
+    conferir usam a mesma grade, comparável sem varrer cada pixel em cada
+    offset. Grade fina o bastante para enxergar desvio de poucos pixels.
+    """
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError("âncora vazia")
+    px, larg, alt = imagem.pixels, imagem.largura, imagem.altura
+    celulas = []
+    sr = sg = sb = n = 0
+    for gy in range(16):
+        cy0 = y0 + (y1 - y0) * gy // 16
+        cy1 = max(cy0 + 1, y0 + (y1 - y0) * (gy + 1) // 16)
+        passo_y = max(1, (cy1 - cy0) // 3)
+        for gx in range(16):
+            cx0 = x0 + (x1 - x0) * gx // 16
+            cx1 = max(cx0 + 1, x0 + (x1 - x0) * (gx + 1) // 16)
+            passo_x = max(1, (cx1 - cx0) // 3)
+            tot = cnt = 0
+            for y in range(cy0, min(cy1, alt), passo_y):
+                base = y * larg * 3
+                for x in range(cx0, min(cx1, larg), passo_x):
+                    i = base + x * 3
+                    r, g, b = px[i], px[i + 1], px[i + 2]
+                    tot += (r * 299 + g * 587 + b * 114) // 1000
+                    sr += r; sg += g; sb += b
+                    cnt += 1; n += 1
+            celulas.append(tot // max(cnt, 1))
+    media = sum(celulas) / len(celulas)
+    bits = 0
+    for v in celulas:
+        bits = (bits << 1) | (1 if v >= media else 0)
+    cor = [round(sr / max(n, 1)), round(sg / max(n, 1)),
+           round(sb / max(n, 1))]
+    return f"{bits:064x}", cor
+
+
+def _hamming(a, b):
+    return bin(int(a, 16) ^ int(b, 16)).count("1")
+
+
+@dataclass
+class CalibracaoBoleta:
+    janela_largura: int
+    janela_altura: int
+    painel_rel: tuple                 # (x,y,w,h) frações da janela
+    pontos_rel: dict                  # nome -> (rx,ry) frações do painel
+    ancoras: list                     # {nome, rect_rel, hash, cor_media, tolerancia}
+    rotulo_simulador_exato: str = ""  # igualdade exata; vazio = não calibrado
+    estrategia_esperada: str = ""
+    zona_exclusao_rel: tuple | None = None   # SuperDOM, frações da janela
+    tolerancia_offset_px: int = TOLERANCIA_OFFSET_PX
+    tolerancia_tamanho_px: int = TOLERANCIA_TAMANHO_PX
+    tolerancia_cor: int = 24
+    escala: float = 1.0
+    criada_em: str = ""
+    origem: str = ""
+
+    def painel_px(self, largura=None, altura=None):
+        larg = largura or self.janela_largura
+        alt = altura or self.janela_altura
+        x, y, w, h = self.painel_rel
+        return (round(x * larg), round(y * alt),
+                round((x + w) * larg), round((y + h) * alt))
+
+    def ponto_px(self, nome, offset=(0, 0), largura=None, altura=None):
+        if nome not in self.pontos_rel:
+            raise BoletaBloqueada([f"ponto '{nome}' não calibrado"])
+        x0, y0, x1, y1 = self.painel_px(largura, altura)
+        rx, ry = self.pontos_rel[nome]
+        return (round(x0 + rx * (x1 - x0)) + offset[0],
+                round(y0 + ry * (y1 - y0)) + offset[1])
+
+    def para_dict(self):
+        return {"janela": [self.janela_largura, self.janela_altura],
+                "painel_rel": list(self.painel_rel),
+                "pontos_rel": {k: list(v) for k, v in self.pontos_rel.items()},
+                "ancoras": self.ancoras,
+                "rotulo_simulador_exato": self.rotulo_simulador_exato,
+                "estrategia_esperada": self.estrategia_esperada,
+                "zona_exclusao_rel": (list(self.zona_exclusao_rel)
+                                      if self.zona_exclusao_rel else None),
+                "tolerancia_offset_px": self.tolerancia_offset_px,
+                "tolerancia_tamanho_px": self.tolerancia_tamanho_px,
+                "tolerancia_cor": self.tolerancia_cor,
+                "escala": self.escala, "criada_em": self.criada_em,
+                "origem": self.origem}
+
+    @classmethod
+    def de_dict(cls, d):
+        return cls(janela_largura=int(d["janela"][0]),
+                   janela_altura=int(d["janela"][1]),
+                   painel_rel=tuple(d["painel_rel"]),
+                   pontos_rel={k: tuple(v)
+                               for k, v in d["pontos_rel"].items()},
+                   ancoras=list(d["ancoras"]),
+                   rotulo_simulador_exato=d.get("rotulo_simulador_exato", ""),
+                   estrategia_esperada=d.get("estrategia_esperada", ""),
+                   zona_exclusao_rel=(tuple(d["zona_exclusao_rel"])
+                                      if d.get("zona_exclusao_rel") else None),
+                   tolerancia_offset_px=int(d.get(
+                       "tolerancia_offset_px", TOLERANCIA_OFFSET_PX)),
+                   tolerancia_tamanho_px=int(d.get(
+                       "tolerancia_tamanho_px", TOLERANCIA_TAMANHO_PX)),
+                   tolerancia_cor=int(d.get("tolerancia_cor", 24)),
+                   escala=float(d.get("escala", 1.0)),
+                   criada_em=d.get("criada_em", ""),
+                   origem=d.get("origem", ""))
+
+    def salvar(self, caminho):
+        with open(caminho, "w", encoding="utf-8") as f:
+            json.dump(self.para_dict(), f, ensure_ascii=False, indent=1)
+
+    @classmethod
+    def carregar(cls, caminho):
+        with open(caminho, encoding="utf-8") as f:
+            return cls.de_dict(json.load(f))
+
+
+def calibrar(imagem, painel_px, pontos_rel, ancoras_rect_rel,
+             rotulo_simulador_exato, estrategia_esperada="",
+             zona_exclusao_px=None, tolerancia_ancora=24, origem=""):
+    """Assina âncoras de uma captura em Simulador. Coordenadas relativas.
+
+    painel_px=(x0,y0,x1,y1) na janela; pontos_rel nome->(rx,ry) no painel;
+    ancoras_rect_rel nome->(rx,ry,rw,rh) no painel. Ponto dentro da zona de
+    exclusão (SuperDOM) invalida a calibração na hora.
+    """
+    larg, alt = imagem.largura, imagem.altura
+    x0, y0, x1, y1 = painel_px
+    if not str(rotulo_simulador_exato or "").strip():
+        raise BoletaBloqueada(
+            ["rótulo exato de simulador desconhecido: calibrar lendo o "
+             "rótulo na boleta em Simulador, sem chutar"])
+    calib = CalibracaoBoleta(
+        janela_largura=larg, janela_altura=alt,
+        painel_rel=(x0 / larg, y0 / alt, (x1 - x0) / larg, (y1 - y0) / alt),
+        pontos_rel=dict(pontos_rel), ancoras=[],
+        rotulo_simulador_exato=str(rotulo_simulador_exato).strip(),
+        estrategia_esperada=str(estrategia_esperada or "").strip(),
+        zona_exclusao_rel=((zona_exclusao_px[0] / larg,
+                            zona_exclusao_px[1] / alt,
+                            (zona_exclusao_px[2] - zona_exclusao_px[0]) / larg,
+                            (zona_exclusao_px[3] - zona_exclusao_px[1]) / alt)
+                           if zona_exclusao_px else None),
+        criada_em=time.strftime("%Y-%m-%d %H:%M:%S"), origem=origem)
+    motivos = _validar_geometria(calib)
+    if motivos:
+        raise BoletaBloqueada(motivos)
+    for nome, (rx, ry, rw, rh) in ancoras_rect_rel.items():
+        ax0 = round(x0 + rx * (x1 - x0)); ay0 = round(y0 + ry * (y1 - y0))
+        ax1 = round(x0 + (rx + rw) * (x1 - x0))
+        ay1 = round(y0 + (ry + rh) * (y1 - y0))
+        assinatura, cor = _assinatura(imagem, ax0, ay0, ax1, ay1)
+        calib.ancoras.append({"nome": nome, "rect_rel": [rx, ry, rw, rh],
+                              "hash": assinatura, "cor_media": cor,
+                              "tolerancia": int(tolerancia_ancora)})
+    if not calib.ancoras:
+        raise BoletaBloqueada(["calibração sem âncora visual não vale"])
+    return calib
+
+
+def _validar_geometria(calib):
+    motivos = []
+    if calib.escala != 1.0:
+        motivos.append(f"escala {calib.escala} != 1.0: recalibrar")
+    for nome in calib.pontos_rel:
+        if _norm(nome).replace(" ", "_") in ACOES_PROIBIDAS_V1:
+            motivos.append(f"ponto '{nome}' é ação proibida na v1")
+    if calib.zona_exclusao_rel:
+        zx, zy, zw, zh = calib.zona_exclusao_rel
+        for nome in calib.pontos_rel:
+            px, py = calib.ponto_px(nome)
+            rx, ry = px / calib.janela_largura, py / calib.janela_altura
+            if zx <= rx <= zx + zw and zy <= ry <= zy + zh:
+                motivos.append(
+                    f"ponto '{nome}' cai na zona de exclusão (SuperDOM)")
+    return motivos
+
+
+def verificar_calibracao(imagem, calib):
+    """(ok, motivos, offset). Âncora ausente/deslocada/ocluída bloqueia."""
+    motivos = _validar_geometria(calib)
+    if not calib.ancoras:
+        motivos.append("calibração sem âncoras assinadas (referência de "
+                       "geometria não basta): calibrar em Simulador")
+    if not str(calib.rotulo_simulador_exato or "").strip():
+        motivos.append("rótulo exato de simulador não calibrado")
+    if (abs(imagem.largura - calib.janela_largura)
+            > calib.tolerancia_tamanho_px
+            or abs(imagem.altura - calib.janela_altura)
+            > calib.tolerancia_tamanho_px):
+        motivos.append(
+            f"janela {imagem.largura}x{imagem.altura} != calibrada "
+            f"{calib.janela_largura}x{calib.janela_altura}: escala/DPI "
+            "mudou, recalibrar")
+        return False, motivos, (0, 0)
+    x0, y0, x1, y1 = calib.painel_px(imagem.largura, imagem.altura)
+    offsets = []
+    busca = calib.tolerancia_offset_px + 6   # enxerga o desvio para nomear
+    for ancora in calib.ancoras:
+        rx, ry, rw, rh = ancora["rect_rel"]
+        ax0 = round(x0 + rx * (x1 - x0)); ay0 = round(y0 + ry * (y1 - y0))
+        ax1 = round(x0 + (rx + rw) * (x1 - x0))
+        ay1 = round(y0 + (ry + rh) * (y1 - y0))
+        melhor = None
+        candidatos = [(dx, dy)
+                      for dy in range(-busca, busca + 1, 3)
+                      for dx in range(-busca, busca + 1, 3)]
+        for dx, dy in candidatos:
+            assinatura, cor = _assinatura(
+                imagem, ax0 + dx, ay0 + dy, ax1 + dx, ay1 + dy)
+            dist = _hamming(assinatura, ancora["hash"])
+            # Empate (textura periódica): vence o offset mais perto do
+            # calibrado, nunca um alias distante.
+            if melhor is None or (dist, abs(dx) + abs(dy)) < \
+                    (melhor[0], abs(melhor[1]) + abs(melhor[2])):
+                melhor = (dist, dx, dy, cor)
+        _d, bx, by, _c = melhor
+        for dy in range(by - 2, by + 3):
+            for dx in range(bx - 2, bx + 3):
+                if (dx, dy) in candidatos:
+                    continue
+                assinatura, cor = _assinatura(
+                    imagem, ax0 + dx, ay0 + dy, ax1 + dx, ay1 + dy)
+                dist = _hamming(assinatura, ancora["hash"])
+                if (dist, abs(dx) + abs(dy)) < \
+                        (melhor[0], abs(melhor[1]) + abs(melhor[2])):
+                    melhor = (dist, dx, dy, cor)
+        dist, dx, dy, cor = melhor
+        if dist > int(ancora.get("tolerancia", 24)):
+            motivos.append(
+                f"âncora '{ancora['nome']}' ausente/ocluída/divergente "
+                f"(distância {dist} > {ancora.get('tolerancia', 6)}): "
+                "boleta não conferida, sem clique")
+            continue
+        if abs(dx) > calib.tolerancia_offset_px \
+                or abs(dy) > calib.tolerancia_offset_px:
+            motivos.append(
+                f"âncora '{ancora['nome']}' deslocada ({dx:+d},{dy:+d})px "
+                f"além de ±{calib.tolerancia_offset_px}px: recalibrar")
+            continue
+        if any(abs(cor[i] - ancora["cor_media"][i])
+               > calib.tolerancia_cor for i in range(3)):
+            motivos.append(
+                f"âncora '{ancora['nome']}' com cor divergente "
+                f"({cor} != {ancora['cor_media']}): tema/estado mudou")
+            continue
+        offsets.append((dx, dy))
+    offset = (0, 0)
+    if offsets:
+        xs = sorted(o[0] for o in offsets); ys = sorted(o[1] for o in offsets)
+        offset = (xs[len(xs) // 2], ys[len(ys) // 2])
+        if any(abs(o[0] - offset[0]) > 1 or abs(o[1] - offset[1]) > 1
+               for o in offsets):
+            motivos.append(f"âncoras discordam do offset {offsets}: "
+                           "painel deformado/ocluído, recalibrar")
+    return (not motivos), motivos, offset
+
+
+def calibracao_referencia():
+    """Geometria de partida 1920x1032, SEM âncoras: verificar sempre bloqueia
+    até calibrar numa captura em Simulador com o rótulo exato lido."""
+    ref = REFERENCIA_1920X1032
+    larg, alt = ref["janela"]
+    x0, y0, x1, y1 = ref["painel"]
+    pontos = {}
+    for nome, (cx, cy) in ref["centros"].items():
+        pontos[nome] = ((cx - x0) / (x1 - x0), (cy - y0) / (y1 - y0))
+    return CalibracaoBoleta(
+        janela_largura=larg, janela_altura=alt,
+        painel_rel=(x0 / larg, y0 / alt, (x1 - x0) / larg, (y1 - y0) / alt),
+        pontos_rel=pontos, ancoras=[], rotulo_simulador_exato="",
+        zona_exclusao_rel=(1632 / larg, 0.0, (larg - 1632) / larg, 1.0),
+        origem="referencia profit-leituras 1920x1032, nao calibrada")
+
+
+# --------------------------------------------------------------------------
+# Leitura da boleta (OCR do recorte ou leitor injetável).
+# --------------------------------------------------------------------------
+@dataclass
+class LeituraBoleta:
+    conta_rotulo: str = ""        # rótulo lido no campo conta, como está
+    ativo: str = ""
+    quantidade: int | None = None
+    preco: float | None = None
+    estrategia: str = ""
+    ordens: list = field(default_factory=list)   # grade: dicts
+    posicao_qtd: int | None = None
+    preco_medio: float | None = None
+    dialogo_inesperado: bool = False
+    texto_bruto: str = ""
+
+
+_RE_CONTA_REAL = re.compile(
+    r"\b(xp|btg|genial|clear|rico|inter|nuinvest|modal|terra|oramma|"
+    r"corretora)\b[^\n]{0,20}\d{4,}", re.I)
+_RE_ATIVO = re.compile(r"\b(WIN|WDO|IND|DOL)[A-Z]\d{2}\b")
+
+
+def classificar_conta(texto):
+    """'simulador' | 'real' | 'ilegivel'. Real tem precedência sempre."""
+    t = _norm(texto)
+    if _RE_CONTA_REAL.search(str(texto or "")):
+        return "real"
+    if "simulador" in t or "simulacao" in t:
+        return "simulador"
+    return "ilegivel"
+
+
+def _numero(texto):
+    t = str(texto).strip().replace(".", "").replace(",", ".")
+    try:
+        return float(t)
+    except ValueError:
+        return None
+
+
+def leitura_de_texto(texto):
+    """Texto OCR do RECORTE da boleta -> leitura estruturada. Não inventa:
+    campo não casado fica vazio/None e o pré-clique bloqueia."""
+    leitura = LeituraBoleta(texto_bruto=str(texto or ""))
+    linhas = [l.strip() for l in str(texto or "").splitlines() if l.strip()]
+    for linha in linhas:
+        n = _norm(linha)
+        if _RE_CONTA_REAL.search(linha) or "simulador" in n \
+                or "simulacao" in n:
+            if not leitura.conta_rotulo:
+                leitura.conta_rotulo = linha.strip()
+        m = _RE_ATIVO.search(linha.upper())
+        if m and not leitura.ativo:
+            leitura.ativo = m.group(0)
+        if "estrategia" in n or n.startswith("<nenhuma"):
+            leitura.estrategia = linha.strip()
+        m = re.search(r"\bqtd\.?\s*[:=]?\s*(\d{1,3})\b", n)
+        if m and leitura.quantidade is None and "qtd" in n:
+            leitura.quantidade = int(m.group(1))
+        m = re.search(r"\bpreco\s*[:=]?\s*([\d.,]+)", n)
+        if m and leitura.preco is None:
+            leitura.preco = _numero(m.group(1))
+        if any(s in n for s in ("confirmar", "deseja", "senha",
+                                "atencao", "erro")):
+            leitura.dialogo_inesperado = True
+        ordem = _ordem_de_linha(linha)
+        if ordem:
+            leitura.ordens.append(ordem)
+    return leitura
+
+
+def _ordem_de_linha(linha):
+    n = _norm(linha)
+    status = next((s for s in STATUS_CONHECIDOS if s in n), None)
+    if status is None:
+        return None
+    m_ativo = _RE_ATIVO.search(linha.upper()) or re.search(
+        r"\b[A-Z]{4}\d\b", linha.upper())
+    numeros = re.findall(r"\d{1,3}(?:\.\d{3})*(?:,\d+)?|\d+", linha)
+    criacao = None
+    m_hora = re.search(r"(\d{1,2}):(\d{2}):(\d{2})", linha)
+    if m_hora:
+        criacao = (int(m_hora.group(1)) * 3600 + int(m_hora.group(2)) * 60
+                   + int(m_hora.group(3)))
+    lado = None
+    if re.search(r"\bcompra\b|\bC\b", linha):
+        lado = "compra"
+    if re.search(r"\bvenda\b|\bV\b", linha):
+        lado = "venda"
+    return {"status": status,
+            "ativo": m_ativo.group(0) if m_ativo else "",
+            "lado": lado or "", "criacao_seg": criacao,
+            "qtd": int(numeros[-1]) if numeros else None,
+            "preco": _numero(numeros[-2]) if len(numeros) >= 2 else None,
+            "linha": linha.strip()}
+
+
+class LeitorOCRPlataforma:
+    """OCR local do projeto (plataforma.ler_texto_da_imagem) sobre o recorte.
+
+    Sem motor ou sem texto legível devolve leitura vazia: o pré-clique
+    bloqueia como ilegível. Nunca lê a tela inteira: recebe só o recorte.
+    """
+
+    def __call__(self, recorte):
+        try:
+            import plataforma
+        except Exception:
+            return LeituraBoleta()
+        caminho = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                    suffix=".png", delete=False) as f:
+                f.write(recorte.para_png())
+                caminho = f.name
+            texto = plataforma.ler_texto_da_imagem(caminho)
+        except Exception:
+            texto = ""
+        finally:
+            if caminho:
+                try:
+                    os.unlink(caminho)
+                except OSError:
+                    pass
+        return leitura_de_texto(texto)
+
+
+class LeitorSomenteAncoras:
+    """Sem OCR: confirma geometria, mas conta/ativo ficam ilegíveis e o
+    pré-clique bloqueia. Existe para declarar o limite, não para enviar."""
+
+    def __call__(self, recorte):
+        return LeituraBoleta()
+
+
+# --------------------------------------------------------------------------
+# Conferências pré e pós-clique.
+# --------------------------------------------------------------------------
+def conferir_pre_clique(leitura, calib, ativo, quantidade, preco=None,
+                        estrategia=None, max_contratos=None):
+    """Motivos de bloqueio (vazio = pode clicar). Real sempre bloqueia."""
+    motivos = []
+    if leitura.dialogo_inesperado:
+        motivos.append("diálogo inesperado na boleta: parar, sem clicar")
+    rotulo = str(leitura.conta_rotulo or "").strip()
+    if classificar_conta(leitura.texto_bruto or rotulo) == "real" \
+            or classificar_conta(rotulo) == "real":
+        motivos.append(f"conta REAL na boleta ('{rotulo[:40]}'): rota "
+                       "boleta é só simulador, bloqueio sem exceção")
+    esperado = str(calib.rotulo_simulador_exato or "").strip()
+    if not esperado:
+        motivos.append("rótulo exato de simulador não calibrado")
+    elif not rotulo:
+        motivos.append("conta ilegível na boleta (OCR não leu o rótulo)")
+    elif rotulo != esperado:
+        motivos.append(f"rótulo da conta '{rotulo[:40]}' != rótulo de "
+                       f"simulador calibrado '{esperado}' (igualdade exata)")
+    if not leitura.ativo:
+        motivos.append("ativo ilegível na boleta")
+    elif leitura.ativo.upper() != str(ativo).upper():
+        motivos.append(f"ativo divergente: boleta {leitura.ativo}, "
+                       f"intenção {ativo}")
+    if leitura.quantidade is None:
+        motivos.append("quantidade ilegível na boleta")
+    elif int(leitura.quantidade) != int(quantidade):
+        motivos.append(f"quantidade divergente: boleta "
+                       f"{leitura.quantidade}, intenção {quantidade}")
+    if max_contratos is not None and int(quantidade) > int(max_contratos):
+        motivos.append(f"quantidade {quantidade} acima do teto "
+                       f"{max_contratos} contratos")
+    if preco is not None:
+        if leitura.preco is None:
+            motivos.append("preço ilegível na boleta")
+        elif abs(float(leitura.preco) - float(preco)) > 0.01:
+            motivos.append(f"preço divergente: boleta {leitura.preco}, "
+                           f"intenção {preco}")
+    estrategia_esperada = (estrategia if estrategia is not None
+                           else calib.estrategia_esperada)
+    if estrategia_esperada:
+        if not leitura.estrategia:
+            motivos.append("estratégia ilegível na boleta")
+        elif leitura.estrategia.strip() != str(estrategia_esperada).strip():
+            motivos.append(f"estratégia divergente: boleta "
+                           f"'{leitura.estrategia[:40]}', esperada "
+                           f"'{estrategia_esperada}'")
+    return motivos
+
+
+def _chave_ordem(ordem):
+    return (ordem.get("ativo"), ordem.get("lado"), ordem.get("qtd"),
+            ordem.get("preco"), ordem.get("criacao_seg"),
+            ordem.get("status"))
+
+
+def classificar_pos_clique(snapshot_pre, leitura_pos, ativo, lado,
+                           quantidade, clique_seg_dia=None):
+    """Casa a ordem NOVA da grade. Linha antiga nunca classifica.
+
+    Devolve dict status/executado/preco_medio/motivo. Sem casamento único:
+    'desconhecido' (pausar, alertar, nunca reenviar).
+    """
+    antes = {_chave_ordem(o) for o in (snapshot_pre or [])}
+    candidatas = []
+    for ordem in leitura_pos.ordens:
+        if ordem.get("ativo", "").upper() != str(ativo).upper():
+            continue
+        if ordem.get("lado") and ordem["lado"] != lado:
+            continue
+        if ordem.get("qtd") is not None \
+                and int(ordem["qtd"]) != int(quantidade):
+            continue
+        nova = _chave_ordem(ordem) not in antes
+        recente = (clique_seg_dia is not None
+                   and ordem.get("criacao_seg") is not None
+                   and ordem["criacao_seg"] >= clique_seg_dia - 2)
+        if nova or recente:
+            candidatas.append(ordem)
+    if not candidatas:
+        return {"status": "desconhecido", "executado": 0,
+                "preco_medio": None,
+                "motivo": "nenhuma ordem nova casou ativo+lado+qtd na "
+                          "grade pós-clique (linha antiga não classifica)"}
+    if len(candidatas) > 1 and len({c["status"] for c in candidatas}) > 1:
+        return {"status": "desconhecido", "executado": 0,
+                "preco_medio": None,
+                "motivo": f"{len(candidatas)} ordens novas ambíguas na grade"}
+    ordem = candidatas[-1]
+    status = ordem.get("status") or "desconhecido"
+    executado = int(quantidade) if status == "executada" else 0
+    if status == "parcial":
+        executado = int(ordem.get("executado") or 0)
+    return {"status": status, "executado": executado,
+            "preco_medio": (leitura_pos.preco_medio
+                            if leitura_pos.preco_medio is not None
+                            else ordem.get("preco")),
+            "motivo": "", "ordem": ordem}
+
+
+# --------------------------------------------------------------------------
+# Executor: um clique por intenção, idempotência persistida antes do clique.
+# --------------------------------------------------------------------------
+class ExecutorBoletaSimulador:
+    """capturador() -> Imagem (com capturada_em e foreground_profit);
+    leitor(recorte) -> LeituraBoleta; clicador.clicar(x, y, rotulo) e,
+    opcional, clicador.digitar(texto) para preparar preço/qtd do bracket;
+    alerta(mensagem) avisa Josevan. Tudo injetável; testes usam fakes.
+    """
+
+    def __init__(self, calibracao, capturador, leitor, clicador,
+                 registro_path=None, alerta=None, log=None,
+                 relogio=time.time, espera=lambda s: time.sleep(s),
+                 capturas_pos=3, intervalo_pos_seg=1.0,
+                 max_contratos=None):
+        self.calib = calibracao
+        self.capturador = capturador
+        self.leitor = leitor
+        self.clicador = clicador
+        self.registro_path = registro_path
+        self.alerta = alerta or (lambda _m: None)
+        self.log = log or (lambda *_a: None)
+        self.relogio = relogio
+        self.espera = espera
+        self.capturas_pos = max(1, int(capturas_pos))
+        self.intervalo_pos_seg = float(intervalo_pos_seg)
+        self.max_contratos = max_contratos
+        self.pausado_motivo = ""
+        self._ativo_preparo = None
+        self._qtd_preparo = None
+        self.registros = {}
+        self._carregar_registro()
+
+    # -- registro / idempotência -------------------------------------------
+    def _carregar_registro(self):
+        if not self.registro_path or not os.path.isfile(self.registro_path):
+            return
+        try:
+            with open(self.registro_path, encoding="utf-8") as f:
+                for linha in f:
+                    try:
+                        d = json.loads(linha)
+                    except ValueError:
+                        continue
+                    if d.get("id_interno"):
+                        self.registros[d["id_interno"]] = d
+        except OSError:
+            pass
+
+    def _registrar(self, registro):
+        self.registros[registro["id_interno"]] = registro
+        if not self.registro_path:
+            return
+        os.makedirs(os.path.dirname(os.path.abspath(self.registro_path)),
+                    exist_ok=True)
+        with open(self.registro_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(registro, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    def _pausar(self, registro, motivo):
+        registro["status"] = "desconhecido"
+        registro["motivo"] = motivo
+        self.pausado_motivo = motivo
+        self._registrar(registro)
+        self.alerta(f"Profit boleta PAUSADO: {motivo}. Entradas pausadas, "
+                    "nada reenviado. Conferir a boleta no simulador.")
+        self.log(f"Profit boleta PAUSADO: {motivo}")
+        return registro
+
+    def retomar(self):
+        self.pausado_motivo = ""
+
+    # -- captura + conferência ---------------------------------------------
+    def _capturar_conferir(self, ativo, quantidade, preco, estrategia):
+        imagem = self.capturador()
+        motivos = []
+        if imagem.foreground_profit is not True:
+            motivos.append("Profit não está em primeiro plano (ou não "
+                           "confirmado): sem clique")
+        if imagem.capturada_em is None:
+            motivos.append("captura sem carimbo de tempo: frescor não provado")
+        elif self.relogio() - imagem.capturada_em > IDADE_MAX_CAPTURA_SEG:
+            motivos.append("captura velha (>500 ms): reconferir com captura "
+                           "fresca antes de clicar")
+        ok, motivos_calib, offset = verificar_calibracao(imagem, self.calib)
+        motivos += motivos_calib
+        x0, y0, x1, y1 = self.calib.painel_px(imagem.largura, imagem.altura)
+        recorte = imagem.recorte(x0 + offset[0], y0 + offset[1],
+                                 x1 + offset[0], y1 + offset[1])
+        leitura = self.leitor(recorte)
+        if not isinstance(leitura, LeituraBoleta):
+            leitura = leitura_de_texto(str(leitura))
+        motivos += conferir_pre_clique(
+            leitura, self.calib, ativo, quantidade, preco, estrategia,
+            self.max_contratos)
+        return imagem, leitura, offset, motivos
+
+    def conferir_simulador(self, ativo="WING27", quantidade=1):
+        """Para o portão de ligar: (ok, motivos) com captura fresca agora."""
+        _img, _leitura, _off, motivos = self._capturar_conferir(
+            ativo, quantidade, None, None)
+        return (not motivos), motivos
+
+    # -- envio --------------------------------------------------------------
+    def enviar(self, id_interno, ativo, lado, quantidade, tipo="mercado",
+               preco=None, estrategia=None, papel="entrada"):
+        """Um clique. Bloqueio levanta BoletaBloqueada sem clicar; resultado
+        desconhecido pausa e alerta, nunca reenvia."""
+        acao = f"{lado}_{tipo}"
+        if papel in ACOES_PROIBIDAS_V1 or acao in ACOES_PROIBIDAS_V1 \
+                or _norm(papel).replace(" ", "_") in ACOES_PROIBIDAS_V1:
+            raise BoletaBloqueada(
+                [f"ação '{papel}' proibida na v1 (Zerar/Inverter/Cancel/"
+                 "presets/SuperDOM nunca por coordenada)"])
+        existente = self.registros.get(id_interno)
+        if existente is not None and existente.get("status") != "intencao":
+            self.log(f"Profit boleta: intenção {id_interno} já existe "
+                     f"({existente.get('status')}); reenvio recusado")
+            return existente
+        if self.pausado_motivo:
+            raise BoletaBloqueada(
+                ["entradas pausadas: " + self.pausado_motivo])
+        registro = {"id_interno": id_interno, "papel": papel,
+                    "ativo": ativo, "lado": lado,
+                    "quantidade": int(quantidade), "tipo": tipo,
+                    "preco": preco, "status": "intencao",
+                    "ambiente": "simulador", "ts": self.relogio()}
+        # 1ª conferência + snapshot prévio da grade.
+        _img, leitura, _off, motivos = self._capturar_conferir(
+            ativo, quantidade, preco if tipo != "mercado" else None,
+            estrategia)
+        if motivos:
+            registro["status"] = "bloqueada"
+            registro["motivo"] = "; ".join(motivos)
+            self._registrar(registro)
+            raise BoletaBloqueada(motivos)
+        registro["snapshot_pre"] = leitura.ordens
+        registro["status"] = "pre_clique_conferido"
+        # Idempotência + snapshot persistidos ANTES do clique.
+        self._registrar(registro)
+        # Reconferência com captura fresca imediatamente antes do clique.
+        _img2, leitura2, offset, motivos2 = self._capturar_conferir(
+            ativo, quantidade, preco if tipo != "mercado" else None,
+            estrategia)
+        if motivos2:
+            registro["status"] = "bloqueada"
+            registro["motivo"] = "; ".join(motivos2)
+            self._registrar(registro)
+            raise BoletaBloqueada(motivos2)
+        ponto_nome = acao if acao in self.calib.pontos_rel else \
+            ("compra_mercado" if lado == "compra" else "venda_mercado")
+        x, y = self.calib.ponto_px(ponto_nome, offset)
+        clique_em = self.relogio()
+        registro["status"] = "clicando"
+        registro["clique_em"] = clique_em
+        registro["ponto"] = [x, y]
+        self._registrar(registro)
+        try:
+            self.clicador.clicar(x, y, f"{papel}:{acao}:{ativo}")
+        except Exception as e:      # um clique só, sem retry
+            return self._pausar(
+                registro, f"clique de {papel} falhou ({e}); resultado "
+                          "desconhecido, não repetir o clique")
+        registro["status"] = "clicado"
+        self._registrar(registro)
+        return self._conferir_pos(registro, leitura2.ordens, clique_em)
+
+    def _conferir_pos(self, registro, snapshot_pre, clique_em):
+        resultado = {"status": "desconhecido", "motivo": "sem captura pós"}
+        for tentativa in range(self.capturas_pos):
+            if tentativa:
+                self.espera(self.intervalo_pos_seg)
+            try:
+                imagem = self.capturador()
+                ok, _motivos, offset = verificar_calibracao(
+                    imagem, self.calib)
+                x0, y0, x1, y1 = self.calib.painel_px(
+                    imagem.largura, imagem.altura)
+                recorte = imagem.recorte(x0 + offset[0], y0 + offset[1],
+                                         x1 + offset[0], y1 + offset[1])
+                leitura = self.leitor(recorte)
+                if not isinstance(leitura, LeituraBoleta):
+                    leitura = leitura_de_texto(str(leitura))
+            except Exception as e:
+                resultado = {"status": "desconhecido",
+                             "motivo": f"captura pós-clique falhou: {e}"}
+                continue
+            if leitura.dialogo_inesperado:
+                resultado = {"status": "desconhecido",
+                             "motivo": "diálogo inesperado após o clique"}
+                break
+            if classificar_conta(leitura.texto_bruto
+                                 or leitura.conta_rotulo) == "real":
+                resultado = {"status": "desconhecido",
+                             "motivo": "conta real apareceu na boleta "
+                                       "após o clique"}
+                break
+            seg_dia = time.localtime(clique_em)
+            clique_seg = (seg_dia.tm_hour * 3600 + seg_dia.tm_min * 60
+                          + seg_dia.tm_sec)
+            resultado = classificar_pos_clique(
+                snapshot_pre, leitura, registro["ativo"], registro["lado"],
+                registro["quantidade"], clique_seg)
+            if resultado["status"] in STATUS_TERMINAIS:
+                break
+            if resultado["status"] == "trabalhando" \
+                    and tentativa == self.capturas_pos - 1:
+                break
+        registro["status"] = resultado["status"]
+        registro["executado"] = resultado.get("executado", 0)
+        registro["preco_medio"] = resultado.get("preco_medio")
+        registro["motivo"] = resultado.get("motivo", "")
+        if resultado["status"] == "desconhecido" \
+                or resultado["status"] == "parcial":
+            return self._pausar(
+                registro,
+                f"{registro['papel']} {registro['ativo']} pós-clique "
+                f"{resultado['status']}: {resultado.get('motivo', '')}")
+        if resultado["status"] in ("cancelada", "rejeitada", "expirada"):
+            self.alerta(f"Profit boleta: {registro['papel']} "
+                        f"{registro['ativo']} {resultado['status']} no "
+                        "simulador. Nada reenviado.")
+        self._registrar(registro)
+        return registro
+
+    # -- bracket: pernas separadas conferidas, sem clique em Cancel --------
+    def enviar_bracket(self, id_base, ativo, lado_saida, quantidade,
+                       preco_alvo, preco_stop, estrategia=None):
+        """Alvo (limit) e stop como ordens separadas, cada uma com pré/pós
+        conferência. Uma executada e a outra trabalhando: pausa e alerta,
+        NUNCA clica Cancel (proibido na v1); Josevan cancela no app."""
+        self._ativo_preparo = ativo
+        self._qtd_preparo = int(quantidade)
+        pernas = {}
+        for papel, preco in (("alvo", preco_alvo), ("stop", preco_stop)):
+            self._preparar_campo("preco", preco)
+            self._preparar_campo("quantidade", quantidade)
+            pernas[papel] = self.enviar(
+                f"{id_base}:{papel}", ativo, lado_saida, quantidade,
+                tipo="limit", preco=preco, estrategia=estrategia,
+                papel=papel)
+            if pernas[papel]["status"] == "desconhecido":
+                return pernas
+        return pernas
+
+    def _conferir_conta_calib(self, ativo):
+        """Foreground + captura fresca + âncoras + conta simulador exata +
+        ativo, sem exigir qtd/preço (preparo de campo do bracket)."""
+        imagem = self.capturador()
+        motivos = []
+        if imagem.foreground_profit is not True:
+            motivos.append("Profit não está em primeiro plano (ou não "
+                           "confirmado): sem clique")
+        if imagem.capturada_em is None or \
+                self.relogio() - imagem.capturada_em > IDADE_MAX_CAPTURA_SEG:
+            motivos.append("captura sem frescor provado (<500 ms)")
+        _ok, motivos_calib, offset = verificar_calibracao(imagem, self.calib)
+        motivos += motivos_calib
+        x0, y0, x1, y1 = self.calib.painel_px(imagem.largura, imagem.altura)
+        leitura = self.leitor(imagem.recorte(
+            x0 + offset[0], y0 + offset[1], x1 + offset[0], y1 + offset[1]))
+        if not isinstance(leitura, LeituraBoleta):
+            leitura = leitura_de_texto(str(leitura))
+        # qtd/preço ainda serão preparados: confere só conta/ativo/diálogo
+        # reusando o pré-clique com a qtd lida (ou 0 se ilegível, que bloqueia
+        # por divergência apenas se houver teto; conta real bloqueia sempre).
+        motivos += [m for m in conferir_pre_clique(
+            leitura, self.calib, ativo,
+            leitura.quantidade if leitura.quantidade is not None else 0)
+            if "quantidade" not in m and "teto" not in m]
+        if leitura.quantidade is None:
+            motivos.append("quantidade ilegível antes do preparo do bracket")
+        return offset, motivos
+
+    def _preparar_campo(self, campo, valor):
+        ponto = f"campo_{campo}"
+        if ponto not in self.calib.pontos_rel:
+            raise BoletaBloqueada(
+                [f"campo '{campo}' não calibrado: bracket não prepara "
+                 "preço/qtd às cegas"])
+        if not hasattr(self.clicador, "digitar"):
+            raise BoletaBloqueada(
+                ["clicador sem digitar(): bracket bloqueado"])
+        # Confere simulador antes de tocar em qualquer campo.
+        offset, motivos = self._conferir_conta_calib(
+            self._ativo_preparo or "WING27")
+        if motivos:
+            raise BoletaBloqueada(motivos)
+        x, y = self.calib.ponto_px(ponto, offset)
+        self.clicador.clicar(x, y, f"campo:{campo}")
+        self.clicador.digitar(str(valor))
+
+    def conferir_bracket(self, pernas):
+        """Estado do bracket a partir dos registros das pernas."""
+        estados = {p: r.get("status") for p, r in pernas.items()}
+        executadas = [p for p, s in estados.items() if s == "executada"]
+        trabalhando = [p for p, s in estados.items() if s == "trabalhando"]
+        if executadas and trabalhando:
+            motivo = (f"bracket: {executadas[0]} executada e "
+                      f"{trabalhando[0]} ainda trabalhando; cancelar a "
+                      "outra é manual no app (Cancel proibido na v1)")
+            self.pausado_motivo = motivo
+            self.alerta("Profit boleta PAUSADO: " + motivo)
+            return {"estado": "pausado_outra_trabalhando",
+                    "motivo": motivo, "pernas": estados}
+        if len(executadas) == 1 and all(
+                s in STATUS_TERMINAIS for s in estados.values()):
+            return {"estado": "fechado", "motivo": "", "pernas": estados}
+        if any(s == "desconhecido" for s in estados.values()):
+            return {"estado": "desconhecido", "motivo": "perna desconhecida",
+                    "pernas": estados}
+        return {"estado": "aberto", "motivo": "", "pernas": estados}
+
+    def enviar_intencao(self, intencao):
+        """Adaptador para profit_envio.IntencaoOrdemProfit (só simulador)."""
+        if getattr(intencao, "ambiente", "simulador") != "simulador":
+            raise BoletaBloqueada(
+                ["intenção fora do simulador: boleta bloqueia sem exceção"])
+        self._ativo_preparo = intencao.ativo
+        self._qtd_preparo = int(intencao.quantidade)
+        entrada = self.enviar(
+            intencao.id_interno, intencao.ativo, intencao.lado,
+            int(intencao.quantidade), tipo="mercado", papel="entrada")
+        resultado = {"entrada": entrada}
+        if entrada.get("status") == "executada":
+            lado_saida = "venda" if intencao.lado == "compra" else "compra"
+            pernas = self.enviar_bracket(
+                intencao.id_interno, intencao.ativo, lado_saida,
+                int(entrada.get("executado") or intencao.quantidade),
+                float(intencao.alvo), float(intencao.stop))
+            resultado["bracket"] = pernas
+            resultado["bracket_estado"] = self.conferir_bracket(pernas)
+        return resultado
+
+
+def novo_id_interno():
+    return uuid.uuid4().hex
+
+
+# --------------------------------------------------------------------------
+# Capturador/clicador reais (Windows, sessão do usuário). Não usados em
+# teste. Sem janela do Profit em primeiro plano, recusam.
+# --------------------------------------------------------------------------
+class CapturadorProfitWin32:
+    """PrintWindow da janela do ProfitPRO, sem mouse/foco. Requer pywin32
+    e Pillow do .venv. Só lê pixels; nunca clica."""
+
+    def __call__(self):
+        import win32gui
+        import win32ui
+        from PIL import Image as PILImage
+
+        alvo = []
+        def enum(hwnd, _extra):
+            titulo = win32gui.GetWindowText(hwnd)
+            if "ProfitPro" in titulo or "Profit" in titulo:
+                rect = win32gui.GetWindowRect(hwnd)
+                if rect[2] - rect[0] > 400 and rect[3] - rect[1] > 300:
+                    alvo.append((hwnd, titulo, rect))
+        win32gui.EnumWindows(enum, None)
+        if not alvo:
+            raise BoletaBloqueada(["janela do Profit não encontrada"])
+        hwnd, _titulo, (x0, y0, x1, y1) = alvo[0]
+        larg, alt = x1 - x0, y1 - y0
+        dc = win32gui.GetWindowDC(hwnd)
+        mdc = win32ui.CreateDCFromHandle(dc)
+        compativel = mdc.CreateCompatibleDC()
+        bitmap = win32ui.CreateBitmap()
+        bitmap.CreateCompatibleBitmap(mdc, larg, alt)
+        compativel.SelectObject(bitmap)
+        import ctypes
+        ok = ctypes.windll.user32.PrintWindow(hwnd, compativel.GetSafeHdc(), 2)
+        if not ok:
+            raise BoletaBloqueada(["PrintWindow do Profit falhou"])
+        info = bitmap.GetInfo()
+        dados = bitmap.GetBitmapBits(True)
+        imagem_pil = PILImage.frombuffer(
+            "RGB", (info["bmWidth"], info["bmHeight"]), dados, "raw",
+            "BGRX", 0, 1)
+        foreground = win32gui.GetForegroundWindow() == hwnd
+        return Imagem(imagem_pil.width, imagem_pil.height,
+                      imagem_pil.tobytes(), capturada_em=time.time(),
+                      foreground_profit=foreground)
+
+
+class ClicadorWin32:
+    """Um clique físico por chamada, sem retry. Recusa se o Profit não
+    estiver em primeiro plano. Coordenadas vêm da calibração ancorada."""
+
+    def clicar(self, x, y, rotulo=""):
+        import ctypes
+        import win32gui
+        titulo = win32gui.GetWindowText(win32gui.GetForegroundWindow())
+        if "Profit" not in titulo:
+            raise BoletaBloqueada(
+                [f"foreground não é o Profit ('{titulo[:40]}'): sem clique"])
+        ctypes.windll.user32.SetCursorPos(int(x), int(y))
+        ctypes.windll.user32.mouse_event(0x0002, 0, 0, 0, 0)   # LEFTDOWN
+        ctypes.windll.user32.mouse_event(0x0004, 0, 0, 0, 0)   # LEFTUP
+
+    def digitar(self, texto):
+        import ctypes
+        for ch in str(texto):
+            vk = ctypes.windll.user32.VkKeyScanW(ord(ch)) & 0xFF
+            ctypes.windll.user32.keybd_event(vk, 0, 0, 0)
+            ctypes.windll.user32.keybd_event(vk, 0, 2, 0)

@@ -67,7 +67,11 @@ def config_padrao_profit():
     """Config editavel do Profit. Segredo so cifrado (*_enc), vazio."""
     return {
         "habilitado": False,
+        # "profitdll" (real/simulador via DLL) ou "boleta_simulador"
+        # (coordenada+imagem, SOMENTE simulador, ver profit_boleta.py).
         "rota": "profitdll",
+        "boleta_calibracao_path": "",
+        "boleta_registro_path": "",
         "ambiente": "simulador",
         "dll_path": "",
         "broker_id": 0,
@@ -112,6 +116,9 @@ def normalizar_config_profit(cfg):
         envio["roteamento_confirmado"] = True
     envio["ambiente"] = ("real" if str(envio.get("ambiente")).lower()
                          == "real" else "simulador")
+    envio["rota"] = ("boleta_simulador"
+                     if str(envio.get("rota")).lower() == "boleta_simulador"
+                     else "profitdll")
     return envio
 
 
@@ -133,8 +140,16 @@ def _plano_b3_da_config(cfg, plano_b3=None):
     return dict((conta or {}).get("plano_trading") or {})
 
 
-def portoes_ligar_profit(cfg, plano_b3=None, dll_existe=None):
-    """Portoes para LIGAR o botao Profit. Lista de dicts nome/ok/motivo."""
+def portoes_ligar_profit(cfg, plano_b3=None, dll_existe=None,
+                         boleta_estado=None):
+    """Portoes para LIGAR o botao Profit. Lista de dicts nome/ok/motivo.
+
+    Rota boleta_simulador: DLL/licença/roteamento não se aplicam, mas o
+    botão só liga com simulador conferido POR IMAGEM agora (boleta_estado
+    de profit_boleta.ExecutorBoletaSimulador.conferir_simulador), estação
+    ativa, margens/risco B3 não zerados e prova registrada. Ambiente real
+    na rota boleta nunca liga, sem exceção. Rota DLL: portões intactos.
+    """
     envio = normalizar_config_profit(cfg)
     plano = _plano_b3_da_config(cfg, plano_b3)
     caminho = str(envio.get("dll_path") or "").strip()
@@ -196,6 +211,31 @@ def portoes_ligar_profit(cfg, plano_b3=None, dll_existe=None):
         return {"nome": nome, "ok": not faltas,
                 "motivo": ok_texto if not faltas else "; ".join(faltas)}
 
+    if envio.get("rota") == "boleta_simulador":
+        faltas_sim = []
+        if envio.get("ambiente") != "simulador":
+            faltas_sim.append(
+                "rota boleta é só simulador: ambiente real bloqueia "
+                "sempre, sem exceção por config")
+        estado = boleta_estado or {}
+        if isinstance(estado, bool):
+            estado = {"ok": estado, "motivos": []}
+        if not estado.get("ok"):
+            motivos = estado.get("motivos") or [
+                "simulador não conferido por imagem agora (captura "
+                "fresca da boleta ancorada com rótulo exato)"]
+            faltas_sim += list(motivos)
+        return [
+            _portao("simulador conferido por imagem", faltas_sim,
+                    "boleta ancorada em Simulador conferida por imagem"),
+            _portao("conta B3 com margens e risco", faltas_risco,
+                    "margem, risco, drawdown e máximo WIN configurados"),
+            _portao("prova em simulador registrada", faltas_prova,
+                    "ciclo completo em simulador registrado"),
+            _portao("estação Profit ativa na conta B3", faltas_est,
+                    "estação Profit ativa vinculada a conta B3"),
+        ]
+
     return [
         _portao("DLL presente e licença válida", faltas_dll,
                 "DLL presente e licença confirmada"),
@@ -210,16 +250,19 @@ def portoes_ligar_profit(cfg, plano_b3=None, dll_existe=None):
     ]
 
 
-def faltando_para_ligar(cfg, plano_b3=None, dll_existe=None):
+def faltando_para_ligar(cfg, plano_b3=None, dll_existe=None,
+                        boleta_estado=None):
     return [f"{p['nome']}: {p['motivo']}"
-            for p in portoes_ligar_profit(cfg, plano_b3, dll_existe)
+            for p in portoes_ligar_profit(cfg, plano_b3, dll_existe,
+                                          boleta_estado)
             if not p["ok"]]
 
 
-def tentar_ligar_profit(cfg, plano_b3=None, dll_existe=None):
+def tentar_ligar_profit(cfg, plano_b3=None, dll_existe=None,
+                        boleta_estado=None):
     """Botao Profit: liga so com todos os portoes. (ok, faltas, cfg)."""
     novo = copy.deepcopy(cfg or {})
-    faltas = faltando_para_ligar(novo, plano_b3, dll_existe)
+    faltas = faltando_para_ligar(novo, plano_b3, dll_existe, boleta_estado)
     envio = normalizar_config_profit(novo)
     envio["habilitado"] = not faltas
     novo["profit_envio"] = envio
@@ -240,10 +283,11 @@ def desligar_profit(cfg):
     return novo
 
 
-def botao_profit_ligado(cfg, plano_b3=None, dll_existe=None):
+def botao_profit_ligado(cfg, plano_b3=None, dll_existe=None,
+                        boleta_estado=None):
     """Estado EFETIVO: config ligada com portao faltando = desligado."""
     envio = normalizar_config_profit(cfg)
-    faltas = faltando_para_ligar(cfg, plano_b3, dll_existe)
+    faltas = faltando_para_ligar(cfg, plano_b3, dll_existe, boleta_estado)
     if not envio.get("habilitado"):
         return False, faltas
     return (not faltas), faltas
@@ -257,18 +301,21 @@ def botao_tradovate_ligado(cfg):
     return bool(((cfg or {}).get("tradovate") or {}).get("auto_ativo"))
 
 
-def portoes_de_envio(cfg, plano_b3=None):
+def portoes_de_envio(cfg, plano_b3=None, boleta_estado=None):
     """Compatibilidade: lista (nome, ok, motivo), chave geral + portoes."""
     envio = normalizar_config_profit(cfg)
     portoes = [("chave geral", bool(envio.get("habilitado")),
                 "botao de envio automático do Profit desligado")]
     portoes += [(p["nome"], p["ok"], p["motivo"])
-                for p in portoes_ligar_profit(cfg, plano_b3)]
+                for p in portoes_ligar_profit(cfg, plano_b3,
+                                              boleta_estado=boleta_estado)]
     return portoes
 
 
-def pode_enviar_profit(cfg, plano_b3=None, dll_existe=None):
-    ligado, faltas = botao_profit_ligado(cfg, plano_b3, dll_existe)
+def pode_enviar_profit(cfg, plano_b3=None, dll_existe=None,
+                       boleta_estado=None):
+    ligado, faltas = botao_profit_ligado(cfg, plano_b3, dll_existe,
+                                         boleta_estado)
     if not normalizar_config_profit(cfg).get("habilitado"):
         faltas = ["botao de envio automático do Profit desligado"] + faltas
     return ligado, faltas
@@ -459,6 +506,11 @@ def validar_intencao(cfg, intencao):
             "(ex. WING27); agregador não roteia")
     elif not ativo.startswith(("WIN", "WDO", "IND", "DOL")):
         erros.append(f"ativo {ativo} fora do escopo B3 configurado")
+    if envio.get("rota") == "boleta_simulador" and (
+            intencao.ambiente != "simulador"
+            or envio.get("ambiente") != "simulador"):
+        erros.append("rota boleta é só simulador: ambiente real "
+                     "bloqueia sempre, sem exceção")
     if intencao.ambiente != envio.get("ambiente"):
         erros.append(
             f"ambiente divergente: intencao {intencao.ambiente}, "
@@ -1063,7 +1115,31 @@ class _IntencaoQtd:
 
 
 def enviar_ordem_profit(cfg, plano_b3, intencao, transporte=None,
-                        registro_path=None, log=None, dll_existe=None):
+                        registro_path=None, log=None, dll_existe=None,
+                        executor_boleta=None, boleta_estado=None):
+    envio = normalizar_config_profit(cfg)
+    if envio.get("rota") == "boleta_simulador":
+        # Rota alternativa à DLL, somente simulador. O executor reconfere
+        # a boleta por imagem imediatamente antes do único clique.
+        if executor_boleta is None:
+            raise EnvioProfitDesligado(
+                "Rota boleta sem executor configurado (calibração, "
+                "capturador, leitor OCR e clicador injetáveis): nenhum "
+                "clique sem conferência por imagem.")
+        if boleta_estado is None:
+            ok, motivos = executor_boleta.conferir_simulador(
+                intencao.ativo, int(intencao.quantidade))
+            boleta_estado = {"ok": ok, "motivos": motivos}
+        ligado, faltas = pode_enviar_profit(
+            cfg, plano_b3, dll_existe, boleta_estado)
+        if not ligado:
+            raise EnvioProfitDesligado(
+                "Envio Profit bloqueado: " + "; ".join(faltas))
+        erros = validar_intencao(cfg, intencao)
+        if erros:
+            raise EnvioProfitBloqueado(
+                "Intenção Profit recusada: " + "; ".join(erros))
+        return executor_boleta.enviar_intencao(intencao)
     ligado, faltas = pode_enviar_profit(cfg, plano_b3, dll_existe)
     if not ligado:
         raise EnvioProfitDesligado(
