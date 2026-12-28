@@ -4194,6 +4194,50 @@ def avaliar_tamanho_do_stop(entry, stop, asset_symbol, faixa=None, plano=None):
     return True, ticks, None
 
 
+def ajustar_stop_ao_piso_da_faixa(acao, entry, stop, asset_symbol,
+                                  faixa=None, plano=None):
+    """Stop abaixo do piso da faixa e AFASTADO para o piso, nao descartado.
+
+    28/12/2026, Profit armado: BUY WING27 72% com stop de 38-40 ticks
+    morreu no piso WIN de 50 ticks (250 pontos), mesmo com a faixa dita
+    no prompt. Descartar desperdica o ciclo e o gatilho; afastar o stop
+    para exatamente o piso mantem o cenario, e o dimensionamento que
+    vem depois recalcula contratos pelo risco novo — nunca acima do
+    risco configurado, porque risco por contrato maior so reduz o lote.
+    Stop ACIMA do teto nao e ajustado: encurtar stop tecnico para caber
+    inventaria invalidacao que a estrutura nao deu, esse continua
+    descartado pelo validador. Funcao PURA.
+    """
+    faixa = faixa_de_stop_efetiva(asset_symbol, faixa=faixa, plano=plano)
+    if not faixa or acao not in ("BUY", "SELL"):
+        return {"ajustado": False}
+    try:
+        entry = float(entry); stop = float(stop)
+    except (TypeError, ValueError):
+        return {"ajustado": False}
+    tick = tick_do_ativo(asset_symbol)
+    if not tick or entry <= 0 or stop <= 0 or entry == stop:
+        return {"ajustado": False}
+    # Stop do lado errado da entrada nao e stop curto, e erro de leitura.
+    if (acao == "BUY" and stop > entry) or (acao == "SELL" and stop < entry):
+        return {"ajustado": False}
+    ticks = round(abs(entry - stop) / tick, 1)
+    minimo = int(faixa[0])
+    if ticks >= minimo:
+        return {"ajustado": False, "ticks": ticks}
+    distancia = minimo * tick
+    novo_stop = entry - distancia if acao == "BUY" else entry + distancia
+    return {
+        "ajustado": True, "stop": novo_stop,
+        "ticks_antes": ticks, "ticks_depois": minimo,
+        "motivo": (f"📐 stop {acao} {str(asset_symbol).upper()} ajustado ao "
+                   f"piso da faixa: {ticks:g} -> {minimo} ticks "
+                   f"({ticks * tick:g} -> {distancia:g} pontos), stop "
+                   f"{stop:g} -> {novo_stop:g}. Dimensionamento recalcula "
+                   "pelo risco novo, sem passar do risco configurado."),
+    }
+
+
 def faixa_de_stop_dinamica(asset_symbol, atr_por_ativo=None, negocios_por_ativo=None, agora=None,
                            atr_por_ativo_tf=None, timeframe_segundos=None):
     """Faixa (mín, máx) em ticks adaptada à volatilidade real do dia quando disponível.
@@ -4315,7 +4359,14 @@ def _instrucao_de_escala_do_stop(asset_symbol, faixa=None, plano=None):
             f"atras de um topo/fundo macro alem de {maximo * tick:g} pontos. Se a "
             "estrutura que você encontrou EXIGE um stop fora dessa faixa, "
             "então este não é um setup intradiário: retorne HOLD em vez de "
-            "espremer o stop ou esticar o alvo para caber.\n")
+            "espremer o stop ou esticar o alvo para caber. "
+            f"EXEMPLO NESTE CONTRATO: stop mínimo = {minimo} ticks = "
+            f"{minimo * tick:g} pontos de distância da entrada (compra: stop "
+            f"pelo menos {minimo * tick:g} pontos ABAIXO da entrada; venda: "
+            f"pelo menos {minimo * tick:g} pontos ACIMA). Um stop a "
+            f"{round(minimo * 0.76)} ticks ({round(minimo * 0.76) * tick:g} "
+            "pontos) é INVÁLIDO neste contrato e será afastado para o piso "
+            "antes de dimensionar — proponha já na distância certa.\n")
 
 
 def avaliar_distancia_da_entrada(entry, stop, preco, max_r=MAX_DISTANCIA_ENTRADA_R):
@@ -27723,7 +27774,26 @@ class SmcQuantApp(ctk.CTk):
         baldes = getattr(self, "_negocios_por_ativo", None) or {}
         balde = baldes.get(chave)
         if not balde:
-            return
+            # Sem fita (Profit/WIN nao tem Time & Sales no CDP): o ATR
+            # nasce das LEITURAS da estacao gravadas por ciclo
+            # (preco-ciclo), nunca do ATR de outro ativo. 28/12: o ciclo
+            # Profit exibia ATR do MES porque so o ativo da fita media.
+            balde = []
+            for _p in (self._pontos_preco_ciclo_para_atr(chave)
+                       if _atr_persist is not None else []):
+                try:
+                    _preco_p = float(_p.get("preco_atual") or _p.get("preco"))
+                    _ts_p = _p.get("ts")
+                    if isinstance(_ts_p, str):
+                        _ts_p = datetime.datetime.fromisoformat(_ts_p).timestamp()
+                    _ts_p = float(_ts_p)
+                except (TypeError, ValueError, AttributeError):
+                    continue
+                if _preco_p > 0 and _ts_p > 0:
+                    balde.append({"preco": _preco_p, "tamanho": 0.0,
+                                  "ts": _ts_p})
+            if not balde:
+                return
         tick = tick_do_ativo(ativo or "")
         if not tick:
             return
@@ -33520,10 +33590,23 @@ class SmcQuantApp(ctk.CTk):
                         # diferentes desde que ele abriu quatro janelas.
                         # Ver `_medir_atr_em_observacao`.
                         try:
+                            _ativo_fita = (self._ativo_da_fita()
+                                           or getattr(self, "_ultimo_ativo_lido", None))
                             self._medir_atr_em_observacao(
-                                self._ativo_da_fita()
-                                or getattr(self, "_ultimo_ativo_lido", None),
-                                tempos_segundos=_tf_segundos)
+                                _ativo_fita, tempos_segundos=_tf_segundos)
+                            # Estacao sem fita (Profit/WIN): mede o ATR do
+                            # ativo DELA, das leituras dela, no timeframe
+                            # do gatilho. ATR do MES nao serve para o WIN.
+                            _ctx_atr = contexto_ciclo_atual()
+                            _ativo_est = (
+                                (_ctx_atr.ativo_esperado if _ctx_atr else None)
+                                or est.get("ultimo_ativo"))
+                            if (_ativo_est and (raiz_do_contrato(_ativo_est)
+                                                or str(_ativo_est).upper())
+                                    != (raiz_do_contrato(_ativo_fita or "")
+                                        or str(_ativo_fita or "").upper())):
+                                self._medir_atr_em_observacao(
+                                    _ativo_est, tempos_segundos=_tf_segundos)
                         except Exception:
                             pass
 
@@ -34859,6 +34942,18 @@ class SmcQuantApp(ctk.CTk):
                                         if _res_fr.get("ajustado"):
                                             sinal["entry_price"] = _res_fr["entry"]
                                             self.log(_res_fr["motivo"])
+                                # PISO DA FAIXA: stop curto demais e afastado
+                                # para o piso do ativo ANTES do validador e do
+                                # dimensionamento (28/12: BUY WING27 72% com
+                                # stop de 38 ticks descartado no piso de 50).
+                                if acao in ("BUY", "SELL"):
+                                    _res_piso = ajustar_stop_ao_piso_da_faixa(
+                                        acao, _ep_bruto, _sl_bruto, ativo,
+                                        faixa=_fx_at)
+                                    if _res_piso.get("ajustado"):
+                                        sinal["stop_loss"] = _res_piso["stop"]
+                                        _sl_bruto = _res_piso["stop"]
+                                        self.log(_res_piso["motivo"])
                             except Exception:
                                 pass
 
