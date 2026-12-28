@@ -74,7 +74,7 @@ def config_padrao_profit():
         "boleta_calibracao_real_path": "",
         "boleta_calibracao_path": "",  # legado, só do ambiente gravado
         "boleta_estrategia": "prova smc 100",
-        "boleta_gain_ticks": 100,
+        "boleta_gain_ticks": 200,
         "boleta_loss_ticks": 100,
         "boleta_stop_offset_ticks": 30,
         "boleta_registro_path": "",

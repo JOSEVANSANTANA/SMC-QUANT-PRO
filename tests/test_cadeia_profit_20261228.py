@@ -227,5 +227,47 @@ class TestEnsaioBoletaPreparada(unittest.TestCase):
         self.assertEqual(cenario.cliques, [])
 
 
+class TestEspelhoOcoJosevan(unittest.TestCase):
+    """28/12 18h09: Josevan ajustou a prova smc 100 para gain 200 /
+    loss 100 / offset 30 e o espelho na config tem de acompanhar."""
+
+    def test_espelho_josevan_gain200_loss100(self):
+        padrao = pe.config_padrao_profit()
+        self.assertEqual(padrao["boleta_estrategia"], "prova smc 100")
+        self.assertEqual(padrao["boleta_gain_ticks"], 200)
+        self.assertEqual(padrao["boleta_loss_ticks"], 100)
+        self.assertEqual(padrao["boleta_stop_offset_ticks"], 30)
+        cfg = cfg_boleta(gain=200, loss=100)
+        cfg["profit_envio"]["boleta_stop_offset_ticks"] = 30
+        geo = pe.geometria_efetiva_boleta(
+            cfg, "BUY", 169500, 169250, 170000, "WING27")
+        self.assertEqual(geo["rr_efetivo"], 2.0)
+        self.assertEqual(geo["stop"], 169000)   # loss 100 ticks
+        self.assertEqual(geo["alvo"], 170500)   # gain 200 ticks
+        intencao = pe.IntencaoOrdemProfit(
+            conta_id="conta_b3_profit", ativo="WING27", lado="compra",
+            quantidade=3, entry=169500, stop=geo["stop"],
+            alvo=geo["alvo"], ambiente="real")
+        erros = pe.validar_intencao(cfg, intencao, rr_minimo=2.0)
+        self.assertEqual(erros, [])
+
+    def test_dimensiona_3_contratos_risco_300_dentro_de_400(self):
+        # Plano B3 dele: margem R$10.000, risco 4% = R$400, teto 3.
+        # Loss 100 ticks = 500 pontos x R$0,20 = R$100 por contrato.
+        from harness import carregar
+        ns = carregar(
+            ["VALOR_POR_PONTO", "VALOR_POR_PONTO_PADRAO", "TICK_MINIMO",
+             "MIN_TICKS_STOP_PADRAO", "valor_por_ponto_do_ativo",
+             "tick_do_ativo", "calcular_contratos"])
+        r = ns["calcular_contratos"](
+            169500, 169000, "WING27", PLANO_B3["margem"],
+            PLANO_B3["risco_pct"], PLANO_B3["drawdown_maximo"],
+            max_contratos=PLANO_B3["max_contratos"], min_ticks_stop=50)
+        self.assertEqual(r["contratos"], 3, r)
+        self.assertEqual(r["risco_por_contrato"], 100.0, r)
+        self.assertEqual(r["risco_real_usd"], 300.0, r)
+        self.assertLessEqual(r["risco_real_usd"], 400.0, r)
+
+
 if __name__ == "__main__":
     unittest.main()
