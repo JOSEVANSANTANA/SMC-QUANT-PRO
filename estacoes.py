@@ -118,6 +118,74 @@ def _final_conta(conta):
     final = re.sub(r"\D", "", str(final or ""))
     return final or None
 
+def final_conta(conta):
+    """Final de conta de plataforma gravado (identidade), ou None."""
+    return _final_conta(conta)
+
+
+def definir_final_conta(cfg, conta_id, final):
+    """Grava/limpa o final de conta ONDE O GATE LE.
+
+    28/12 22h56 (print do Josevan): o aviso de final duplicado
+    (000030 nas duas estacoes Tradovate) era so texto, sem campo
+    para corrigir nem opcao de limpar: identificacao travada.
+    Agora o campo da aba Plataformas chama isto: grava nos DOIS
+    lugares que _final_conta le (identidade_tela.final_conta e
+    plano_trading.conta_plataforma_final), vazio limpa os dois, e
+    devolve a config migrada, com conflito_identidade recalculado:
+    corrigiu o final, o conflito some; limpou, some tambem.
+    """
+    texto = str(final or "").strip()
+    digitos = re.sub(r"\D", "", texto)
+    if texto and digitos != texto.replace(" ", ""):
+        return cfg, False, ("final de conta recusado: digite so os "
+                            "digitos do final, ex. 000030, ou deixe "
+                            "vazio para limpar")
+    if digitos and not (3 <= len(digitos) <= 12):
+        return cfg, False, ("final de conta recusado: entre 3 e 12 "
+                            "digitos, ou vazio para limpar")
+    novo = migrar_config(cfg)
+    conta = next((c for c in novo["contas"]
+                  if c.get("id") == conta_id), None)
+    if conta is None:
+        return cfg, False, "conta inexistente; final nao gravado"
+    ident = dict(conta.get("identidade_tela") or {})
+    ident["final_conta"] = digitos or None
+    conta["identidade_tela"] = ident
+    plano = dict(conta.get("plano_trading") or {})
+    plano["conta_plataforma_final"] = digitos or None
+    conta["plano_trading"] = plano
+    novo = migrar_config(novo)
+    if digitos:
+        return novo, True, (f"final de conta {digitos} gravado em "
+                            f"{conta.get('nome')}; vale do proximo ciclo")
+    return novo, True, (f"final de conta limpo em {conta.get('nome')}; "
+                        "identidade nao configurada ate gravar outro")
+
+
+def limpar_vinculo_estacao(cfg, estacao_id, pendencias=0):
+    """Desseleciona a conta da estacao (sem vinculo), sem reamarra.
+
+    A migracao NAO pode re-vincular sozinha na primeira conta da
+    plataforma: vinculo_limpo marca a escolha de Josevan, a estacao
+    fica inativa nomeando o motivo ate ele escolher outra conta.
+    """
+    if pendencias:
+        return cfg, False, ("limpar vinculo bloqueado: ha sugestao/"
+                            "posicao/ordem pendente nesta estacao")
+    novo = migrar_config(cfg)
+    estacao = next((e for e in novo["estacoes"]
+                    if e.get("id") == estacao_id), None)
+    if estacao is None:
+        return cfg, False, "estacao inexistente"
+    estacao["conta_id"] = None
+    estacao["vinculo_limpo"] = True
+    estacao["ativa"] = False
+    novo = migrar_config(novo)
+    return novo, True, ("vinculo limpo; estacao inativa ate escolher "
+                        "uma conta na aba Plataformas")
+
+
 def conta_b3_padrao(sessao_global=None):
     """Conta B3 editável, segura: sem capital/risco, somente análise."""
     plano = {
@@ -200,7 +268,12 @@ def normalizar_estacao(estacao, contas_por_id, existentes=(),
     e.setdefault("ativa", True)
     conta = contas_por_id.get(e.get("conta_id"))
     e["vinculo_valido"] = bool(conta) and conta.get("plataforma") == plataforma
-    if not e["vinculo_valido"]:
+    if e.get("vinculo_limpo") and not e.get("conta_id"):
+        # Escolha de Josevan (desselecionar): nunca reamarra sozinho.
+        e["ativa"] = False
+        e["motivo_inativa"] = ("vinculo limpo por Josevan; escolha uma "
+                               "conta na aba Plataformas")
+    elif not e["vinculo_valido"]:
         e["ativa"] = False
         e["motivo_inativa"] = (
             "conta inexistente ou de outra plataforma; vínculo recusado")
@@ -287,7 +360,9 @@ def migrar_config(cfg):
         _plat = bruta.get("plataforma") or detectar_plataforma(
             bruta.get("titulo_janela"))
         _conta_bruta = por_id.get(bruta.get("conta_id"))
-        if _conta_bruta is None or _conta_bruta.get("plataforma") != _plat:
+        if bruta.get("vinculo_limpo") and not bruta.get("conta_id"):
+            pass  # desselecionado por Josevan: nao reamarra
+        elif _conta_bruta is None or _conta_bruta.get("plataforma") != _plat:
             _certa = next((c["id"] for c in contas
                            if c.get("plataforma") == _plat), None)
             if _certa:
@@ -625,7 +700,9 @@ def trocar_conta_estacao(cfg, estacao_id, nova_conta_id, pendencias=0):
     if not ok:
         return cfg, False, motivo
     estacao["conta_id"] = nova_conta_id
+    estacao.pop("vinculo_limpo", None)
     estacao["vinculo_valido"] = True
+    novo = migrar_config(novo)
     return novo, True, "vínculo trocado; vale do próximo ciclo"
 
 

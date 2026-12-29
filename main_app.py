@@ -17764,6 +17764,59 @@ class SmcQuantApp(ctk.CTk):
                          name="profit-envio").start()
         return True
 
+    def _salvar_final_conta_ui(self, conta_id, texto):
+        """Campo editavel do final de conta (aba Plataformas).
+
+        28/12 22h56: o aviso de final duplicado era so texto, sem
+        opcao de corrigir ou limpar. Salva onde o gate le (contas +
+        estacoes migradas) e recarrega a tela: corrigiu, o conflito
+        some na hora; limpou, some tambem.
+        """
+        if _estacoes is None:
+            return
+        novo, ok, motivo = _estacoes.definir_final_conta(
+            carregar_config(), conta_id, texto)
+        if ok:
+            salvar_config({"contas": novo["contas"],
+                           "estacoes": novo["estacoes"]})
+        self.log(("🧭 " if ok else "🚫 ") + motivo)
+        self._recarregar_estacoes_ui()
+        self._recarregar_contas_ui()
+
+    def _linha_final_conta_ui(self, master, conta):
+        """Entry + Salvar/Limpar do final de conta de UMA conta."""
+        linha = ctk.CTkFrame(master, fg_color="transparent")
+        linha.pack(anchor="w", padx=8, pady=2)
+        ctk.CTkLabel(linha, text="Final da conta na plataforma:",
+                     anchor="w").pack(side="left")
+        var = tk.StringVar(
+            value=(_estacoes.final_conta(conta) or "")
+            if _estacoes is not None else "")
+        ctk.CTkEntry(linha, textvariable=var, width=110).pack(
+            side="left", padx=4)
+        ctk.CTkButton(
+            linha, text="Salvar final", width=110,
+            command=lambda cid=conta.get("id"), v=var:
+                self._salvar_final_conta_ui(cid, v.get())).pack(
+                    side="left", padx=2)
+        ctk.CTkButton(
+            linha, text="Limpar final", width=110,
+            command=lambda cid=conta.get("id"):
+                self._salvar_final_conta_ui(cid, "")).pack(
+                    side="left", padx=2)
+        return linha
+
+    def _recarregar_contas_ui(self):
+        master = getattr(self, "_master_contas_multi", None)
+        frame = getattr(self, "_frame_contas_multi", None)
+        if master is None or frame is None:
+            return
+        try:
+            frame.destroy()
+        except Exception:
+            pass
+        self._montar_tab_contas_multi(master, embutido=True)
+
     def _recarregar_estacoes_ui(self):
         frame = getattr(self, "_frame_estacoes", None)
         if frame is None or _estacoes is None:
@@ -17777,11 +17830,13 @@ class SmcQuantApp(ctk.CTk):
             linha.pack(fill="x", padx=10, pady=6)
             compativeis = [c for c in contas
                            if c.get("plataforma") == est.get("plataforma")]
+            SEM_VINCULO = "(sem vínculo — limpar)"
             nomes = [f"{c.get('nome')} ({c.get('moeda')})"
-                     for c in compativeis] or ["sem conta compatível"]
+                     for c in compativeis] + [SEM_VINCULO]
             atual = next((f"{c.get('nome')} ({c.get('moeda')})"
                           for c in compativeis
-                          if c.get("id") == est.get("conta_id")), nomes[0])
+                          if c.get("id") == est.get("conta_id")),
+                         SEM_VINCULO)
             ctk.CTkLabel(linha, wraplength=700, justify="left", text=(
                 f"🪟 {est.get('titulo_janela')}  →  🏦 {atual}\n"
                 f"Esta janela opera SÓ nesta conta. Plataforma: "
@@ -17793,23 +17848,44 @@ class SmcQuantApp(ctk.CTk):
                    if est.get("conflito_identidade") else ""))).pack(
                     anchor="w", padx=8, pady=4)
             var_conta = tk.StringVar(value=atual)
-            def _trocar(rotulo, est=est, compativeis=compativeis):
-                conta = next((c for c in compativeis
-                              if f"{c.get('nome')} ({c.get('moeda')})" == rotulo), None)
-                if not conta:
-                    return
+            def _trocar(rotulo, est=est, compativeis=compativeis,
+                        sem_vinculo=SEM_VINCULO):
                 pend = sum(1 for p in carregar_posicoes()
                            if p.get("estacao_id") == est.get("id")
                            and p.get("status") in ("ABERTA", "PENDENTE"))
-                novo, ok, motivo = _estacoes.trocar_conta_estacao(
-                    carregar_config(), est.get("id"), conta.get("id"),
-                    pendencias=pend)
+                if rotulo == sem_vinculo:
+                    novo, ok, motivo = _estacoes.limpar_vinculo_estacao(
+                        carregar_config(), est.get("id"),
+                        pendencias=pend)
+                else:
+                    conta = next(
+                        (c for c in compativeis
+                         if f"{c.get('nome')} ({c.get('moeda')})" == rotulo),
+                        None)
+                    if not conta:
+                        return
+                    novo, ok, motivo = _estacoes.trocar_conta_estacao(
+                        carregar_config(), est.get("id"), conta.get("id"),
+                        pendencias=pend)
                 if ok:
-                    salvar_config({"estacoes": novo["estacoes"]})
+                    salvar_config({"estacoes": novo["estacoes"],
+                                   "contas": novo["contas"]})
                 self.log(("🧭 " if ok else "🚫 ") + motivo)
                 self._recarregar_estacoes_ui()
+                self._recarregar_contas_ui()
             ctk.CTkOptionMenu(linha, variable=var_conta, values=nomes,
                               command=_trocar).pack(anchor="w", padx=8, pady=4)
+            _conta_vinculada = next(
+                (c for c in compativeis
+                 if c.get("id") == est.get("conta_id")), None)
+            if _conta_vinculada is not None:
+                self._linha_final_conta_ui(linha, _conta_vinculada)
+            elif est.get("vinculo_limpo"):
+                ctk.CTkLabel(
+                    linha, justify="left", wraplength=700,
+                    text=("Sem vínculo (desselecionado): estação "
+                          "inativa até escolher uma conta acima.")
+                    ).pack(anchor="w", padx=8, pady=2)
             var_ativa = tk.BooleanVar(value=bool(est.get("ativa")))
             def _ativar(est=est, var_ativa=var_ativa):
                 cfg2 = _estacoes.migrar_config(carregar_config())
@@ -17825,14 +17901,17 @@ class SmcQuantApp(ctk.CTk):
                             command=_ativar).pack(anchor="w", padx=8, pady=4)
 
     def _montar_tab_contas_multi(self, master, embutido=False):
-        """Resumo das contas (na aba Plataformas): só leitura.
+        """Resumo das contas (na aba Plataformas).
 
-        Editar risco é na aba Plano de Trading; aqui é o resumo para
-        enxergar o conjunto sem passear de aba.
+        Editar risco é na aba Plano de Trading; aqui o resumo do
+        conjunto e o final de conta editável de cada conta, que é a
+        identidade lida pelo gate (corrigir/limpar sem sair da aba).
         """
         if embutido:
+            self._master_contas_multi = master
             frame = ctk.CTkFrame(master, fg_color="transparent")
             frame.pack(fill="x")
+            self._frame_contas_multi = frame
         else:
             frame = ctk.CTkScrollableFrame(master)
             frame.pack(fill="both", expand=True)
@@ -17869,6 +17948,10 @@ class SmcQuantApp(ctk.CTk):
                           "simulador e estação ativa provados.")
             ctk.CTkLabel(frame, text=texto, wraplength=620,
                          justify="left").pack(anchor="w", padx=10, pady=8)
+            # Final de conta editavel POR CONTA aqui tambem: e a
+            # identidade que o gate le; vazio limpa, corrigir some
+            # com o aviso de duplicado nas estacoes acima.
+            self._linha_final_conta_ui(frame, conta)
 
     # ------------------------------------------------------------------
     # ABA 1: MOTOR / WHATSAPP / SETUP
