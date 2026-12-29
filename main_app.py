@@ -4366,8 +4366,13 @@ def faixa_de_stop_dinamica(asset_symbol, atr_por_ativo=None, negocios_por_ativo=
     if not tick or tick <= 0:
         return fixa
 
-    chave = chave_atr_do_ativo(asset_symbol, contrato_estacao)
     agora_ts = time.time() if agora is None else float(agora)
+    try:
+        chave = chave_atr_vigente(atr_por_ativo_tf, asset_symbol,
+                                  contrato_estacao, timeframe_segundos,
+                                  agora=agora_ts)
+    except NameError:      # funcao extraida isolada em teste
+        chave = chave_atr_do_ativo(asset_symbol, contrato_estacao)
     vol_pts = None
 
     if timeframe_segundos:
@@ -12601,6 +12606,36 @@ def chave_atr_do_ativo(ativo, contrato_estacao=None):
     if contrato_estacao:
         return re.sub(r"[^A-Z0-9]", "", str(contrato_estacao).upper())
     return raiz_do_contrato(ativo) or str(ativo or "").upper()
+
+
+# B3 nao tem fita: o ATR nasce so das leituras da estacao, por contrato.
+RAIZES_ATR_SO_DA_ESTACAO = ("WIN", "WDO", "IND", "DOL")
+
+
+def chave_atr_vigente(atr_por_ativo_tf, ativo, contrato_estacao=None,
+                      timeframe_segundos=None, agora=None):
+    """Chave sob a qual o ATR deste contrato foi MEDIDO. FUNCAO PURA.
+
+    29/12: a fita da Tradovate grava o ATR na raiz (MES) e o gate
+    procurava o contrato da estacao (MESH7): nunca achava, e todo BUY
+    saia como SEM ATR FRESCO. Vale o contrato completo quando ele tem
+    registro fresco (janela sem fita); senao a raiz da fita. WIN/WDO
+    nunca herdam a raiz.
+    """
+    completa = chave_atr_do_ativo(ativo, contrato_estacao)
+    raiz = raiz_do_contrato(contrato_estacao or ativo)
+    if not contrato_estacao or not raiz or raiz in RAIZES_ATR_SO_DA_ESTACAO:
+        return completa
+    if not timeframe_segundos:
+        return raiz
+    try:
+        atr_fn = atr_do_gatilho
+    except NameError:
+        from pacote_correcao import atr_do_gatilho as atr_fn
+    for chave in (completa, raiz):
+        if atr_fn(atr_por_ativo_tf, chave, timeframe_segundos, agora=agora):
+            return chave
+    return completa
 
 
 def simbolo_de_cotacao_do_ativo(ativo):
@@ -27124,6 +27159,13 @@ class SmcQuantApp(ctk.CTk):
         """
         if not TRADOVATE_DISPONIVEL:
             return
+        if str(ativo or "").upper().startswith(("WIN", "WDO", "IND", "DOL")):
+            # 29/12: Acatar de WIN foi parar no ticket da Tradovate
+            aviso = (f"🚫 {ativo} é da B3: não mando pela Tradovate. WIN só "
+                     "sai pela boleta do Profit.")
+            self.log(aviso)
+            self._chat_feed(aviso)
+            return
         modo_avancado = getattr(self, "advanced_mode", None)
         analise_ativo = self._analise_news_do_ativo(ativo)
         if (modo_avancado and modo_avancado.is_secondary_validation_only(
@@ -32803,6 +32845,39 @@ class SmcQuantApp(ctk.CTk):
             ctk.CTkButton(frame_botoes, text="❌ Não operei", width=120, fg_color="#555555",
                           command=lambda i=sinal_id: self._registrar_decisao(i, "NAO_OPEROU")).pack(side="left", padx=3)
 
+    def _acatar_no_profit(self, sinal, direcao, sizing, ctx):
+        """Acatar de sinal do Profit sai pela boleta, nunca pela Tradovate.
+
+        True quando tratou (enviou ou disse por que nao). False quando o
+        envio Profit esta desligado: segue so o registro no diario.
+        """
+        if _profit_envio is None:
+            return False
+        envio = (self._profit_cfg_migrada().get("profit_envio") or {})
+        if not envio.get("habilitado"):
+            return False
+        preco, quando = getattr(self, "_preco_por_estacao", {}).get(
+            ctx.estacao_id, (None, 0.0))
+        if time.time() - quando > 180:
+            preco = None
+        ok, motivo = preco_perto_da_entrada(
+            preco, sinal.get("entry"),
+            envio.get("distancia_max_entrada_pts"))
+        if ok:
+            ok, motivo = gate_envio_profit(
+                plano_da_estacao(ctx), ctx.conta_id, sizing)
+        if not ok:
+            aviso = (f"🚫 NÃO enviei no Profit o {direcao} "
+                     f"{sinal.get('ativo', '')}: {motivo}.")
+            self.log(aviso)
+            self._chat_feed(aviso)
+            return True
+        self._enviar_profit_automatico(
+            sinal["id"], direcao, sinal.get("ativo"),
+            int(sizing.get("contratos") or 0), sinal["entry"], sinal["stop"],
+            sinal.get("tp1"), sinal.get("tp2"))
+        return True
+
     def _registrar_decisao(self, sinal_id, decisao, origem_decisao="manual_acatado", contratos_dimensionados=None):
         atualizar_decisao_sinal(sinal_id, decisao)
 
@@ -32954,6 +33029,12 @@ class SmcQuantApp(ctk.CTk):
                         self._chat_feed(
                             f"🚫 Não abri {direcao} {sinal.get('ativo', '')}: "
                             f"{_motivo_rr}. Nenhuma ordem foi para a plataforma.")
+                        return
+                    _ctx_sinal = contexto_ciclo_atual()
+                    if (_ctx_sinal is not None
+                            and _ctx_sinal.plataforma == "profit"
+                            and self._acatar_no_profit(
+                                sinal, direcao, sizing, _ctx_sinal)):
                         return
                     pos = abrir_posicao(
                         "ROBO", direcao, sinal.get("ativo", "DESCONHECIDO"),
@@ -37348,10 +37429,12 @@ class SmcQuantApp(ctk.CTk):
                                 _atr_gate = None
                                 try:
                                     _ctx_gate = contexto_ciclo_atual()
-                                    _chave_atr = chave_atr_do_ativo(
+                                    _chave_atr = chave_atr_vigente(
+                                        getattr(self, "_atr_por_ativo_tf", None),
                                         ativo,
                                         _ctx_gate.ativo_esperado
-                                        if _ctx_gate else None)
+                                        if _ctx_gate else None,
+                                        _tf_gatilho)
                                     _atr_gate = (atr_do_gatilho(
                                         getattr(self, "_atr_por_ativo_tf", None),
                                         _chave_atr, _tf_gatilho)
@@ -37536,10 +37619,12 @@ class SmcQuantApp(ctk.CTk):
                             _ctx_dim_atr = contexto_ciclo_atual()
                             _atr_dim = (atr_do_gatilho(
                                 getattr(self, "_atr_por_ativo_tf", None),
-                                chave_atr_do_ativo(
+                                chave_atr_vigente(
+                                    getattr(self, "_atr_por_ativo_tf", None),
                                     ativo,
                                     _ctx_dim_atr.ativo_esperado
-                                    if _ctx_dim_atr else None),
+                                    if _ctx_dim_atr else None,
+                                    _tf_gatilho),
                                 _tf_gatilho) if _pacote is not None else None)
                             sizing = dimensionar_pelo_plano(
                                 sinal_ativo["entry"], sinal_ativo["stop"], ativo, plano,
@@ -37774,6 +37859,11 @@ class SmcQuantApp(ctk.CTk):
                             # do anuncio; EXECUTANDO so com tamanho e gate ok.
                             _gate_ok_previo = True
                             _motivo_gate_previo = None
+                            if _eh_profit:
+                                self.__dict__.setdefault(
+                                    "_preco_por_estacao", {})[
+                                        _ctx_ciclo.estacao_id] = (
+                                            preco, time.time())
                             if _autonomo:
                                 try:
                                     self._validar_gate_automatico(

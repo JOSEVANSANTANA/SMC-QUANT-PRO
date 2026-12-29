@@ -293,6 +293,27 @@ def normalizar_preco_leitura(ativo, preco):
     return p
 
 
+# Leitura de preco por imagem as vezes erra um digito (29/12 08:55:
+# 186510 no meio de 169600) e um unico ponto inflava o ATR do WIN.
+DESVIO_MAX_DA_VIZINHANCA = 0.03
+
+
+def descartar_leituras_absurdas(pontos, vizinhos=5):
+    """Tira o ponto que foge mais de 3% da mediana dos vizinhos.
+
+    So em memoria: o registro de precos no disco fica intacto.
+    """
+    bons = []
+    for i, ponto in enumerate(pontos):
+        janela = sorted(p["preco"] for p in
+                        pontos[max(0, i - vizinhos):i + vizinhos + 1])
+        meio = janela[len(janela) // 2]
+        if len(janela) < 3 or \
+                abs(ponto["preco"] - meio) <= DESVIO_MAX_DA_VIZINHANCA * meio:
+            bons.append(ponto)
+    return bons
+
+
 def filtrar_pontos_estacao(pontos, contrato, plataforma="profit",
                            agora=None):
     """So leituras carimbadas da estacao daquele contrato.
@@ -326,7 +347,7 @@ def filtrar_pontos_estacao(pontos, contrato, plataforma="profit",
             "timeframe_segundos": ponto.get("timeframe_segundos"),
         })
     saida.sort(key=lambda p: p["ts"])
-    return saida
+    return descartar_leituras_absurdas(saida)
 
 
 def _true_ranges(candles):

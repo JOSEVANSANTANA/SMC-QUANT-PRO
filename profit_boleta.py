@@ -1338,6 +1338,16 @@ class ExecutorBoleta:
         }
 
     def enviar_intencao(self, intencao):
+        """Envia com o Profit na frente e devolve a janela anterior."""
+        trazer = getattr(self.capturador, "trazer_para_frente", None)
+        anterior = trazer() if trazer else None
+        try:
+            return self._enviar_intencao(intencao)
+        finally:
+            if trazer:
+                self.capturador.devolver(anterior)
+
+    def _enviar_intencao(self, intencao):
         """Adaptador para profit_envio.IntencaoOrdemProfit.
 
         Simulador ou real: a intenção tem de ser do mesmo ambiente da
@@ -1493,6 +1503,34 @@ def novo_id_interno():
 # Capturador/clicador reais (Windows, sessão do usuário). Não usados em
 # teste. Sem janela do Profit em primeiro plano, recusam.
 # --------------------------------------------------------------------------
+def borda_se_maximizada(hwnd):
+    """Janela maximizada estoura a tela por uma borda em cada lado."""
+    try:
+        import ctypes
+        import win32gui
+        if win32gui.GetWindowPlacement(hwnd)[1] != 3:
+            return 0
+        metricas = ctypes.windll.user32.GetSystemMetrics
+        return int(metricas(32)) + int(metricas(92))
+    except Exception:
+        return 0
+
+
+def _focar(hwnd):
+    """Troca o foco no Windows; um toque de ALT libera a troca."""
+    import ctypes
+    import win32gui
+    if win32gui.GetForegroundWindow() == hwnd:
+        return
+    usuario = ctypes.windll.user32
+    usuario.keybd_event(0x12, 0, 0, 0)
+    try:
+        win32gui.SetForegroundWindow(hwnd)
+    finally:
+        usuario.keybd_event(0x12, 0, 2, 0)
+    time.sleep(0.6)
+
+
 class CapturadorProfitWin32:
     """PrintWindow do ProfitPRO mesmo coberto, sem foco nem restaurar.
 
@@ -1501,12 +1539,26 @@ class CapturadorProfitWin32:
     com aviso próprio; quadro preto com ícone é captura falhada.
     """
 
-    def __call__(self):
-        import ctypes
+    def trazer_para_frente(self):
+        """So no instante do envio: o clique exige o Profit na frente.
+        Devolve a janela que estava na frente, para devolver depois."""
         import win32gui
-        import win32ui
-        from PIL import Image as PILImage
+        hwnd = self._janela()[0]
+        anterior = win32gui.GetForegroundWindow()
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, 9)      # SW_RESTORE
+        _focar(hwnd)
+        return anterior if anterior != hwnd else None
 
+    def devolver(self, anterior):
+        if anterior:
+            try:
+                _focar(anterior)
+            except Exception:
+                pass
+
+    def _janela(self):
+        import win32gui
         alvo = []
         def enum(hwnd, _extra):
             titulo = win32gui.GetWindowText(hwnd)
@@ -1519,8 +1571,16 @@ class CapturadorProfitWin32:
         win32gui.EnumWindows(enum, None)
         if not alvo:
             raise BoletaBloqueada(["janela do Profit não encontrada"])
-        hwnd, _titulo, (x0, y0, x1, y1) = max(
+        return max(
             alvo, key=lambda a: (a[2][2] - a[2][0]) * (a[2][3] - a[2][1]))
+
+    def __call__(self):
+        import ctypes
+        import win32gui
+        import win32ui
+        from PIL import Image as PILImage
+
+        hwnd, _titulo, (x0, y0, x1, y1) = self._janela()
         if win32gui.IsIconic(hwnd):
             raise BoletaBloqueada(
                 ["Profit está minimizado: janela coberta eu capturo sem "
@@ -1543,6 +1603,11 @@ class CapturadorProfitWin32:
                 imagem_pil = PILImage.frombuffer(
                     "RGB", (info["bmWidth"], info["bmHeight"]), dados, "raw",
                     "BGRX", 0, 1).copy()
+                borda = borda_se_maximizada(hwnd)
+                if borda:      # maximizada: mesma imagem da janela normal
+                    imagem_pil = imagem_pil.crop(
+                        (borda, borda, imagem_pil.width - borda,
+                         imagem_pil.height - borda))
                 cinza = imagem_pil.convert("L").resize((160, 90))
                 pixels = list(cinza.getdata())
                 pretos = sum(1 for v in pixels if v <= 12)
@@ -1575,11 +1640,16 @@ class ClicadorWin32:
     def clicar(self, x, y, rotulo=""):
         import ctypes
         import win32gui
-        titulo = win32gui.GetWindowText(win32gui.GetForegroundWindow())
+        hwnd = win32gui.GetForegroundWindow()
+        titulo = win32gui.GetWindowText(hwnd)
         if "Profit" not in titulo:
             raise BoletaBloqueada(
                 [f"foreground não é o Profit ('{titulo[:40]}'): sem clique"])
-        ctypes.windll.user32.SetCursorPos(int(x), int(y))
+        # os pontos sao da janela; o mouse anda na tela
+        esquerda, topo = win32gui.GetWindowRect(hwnd)[:2]
+        borda = borda_se_maximizada(hwnd)
+        ctypes.windll.user32.SetCursorPos(int(x) + esquerda + borda,
+                                          int(y) + topo + borda)
         ctypes.windll.user32.mouse_event(0x0002, 0, 0, 0, 0)   # LEFTDOWN
         ctypes.windll.user32.mouse_event(0x0004, 0, 0, 0, 0)   # LEFTUP
 
