@@ -10221,6 +10221,20 @@ def normalizar_simbolo_contrato(ativo):
     return s
 
 
+def ativo_para_a_boleta(ativo, esperado):
+    """Nome do contrato como a boleta mostra. FUNCAO PURA.
+
+    29/12: o ciclo encurta WING27 para WING7 e a boleta exige o nome
+    identico, entao toda ordem automatica de WIN era recusada. So troca
+    quando os dois sao o MESMO contrato; senao devolve o que veio.
+    Aprovado por Josevan em 29/12.
+    """
+    if esperado and normalizar_simbolo_contrato(esperado) == \
+            normalizar_simbolo_contrato(ativo):
+        return str(esperado).strip().upper()
+    return ativo
+
+
 def avaliar_preco_repetido(historico, minimo=3):
     """Preco lido repetido e tela parada? FUNCAO PURA.
 
@@ -17826,6 +17840,8 @@ class SmcQuantApp(ctk.CTk):
                     f"fora do horário global programado ({_ctx_envio.rotulo_sessao()}). "
                     "Nenhuma ordem foi mandada.")
                 return False
+        ativo = ativo_para_a_boleta(
+            ativo, _ctx_envio.ativo_esperado if _ctx_envio else None)
         def _trabalho():
             try:
                 cfg = self._profit_cfg_migrada()

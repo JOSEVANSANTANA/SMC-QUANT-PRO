@@ -1002,6 +1002,11 @@ class ExecutorBoleta:
         """
         _img, leitura, _off, motivos = self._capturar_conferir(
             ativo, quantidade, None, None, exigir_foreground=False)
+        # A quantidade e digitada pelo proprio envio e reconferida antes
+        # do clique; aqui ela nao trava (29/12: boleta 1, ordem 3).
+        if "campo_quantidade" in self.calib.pontos_rel:
+            motivos = [m for m in motivos
+                       if "quantidade divergente" not in m]
         estado = {"ok": not motivos, "motivos": motivos,
                   "ambiente": self.calib.ambiente,
                   "conta_rotulo": leitura.conta_rotulo,
@@ -1546,6 +1551,12 @@ class ClicadorWin32:
 
     def digitar(self, texto):
         import ctypes
+        tecla = ctypes.windll.user32.keybd_event
+        # Seleciona o que esta no campo (Home, Shift+End) para substituir:
+        # sem isto "1" + "3" virava "13" na boleta.
+        for vk, flags in ((0x24, 1), (0x24, 3), (0x10, 0), (0x23, 1),
+                          (0x23, 3), (0x10, 2)):
+            tecla(vk, 0, flags, 0)
         for ch in str(texto):
             vk = ctypes.windll.user32.VkKeyScanW(ord(ch)) & 0xFF
             ctypes.windll.user32.keybd_event(vk, 0, 0, 0)

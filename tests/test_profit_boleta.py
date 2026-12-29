@@ -607,5 +607,48 @@ class TestCapturaCoberta(unittest.TestCase):
         self.assertFalse(plataforma.imagem_parece_preta_com_icone(grafico))
 
 
+
+class TestAtivoDaBoleta(unittest.TestCase):
+    def test_nome_curto_volta_ao_da_boleta(self):
+        import main_app
+        self.assertEqual(main_app.normalizar_simbolo_contrato("WING27"), "WING7")
+        self.assertEqual(main_app.ativo_para_a_boleta("WING7", "WING27"), "WING27")
+
+    def test_contrato_diferente_nao_e_trocado(self):
+        import main_app
+        self.assertEqual(main_app.ativo_para_a_boleta("WINJ7", "WING27"), "WINJ7")
+        self.assertEqual(main_app.ativo_para_a_boleta("WING7", None), "WING7")
+
+
+class TestQuantidadeDaBoleta(unittest.TestCase):
+    def test_quantidade_diferente_e_preparada_e_envia(self):
+        rotulo = "XP 2930144 - JOSEVAN"
+        calib = calibrar_cena(rotulo, "real", "prova smc 100")
+        antes = leitura_simulador(conta_rotulo=rotulo, quantidade=1,
+                                  estrategia="prova smc 100",
+                                  texto_bruto=rotulo)
+        depois = leitura_simulador(
+            conta_rotulo=rotulo, quantidade=3, posicao_qtd=3,
+            estrategia="prova smc 100",
+            ordens=[dict(ORDEM_ANTIGA), ordem_nova("executada", qtd=3)])
+        cenario = Cenario(leitura=antes, fila_pos=[depois])
+        ex = cenario.executor(calib=calib)
+        self.assertTrue(ex.conferir_conta("WING27", 3)[0])
+        resultado = ex.enviar_intencao(pe.IntencaoOrdemProfit(
+            conta_id="conta_b3_profit", ativo="WING27", lado="compra",
+            quantidade=3, entry=168650, stop=168550, alvo=168850,
+            ambiente="real", id_interno="id-qtd"))
+        self.assertEqual(cenario.digitados, [("quantidade", "3")])
+        self.assertEqual(resultado["entrada"]["status"], "executada")
+
+    def test_digitar_seleciona_o_campo_antes(self):
+        from unittest import mock
+        with mock.patch("ctypes.windll", create=True) as windll:
+            windll.user32.VkKeyScanW.return_value = 0x33
+            pb.ClicadorWin32.digitar(None, "3")
+        teclas = [c.args[0] for c in windll.user32.keybd_event.call_args_list]
+        self.assertEqual(teclas,
+                         [0x24, 0x24, 0x10, 0x23, 0x23, 0x10, 0x33, 0x33])
+
 if __name__ == "__main__":
     unittest.main()
