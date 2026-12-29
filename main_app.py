@@ -17111,15 +17111,10 @@ class SmcQuantApp(ctk.CTk):
                 _ligado_profit, _faltas_profit = \
                     _profit_envio.botao_profit_ligado(_cfg_botoes)
                 self.profit_auto_var.set(bool(_ligado_profit))
-                if (_cfg_botoes.get("profit_envio") or {}).get(
-                        "habilitado") and not _ligado_profit:
-                    # nao deixa config ligada mentindo: persiste desligado
-                    _desligado = _profit_envio.desligar_profit(
-                        _cfg_botoes)
-                    salvar_config({
-                        "profit_envio": _desligado["profit_envio"],
-                        "envio_plataformas":
-                            _desligado["envio_plataformas"]})
+                # Josevan 29/12: reiniciar nao desliga o envio. Cada ordem
+                # continua conferindo boleta, conta e risco antes de sair.
+                if (_cfg_botoes.get("profit_envio") or {}).get("habilitado"):
+                    self.profit_auto_var.set(True)
             except Exception:
                 pass
 
@@ -33043,7 +33038,11 @@ class SmcQuantApp(ctk.CTk):
             return False
         envio = (self._profit_cfg_migrada().get("profit_envio") or {})
         if not envio.get("habilitado"):
-            return False
+            aviso = (f"🚫 NÃO enviei o {direcao} {sinal.get('ativo', '')}: o "
+                     "envio do Profit está desligado na aba Plataformas.")
+            self.log(aviso)
+            self._chat_feed(aviso)
+            return True
         preco, quando = getattr(self, "_preco_por_estacao", {}).get(
             ctx.estacao_id, (None, 0.0))
         if time.time() - quando > 180:

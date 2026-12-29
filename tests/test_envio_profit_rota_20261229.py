@@ -51,8 +51,10 @@ class TestAcatarNoProfit(unittest.TestCase):
         self.assertTrue(tratou)
         envio.assert_not_called()
 
-    def test_envio_desligado_deixa_so_no_diario(self):
-        self.assertFalse(self.chamar(169760.0, habilitado=False)[0])
+    def test_envio_desligado_diz_o_motivo_e_nao_vai_a_tradovate(self):
+        tratou, envio = self.chamar(169760.0, habilitado=False)
+        self.assertTrue(tratou)
+        envio.assert_not_called()
 
 
 class TestCliqueNaTela(unittest.TestCase):
