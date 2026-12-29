@@ -5755,7 +5755,11 @@ def decidir_desfecho_da_posicao(pos, preco, exigir_confirmacao_plataforma=False)
                 "o preço já tinha passado do STOP num ciclo anterior e agora "
                 "está além do alvo — a operação pode ter sido encerrada no "
                 "stop antes de o mercado subir. NÃO SEI qual dos dois valeu")
-    if exigir_confirmacao_plataforma and pos.get("enviada_plataforma"):
+    # Ordem da boleta Profit: nao ha leitura que confirme qual perna do
+    # OCO preencheu; ganho presumido abateria perda real do limite do dia.
+    if (exigir_confirmacao_plataforma
+            or pos.get("origem_decisao") == ORIGEM_DECISAO_BOLETA) \
+            and pos.get("enviada_plataforma"):
         return ("INCERTO",
                 "a ordem está na plataforma com stop e alvo em OCO: quem sabe "
                 "QUAL das duas pernas preencheu é a corretora, e entre duas "
@@ -8527,6 +8531,63 @@ def gate_automatico_envio(plano, posicoes, contratos_recalculados,
                 return False, (f"risco proposto US${risco:,.2f} maior que o "
                                f"drawdown restante US${restante:,.2f}")
     return True, None
+
+
+ORIGEM_DECISAO_BOLETA = "profit_boleta"
+
+
+def registrar_ordem_profit_no_diario(registro, acao, ativo, qtd, entry, stop,
+                                     alvo, conta_id, sinal_id):
+    """Ordem do Profit entra no diario, para o limite do dia enxergar.
+
+    29/12: a boleta clicava e o diario nao sabia, entao perda do dia e
+    pausa apos stops nao contavam nada. Resultado desconhecido tambem
+    entra: a ordem pode ter executado. Sem clique, nao entra.
+    """
+    registro = registro or {}
+    status = str(registro.get("status") or "")
+    if status in ("", "intencao", "pre_clique_conferido", "bloqueada",
+                  "rejeitada", "cancelada"):
+        return None
+    chave = str(registro.get("id_interno") or f"profit-{sinal_id}")
+    if any(p.get("ordem_id_interno") == chave for p in carregar_posicoes()):
+        return None
+    pos = abrir_posicao("ROBO", acao, ativo, entry, stop, alvo, alvo, qtd,
+                        conta_id=conta_id,
+                        metadados={"origem_decisao": ORIGEM_DECISAO_BOLETA})
+    lista = carregar_posicoes()
+    for item in lista:
+        if item.get("id") == pos["id"]:
+            item["ordem_id_interno"] = chave
+            item["sinal_id"] = sinal_id
+            item["enviada_plataforma"] = True
+            item["execucao"] = ("CONFIRMADA" if status == "executada"
+                                else "ESTIMADA")
+            pos = item
+    salvar_posicoes(lista)
+    return pos
+
+
+def gate_envio_profit(plano, conta_id, sizing):
+    """A mesma revalidacao de risco do envio Tradovate, para o Profit."""
+    pode, motivo = freio_de_sugestoes(plano, conta_id=conta_id)
+    if not pode:
+        return False, motivo or "freio de sugestões ativo"
+    try:
+        with open(POSITIONS_FILE, encoding="utf-8") as arquivo:
+            legivel = isinstance(json.load(arquivo), list)
+    except FileNotFoundError:
+        legivel = True
+    except Exception:
+        legivel = False
+    posicoes = [p for p in carregar_posicoes()
+                if p.get("conta_id") == conta_id]
+    sizing = sizing or {}
+    return gate_automatico_envio(
+        plano, posicoes, sizing.get("contratos"),
+        risco_proposto_usd=sizing.get("risco_real_usd"),
+        drawdown_restante=drawdown_restante_hoje(plano, fail_closed=True),
+        conta_id=conta_id, posicoes_legiveis=legivel)
 
 
 def mae_mfe_amostral(pos, precos):
@@ -17790,10 +17851,26 @@ class SmcQuantApp(ctk.CTk):
                     if executor_boleta is not None:
                         estado = self._profit_boleta_estado(
                             cfg, ativo, qtd, forcar=True)
-                        resultado = _profit_envio.enviar_ordem_profit(
-                            cfg, None, intencao,
-                            executor_boleta=executor_boleta,
-                            boleta_estado=estado)
+                        try:
+                            resultado = _profit_envio.enviar_ordem_profit(
+                                cfg, None, intencao,
+                                executor_boleta=executor_boleta,
+                                boleta_estado=estado)
+                        finally:
+                            # mesmo se algo falhar depois do clique
+                            try:
+                                registrar_ordem_profit_no_diario(
+                                    executor_boleta.registros.get(
+                                        intencao.id_interno),
+                                    acao, intencao.ativo, int(qtd),
+                                    float(entry), float(stop), float(alvo),
+                                    _conta_envio_pf, sinal_id)
+                            except Exception as erro_diario:
+                                self._profit_sem_registro = (
+                                    "ordem do Profit saiu e não entrou no "
+                                    f"diário ({erro_diario}); confira a "
+                                    "plataforma e reinicie antes de seguir")
+                                self.log("🚫 " + self._profit_sem_registro)
                         entrada = resultado.get("entrada") or {}
                         self.log(
                             f"🎯 Profit boleta {rotulo}: "
@@ -37666,6 +37743,20 @@ class SmcQuantApp(ctk.CTk):
                                 except Exception as _e_gate_previo:
                                     _gate_ok_previo = False
                                     _motivo_gate_previo = str(_e_gate_previo)
+                            elif _autonomo_profit:
+                                try:
+                                    if getattr(self, "_profit_sem_registro",
+                                               None):
+                                        raise RuntimeError(
+                                            self._profit_sem_registro)
+                                    _ok_pf, _motivo_pf = gate_envio_profit(
+                                        plano_da_estacao(_ctx_ciclo),
+                                        _ctx_ciclo.conta_id, sizing)
+                                    if not _ok_pf:
+                                        raise RuntimeError(_motivo_pf)
+                                except Exception as _e_gate_pf:
+                                    _gate_ok_previo = False
+                                    _motivo_gate_previo = str(_e_gate_pf)
                             _autonomo_anuncio = (
                                 anuncio_execucao_permitido(
                                     _autonomo or _autonomo_profit,
