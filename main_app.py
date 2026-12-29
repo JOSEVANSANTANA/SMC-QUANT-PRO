@@ -83,7 +83,9 @@ try:
     import profit_envio as _profit_envio
     import profit_dll as _profit_dll
     import profit_boleta as _profit_boleta
+    import profit_dom as _profit_dom
 except Exception:
+    _profit_dom = None
     _estacoes = None
     _profit_envio = None
     _profit_dll = None
@@ -5139,6 +5141,8 @@ def dimensionar_pelo_plano(entry, stop, ativo, plano=None, restante_dia=None,
         "trailing_restante_plataforma")
     r["folego_ts"] = plano.get("folego_ts")
     r["conta_plataforma_final"] = plano.get("conta_plataforma_final")
+    if _ctx_dim is not None:
+        r["moeda"] = _ctx_dim.moeda
     return r
 
 def calcular_r_multiplo(direcao, entry, stop, preco_saida):
@@ -5808,6 +5812,9 @@ def atualizar_posicoes_com_preco(preco, ativo=None, exigir_confirmacao_plataform
         # A máquina de preço não a toca — assim não inventamos saída para uma
         # operação cujo stop/alvo estão na plataforma, não aqui.
         if pos.get("origem") == "PLATAFORMA":
+            continue
+        # Limitada do SuperDOM pendente: quem diz se executou e a boleta
+        if pos.get("ordem_dom") and status == "PENDENTE":
             continue
         # Sem stop registrado não há como avaliar níveis — evita comparar com None.
         if pos.get("stop") in (None, ""):
@@ -7426,6 +7433,10 @@ def cancelar_pendentes_do_sinal(sinal_id, motivo="cenário invalidado"):
     for pos in lista:
         if (pos.get("sinal_id") == sinal_id and pos.get("origem") == "ROBO"
                 and pos.get("status") == "PENDENTE"):
+            if pos.get("ordem_dom"):
+                pos["cancelar_dom"] = motivo
+                salvar_posicoes(lista)
+                continue
             # 24/12, condicao do Josevan: cancelar na plataforma quando o
             # cenario morre so com CERTEZA de que nao executou. A flag
             # execucao_incerta logo abaixo e posta por ESTE cancelamento
@@ -8557,7 +8568,11 @@ def registrar_ordem_profit_no_diario(registro, acao, ativo, qtd, entry, stop,
     chave = str(registro.get("id_interno") or f"profit-{sinal_id}")
     if any(p.get("ordem_id_interno") == chave for p in carregar_posicoes()):
         return None
+    limitada = registro.get("rota") == "dom"
     pos = abrir_posicao("ROBO", acao, ativo, entry, stop, alvo, alvo, qtd,
+                        status_inicial=("PENDENTE" if limitada
+                                        and status != "executada"
+                                        else "ABERTA"),
                         conta_id=conta_id,
                         metadados={"origem_decisao": ORIGEM_DECISAO_BOLETA})
     lista = carregar_posicoes()
@@ -8566,8 +8581,11 @@ def registrar_ordem_profit_no_diario(registro, acao, ativo, qtd, entry, stop,
             item["ordem_id_interno"] = chave
             item["sinal_id"] = sinal_id
             item["enviada_plataforma"] = True
-            item["execucao"] = ("CONFIRMADA" if status == "executada"
-                                else "ESTIMADA")
+            if limitada:
+                item["ordem_dom"] = True
+            if item.get("status") != "PENDENTE":
+                item["execucao"] = ("CONFIRMADA" if status == "executada"
+                                    else "ESTIMADA")
             pos = item
     salvar_posicoes(lista)
     return pos
@@ -12641,6 +12659,18 @@ def chave_atr_vigente(atr_por_ativo_tf, ativo, contrato_estacao=None,
         if atr_fn(atr_por_ativo_tf, chave, timeframe_segundos, agora=agora):
             return chave
     return completa
+
+
+def vivas_do_mesmo_ativo(posicoes, ativo):
+    """Posicoes/ordens vivas DESTE ativo. FUNCAO PURA.
+
+    29/12: ordem pendente de WIN (B3) segurava o gatilho do MES. Conta e
+    ativo de um lado nao travam o outro.
+    """
+    raiz = raiz_do_contrato(ativo) if ativo else None
+    return [p for p in (posicoes or [])
+            if p.get("status") in ("ABERTA", "PENDENTE")
+            and (not raiz or raiz_do_contrato(p.get("ativo")) == raiz)]
 
 
 def simbolo_de_cotacao_do_ativo(ativo):
@@ -17850,6 +17880,140 @@ class SmcQuantApp(ctk.CTk):
             registro_path=registro)
         return self._profit_gerenciador
 
+    def _executor_profit_dom(self):
+        """Executor do SuperDOM na conta calibrada da boleta."""
+        cfg = self._profit_cfg_migrada()
+        envio = _profit_envio.normalizar_config_profit(cfg)
+        calib = _profit_boleta.CalibracaoBoleta.carregar(
+            _profit_envio.caminho_calibracao_boleta(cfg))
+        conta = re.search(r"\d{5,}", calib.rotulo_conta_exato or "")
+        if not conta:
+            raise RuntimeError("calibração sem número de conta: recalibrar")
+        return _profit_dom.ExecutorDom(
+            _profit_boleta.CapturadorProfitWin32(),
+            _profit_boleta.LeitorOCRPlataforma(), conta.group(0),
+            envio.get("boleta_estrategia") or calib.estrategia_esperada)
+
+    def _trava_do_dom(self):
+        return self.__dict__.setdefault("_trava_dom", threading.Lock())
+
+    def _enviar_profit_limitada(self, sinal_id, acao, ativo, contratos,
+                                entry, stop, alvo, ctx):
+        """Ordem limitada pelo SuperDOM, no preço da zona."""
+        if _profit_dom is None:
+            self.log("🚫 Envio Profit não saiu: módulo do SuperDOM não carregou.")
+            return False
+        ativo = str(ativo_para_a_boleta(
+            ativo, ctx.ativo_esperado if ctx else None)).upper()
+        conta_id = ctx.conta_id if ctx else "conta_b3_profit"
+
+        def _trabalho():
+            try:
+                with self._trava_do_dom():
+                    registro = self._executor_profit_dom().enviar(
+                        acao, entry, contratos)
+                    registro["id_interno"] = f"profit-{sinal_id}-dom"
+                    try:
+                        registrar_ordem_profit_no_diario(
+                            registro, acao, ativo, int(contratos),
+                            float(entry), float(stop), float(alvo), conta_id,
+                            sinal_id)
+                    except Exception as erro_diario:
+                        self._profit_sem_registro = (
+                            "ordem do Profit saiu e não entrou no diário "
+                            f"({erro_diario}); confira a plataforma")
+                        self.log("🚫 " + self._profit_sem_registro)
+                aviso = (f"🎯 Profit SuperDOM: {acao} limitada {contratos} "
+                         f"{ativo} @ {entry}, {registro['status']}.")
+                self.log(aviso)
+                self._chat_feed(aviso)
+            except Exception as e:
+                aviso = f"🚫 Envio Profit não saiu: {e}"
+                self.log(aviso)
+                self._chat_feed(aviso)
+
+        threading.Thread(target=_trabalho, daemon=True,
+                         name="profit-dom").start()
+        return True
+
+    def _vigiar_ordens_dom(self):
+        """Limitada pendente: executou, sumiu, venceu o prazo ou invalidou."""
+        pendentes = [p for p in carregar_posicoes()
+                     if p.get("ordem_dom") and p.get("status") == "PENDENTE"]
+        if not pendentes or _profit_dom is None:
+            return 0
+        if not self._trava_do_dom().acquire(blocking=False):
+            return 0
+        try:
+            return self._vigiar_uma_ordem_dom(pendentes[0])
+        finally:
+            self._trava_do_dom().release()
+
+    def _vigiar_uma_ordem_dom(self, ordem):
+        executor = self._executor_profit_dom()
+        agora = executor.situacao()
+        rotulo = f"{ordem.get('direcao')} {ordem.get('ativo')} @ {ordem.get('entry')}"
+        if not agora["conta_ok"]:
+            self.log(f"⚠️ Profit: boleta em outra conta, não sei da ordem {rotulo}.")
+            return 0
+
+        def marcar(**campos):
+            lista = carregar_posicoes()
+            for p in lista:
+                if p.get("id") == ordem.get("id"):
+                    p.update(campos)
+            salvar_posicoes(lista)
+
+        if agora["posicao"] not in (0, None):
+            marcar(status="ABERTA", execucao="CONFIRMADA",
+                   data_abertura=time.strftime('%d/%m/%Y %H:%M'))
+            self.log(f"✅ Profit: a limitada {rotulo} executou.")
+            return 1
+        if agora["posicao"] is None:
+            return 0
+        fim = dict(status="CANCELADA",
+                   data_fechamento=time.strftime('%d/%m/%Y %H:%M'))
+        if agora["abertas"] == 0:
+            marcar(pnl_final=None, desfecho_incerto=True,
+                   motivo_cancelamento="saiu da boleta sem posição", **fim)
+            self.log(f"⚠️ Profit: a ordem {rotulo} saiu da lista sem posição "
+                     "aberta; confira o resultado na plataforma.")
+            return 1
+        motivo = ordem.get("cancelar_dom")
+        prazo = 10
+        for conta in carregar_contas():
+            if conta.get("id") == ordem.get("conta_id"):
+                try:
+                    prazo = int(float((conta.get("plano_trading") or {}).get(
+                        "timeout_acatar_min", 10)))
+                except (TypeError, ValueError):
+                    pass
+        if not motivo and time.time() - float(
+                ordem.get("ts_criacao") or 0) >= prazo * 60:
+            motivo = f"prazo do painel ({prazo} min)"
+        if not motivo:
+            for preco, quando in getattr(self, "_preco_por_estacao",
+                                         {}).values():
+                if time.time() - quando <= 180 and preco and \
+                        abs(preco - ordem["entry"]) < ordem["entry"] * 0.05:
+                    passou = (preco <= ordem["stop"]
+                              if ordem.get("direcao") == "BUY"
+                              else preco >= ordem["stop"])
+                    if passou:
+                        motivo = f"invalidado: preço {preco:g} passou do stop"
+        if not motivo:
+            return 0
+        if executor.cancelar():
+            marcar(pnl_final=0.0, motivo_cancelamento=motivo, **fim)
+            self.log(f"✅ Profit: cancelei a limitada {rotulo} ({motivo}).")
+            return 1
+        aviso = (f"⚠️ Profit: NÃO cancelei a ordem {rotulo} ({motivo}): há "
+                 "posição, outra ordem sua ou não consegui conferir. "
+                 "Cancele na plataforma se for o caso.")
+        self.log(aviso)
+        self._chat_feed(aviso)
+        return 0
+
     def _enviar_profit_automatico(self, sinal_id, acao, ativo,
                                   contratos, entry, stop, tp1, tp2):
         """Despacha a sugestão da estação Profit pela rota selecionada.
@@ -17881,10 +18045,9 @@ class SmcQuantApp(ctk.CTk):
                     "Nenhuma ordem foi mandada.")
                 return False
         if not PROFIT_MERCADO_LIBERADO:
-            self.log("🚫 Envio Profit não saiu: você pediu só ordem limitada "
-                     "no SuperDOM, que ainda não está pronta. Nenhuma ordem "
-                     "a mercado.")
-            return False
+            return self._enviar_profit_limitada(
+                sinal_id, acao, ativo, contratos, entry, stop,
+                tp2 or tp1, _ctx_envio)
         ativo = ativo_para_a_boleta(
             ativo, _ctx_envio.ativo_esperado if _ctx_envio else None)
         def _trabalho():
@@ -26482,7 +26645,7 @@ class SmcQuantApp(ctk.CTk):
                 continue
             # Só o que ESTÁ na corretora: uma pendente que nunca foi enviada
             # não ocupa lugar lá, e não há o que cancelar.
-            if not p.get("enviada_plataforma"):
+            if not p.get("enviada_plataforma") or p.get("ordem_dom"):
                 continue
             estourou, motivo = avaliar_prazo_de_execucao(
                 p.get("ts_criacao"), agora, prazo_min,
@@ -26529,6 +26692,7 @@ class SmcQuantApp(ctk.CTk):
             posicoes, conta_id=conta_ativa_id())
             if p.get("enviada_plataforma")
             and p.get("status") in ("PENDENTE", "CANCELADA")
+            and not p.get("ordem_dom")
             and p.get("origem") in (None, "ROBO")]
         if not incertos:
             return 0
@@ -30934,8 +31098,7 @@ class SmcQuantApp(ctk.CTk):
                 self._fila_evento_hibrido.oferecer(evento)
                 self._fila_evento_hibrido.retirar()
                 return False
-            vivas = [x for x in posicoes
-                     if x.get("status") in ("ABERTA", "PENDENTE")]
+            vivas = vivas_do_mesmo_ativo(posicoes, evento.get("ativo"))
             if vivas:
                 self.log("⚡ EVENTO HÍBRIDO segurado: ja existe posicao/ordem viva "
                          "no diario; evento nao soma risco.")
@@ -32870,9 +33033,8 @@ class SmcQuantApp(ctk.CTk):
             ctx.estacao_id, (None, 0.0))
         if time.time() - quando > 180:
             preco = None
-        ok, motivo = preco_perto_da_entrada(
-            preco, sinal.get("entry"),
-            envio.get("distancia_max_entrada_pts"))
+        ok, motivo = _profit_dom.preco_permite_limitada(
+            direcao, preco, sinal.get("entry"), sinal.get("stop"))
         if ok:
             ok, motivo = gate_envio_profit(
                 plano_da_estacao(ctx), ctx.conta_id, sizing)
@@ -36382,6 +36544,11 @@ class SmcQuantApp(ctk.CTk):
                         # ---------- DIÁRIO DE TRADER: máquina de estados das posições ----------
                         # Se a leitura de posições da corretora está funcionando, é ELA
                         # que confirma execução — o preço lido não abre posição sozinho.
+                        _ctx_px = contexto_ciclo_atual()
+                        if preco and _ctx_px is not None \
+                                and _ctx_px.plataforma == "profit":
+                            self.__dict__.setdefault("_preco_por_estacao", {})[
+                                _ctx_px.estacao_id] = (preco, time.time())
                         eventos_pos = atualizar_posicoes_com_preco(
                             preco, ativo,
                             exigir_confirmacao_plataforma=self._plataforma_confirma_fills())
@@ -36444,6 +36611,8 @@ class SmcQuantApp(ctk.CTk):
                         # corretora esperando um preço que não veio. Mesmo número,
                         # duas pontas do mesmo problema: cenário que envelheceu.
                         try:
+                            if self._vigiar_ordens_dom():
+                                self.after(0, self._atualizar_dashboard)
                             if self._varrer_prazo_de_execucao():
                                 self.after(0, self._atualizar_dashboard)
                             if self._reconciliar_incertos_orfaos():
@@ -37304,13 +37473,21 @@ class SmcQuantApp(ctk.CTk):
                         if not repetido and acao in ("BUY", "SELL") and qualidade_ok:
                             pode, motivo_freio = freio_de_sugestoes()
                             if not pode:
+                                _ctx_freio = contexto_ciclo_atual()
+                                if _ctx_freio is not None \
+                                        and _ctx_freio.moeda == "BRL":
+                                    motivo_freio = motivo_freio.replace(
+                                        "US$", "R$")
+                                motivo_freio = (f"[{nome_conta_ativa()}] "
+                                                f"{motivo_freio}")
                                 repetido = True
                                 _dedupe = getattr(self, "_dedupe_avisos", None)
                                 if _dedupe is None:
                                     _dedupe = self._dedupe_avisos = \
                                         DedupeAvisos() if _intencao_estado else None
                                 _avisar_freio = (_dedupe.deve_avisar(
-                                    "freio", motivo_freio, cooldown_s=3600)
+                                    f"freio:{conta_ativa_id()}", motivo_freio,
+                                    cooldown_s=3600)
                                     if _dedupe else
                                     motivo_freio != getattr(self, "_ultimo_motivo_freio", None))
                                 if _avisar_freio:
@@ -37321,7 +37498,7 @@ class SmcQuantApp(ctk.CTk):
                                 self._ultimo_motivo_freio = None
                                 _dd = getattr(self, "_dedupe_avisos", None)
                                 if _dd:
-                                    _dd.limpar("freio")
+                                    _dd.limpar(f"freio:{conta_ativa_id()}")
 
                         # Loga a rejeição só quando havia um candidato REAL (BUY/SELL válido)
                         # com estado livre — pra você ver o filtro trabalhando.
@@ -37888,10 +38065,11 @@ class SmcQuantApp(ctk.CTk):
                                                None):
                                         raise RuntimeError(
                                             self._profit_sem_registro)
-                                    _ok_pf, _motivo_pf = preco_perto_da_entrada(
-                                        preco, sinal_ativo.get("entry"),
-                                        (carregar_config().get("profit_envio")
-                                         or {}).get("distancia_max_entrada_pts"))
+                                    _ok_pf, _motivo_pf = (
+                                        _profit_dom.preco_permite_limitada(
+                                            acao, preco,
+                                            sinal_ativo.get("entry"),
+                                            sinal_ativo.get("stop")))
                                     if not _ok_pf:
                                         raise RuntimeError(_motivo_pf)
                                     _ok_pf, _motivo_pf = gate_envio_profit(

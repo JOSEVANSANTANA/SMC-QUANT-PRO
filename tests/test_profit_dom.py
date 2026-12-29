@@ -69,5 +69,81 @@ class TestTravas(unittest.TestCase):
                                         "2930144"))
 
 
+
+class TestPrecoDaLimitada(unittest.TestCase):
+    def test_zona_abaixo_na_compra_e_acima_na_venda(self):
+        self.assertTrue(dom.preco_permite_limitada(
+            "BUY", 170000, 169750, 169250)[0])
+        self.assertTrue(dom.preco_permite_limitada(
+            "SELL", 169500, 169750, 170250)[0])
+
+    def test_nunca_vira_mercado_nem_entra_invalidado(self):
+        self.assertFalse(dom.preco_permite_limitada(
+            "BUY", 169500, 169750, 169250)[0])
+        self.assertFalse(dom.preco_permite_limitada(
+            "BUY", 169200, 169100, 169250)[0])
+        self.assertFalse(dom.preco_permite_limitada(
+            "BUY", None, 169750, 169250)[0])
+
+
+class TestVigiaDaOrdem(unittest.TestCase):
+    ORDEM = {"id": 1, "ordem_dom": True, "status": "PENDENTE",
+             "direcao": "BUY", "ativo": "WING27", "entry": 169750.0,
+             "stop": 169250.0, "conta_id": "c"}
+
+    def vigiar(self, situacao, cancelou=True, **ordem):
+        import time
+        from unittest import mock
+        import main_app as app
+        classe = next(c for c in vars(app).values() if isinstance(c, type)
+                      and "_vigiar_uma_ordem_dom" in vars(c))
+        diario = [dict(self.ORDEM, ts_criacao=time.time(), **ordem)]
+        executor = mock.Mock()
+        executor.situacao.return_value = situacao
+        executor.cancelar.return_value = cancelou
+        falso = mock.Mock()
+        falso._executor_profit_dom.return_value = executor
+        falso._preco_por_estacao = {}
+        with mock.patch.object(app, "carregar_posicoes",
+                               lambda: [dict(p) for p in diario]), \
+                mock.patch.object(app, "salvar_posicoes",
+                                  lambda l: diario.__setitem__(slice(None), l)), \
+                mock.patch.object(app, "carregar_contas", lambda: [
+                    {"id": "c", "plano_trading": {"timeout_acatar_min": 10}}]):
+            classe._vigiar_uma_ordem_dom(falso, dict(diario[0]))
+        return diario[0], executor
+
+    def aberta(self, **kw):
+        base = {"conta_ok": True, "posicao": 0, "abertas": 1}
+        base.update(kw)
+        return base
+
+    def test_dentro_do_prazo_nao_cancela(self):
+        ordem, executor = self.vigiar(self.aberta())
+        self.assertEqual(ordem["status"], "PENDENTE")
+        executor.cancelar.assert_not_called()
+
+    def test_prazo_vencido_cancela(self):
+        ordem, _ = self.vigiar(self.aberta(), cancelar_dom=None)
+        ordem["ts_criacao"] = 0
+        import time
+        ordem2, executor = self.vigiar(self.aberta(), cancelar_dom="prazo")
+        executor.cancelar.assert_called_once()
+        self.assertEqual(ordem2["status"], "CANCELADA")
+
+    def test_executada_vira_aberta(self):
+        ordem, executor = self.vigiar(self.aberta(posicao=1, abertas=0))
+        self.assertEqual((ordem["status"], ordem["execucao"]),
+                         ("ABERTA", "CONFIRMADA"))
+        executor.cancelar.assert_not_called()
+
+    def test_sem_certeza_mantem_pendente(self):
+        ordem, _ = self.vigiar(self.aberta(), cancelou=False,
+                               cancelar_dom="invalidado")
+        self.assertEqual(ordem["status"], "PENDENTE")
+        ordem, executor = self.vigiar(self.aberta(posicao=None),
+                                      cancelar_dom="invalidado")
+        executor.cancelar.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()

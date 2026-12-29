@@ -456,9 +456,10 @@ def conferir_conta_plataforma(plano, leitura):
 def resumo_sizing(sizing):
     """Uma linha com a conta inteira do sizing, para tela, log e recusa."""
     z = sizing or {}
+    simbolo = "R$" if z.get("moeda") == "BRL" else "US$"
     def usd(v):
-        try: return f"US${float(v):,.2f}"
-        except (TypeError, ValueError): return "US$?"
+        try: return f"{simbolo}{float(v):,.2f}"
+        except (TypeError, ValueError): return simbolo + "?"
     ticks = z.get("ticks_risco")
     ticks_txt = f"{float(ticks):g} ticks" if isinstance(ticks,(int,float)) else "ticks ?"
     teto = z.get("teto_que_cortou") or z.get("motivo_limite") or "orcamento do plano"

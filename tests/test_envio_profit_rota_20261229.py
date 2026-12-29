@@ -46,8 +46,8 @@ class TestAcatarNoProfit(unittest.TestCase):
         self.assertTrue(tratou)
         envio.assert_called_once()
 
-    def test_longe_nao_envia(self):
-        tratou, envio = self.chamar(170000.0)
+    def test_limitada_que_executaria_na_hora_nao_envia(self):
+        tratou, envio = self.chamar(169600.0)
         self.assertTrue(tratou)
         envio.assert_not_called()
 

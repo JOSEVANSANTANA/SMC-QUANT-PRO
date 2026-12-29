@@ -6,6 +6,7 @@ rodape muda de lugar com o tamanho da janela. Nada aqui clica sem antes
 conferir conta, posicao e ordens abertas.
 """
 import re
+import time
 
 import profit_boleta as pb
 
@@ -133,3 +134,115 @@ def pode_zerar(boleta, conta_esperada, texto_conta):
             and conta_esperada in so_digitos(boleta.conta_rotulo)
             and boleta.posicao_qtd == 0
             and len(ordens_abertas(boleta)) == 1)
+
+
+def ponto_cancelar(botoes):
+    """"Cancel Ord." da boleta: coluna do V Mercado, linha do Zerar. O Zerar
+    nao cancela ordem pendente com a posicao zerada (provado em 29/12)."""
+    vx, _vy, vw, _vh = botoes["botao_venda"]
+    _cx, cy, _cw, ch = botoes["botao_compra"]
+    return (vx + vw // 2, cy + ch // 2 + 109)
+
+
+def preco_permite_limitada(lado, ultimo, entrada, stop):
+    """Limitada no preco da zona, sem virar ordem a mercado. FUNCAO PURA."""
+    try:
+        ultimo, entrada, stop = float(ultimo), float(entrada), float(stop)
+    except (TypeError, ValueError):
+        return False, "sem preco lido para conferir a entrada"
+    compra = str(lado).upper() in ("BUY", "COMPRA")
+    if ultimo <= 0:
+        return False, "sem preco lido para conferir a entrada"
+    if (ultimo <= stop) if compra else (ultimo >= stop):
+        return False, "preco %g ja passou do stop %g" % (ultimo, stop)
+    if (entrada > ultimo) if compra else (entrada < ultimo):
+        return False, ("limitada a %g executaria na hora (preco %g): seria "
+                       "ordem a mercado" % (entrada, ultimo))
+    return True, None
+
+
+class ExecutorDom:
+    """Um envio limitado pelo SuperDOM e o cancelamento dele pela boleta."""
+
+    def __init__(self, capturador, leitor_boleta, conta, estrategia,
+                 leitor_dom=None, clicador=None, espera=time.sleep):
+        self.capturador = capturador
+        self.leitor_boleta = leitor_boleta
+        self.leitor_dom = leitor_dom or LeitorDom()
+        self.clicador = clicador or pb.ClicadorWin32()
+        self.conta = str(conta)
+        self.estrategia = str(estrategia)
+        self.espera = espera
+
+    def _boleta(self):
+        img = self.capturador()
+        achado = pb.localizar_boleta(img)
+        leitura = self.leitor_boleta(img.recorte(*achado["painel"]))
+        return img, achado["botoes"], leitura
+
+    def _tudo(self):
+        img, botoes, leitura = self._boleta()
+        pontos = localizar_dom(img)
+        conta = self.leitor_dom.texto(img, pontos["rect_conta"])
+        estrategia = self.leitor_dom.texto(img, pontos["rect_estrategia"])
+        campos = ler_campos(self.leitor_dom.texto(img, pontos["rect_campos"]))
+        motivos = motivos_para_nao_enviar(
+            conta, leitura, self.conta, self.estrategia, estrategia)
+        return pontos, leitura, campos, motivos
+
+    def situacao(self):
+        """So leitura, sem foco: o que a boleta mostra agora."""
+        _img, _botoes, leitura = self._boleta()
+        return {"conta_ok": self.conta in so_digitos(leitura.conta_rotulo),
+                "posicao": leitura.posicao_qtd,
+                "abertas": len(ordens_abertas(leitura))}
+
+    def enviar(self, lado, preco, quantidade):
+        preco = str(int(round(float(preco) / 5.0) * 5))
+        quantidade = str(int(quantidade))
+        compra = str(lado).upper() in ("BUY", "COMPRA")
+        anterior = self.capturador.trazer_para_frente()
+        try:
+            pontos, _leitura, _campos, motivos = self._tudo()
+            if motivos:
+                raise pb.BoletaBloqueada(motivos)
+            self.clicador.clicar(*pontos["qtd"])
+            self.clicador.digitar(quantidade)
+            self.clicador.clicar(*pontos["preco"])
+            self.clicador.digitar(preco)
+            self.espera(0.8)
+            pontos, _leitura, campos, motivos = self._tudo()
+            if motivos or campos != (quantidade, preco):
+                raise pb.BoletaBloqueada(motivos or [
+                    "campos nao conferem: li %s, queria %s x %s"
+                    % (campos, quantidade, preco)])
+            self.clicador.clicar(*pontos["compra" if compra else "venda"])
+            self.espera(2.0)
+            situacao = self.situacao()
+            if situacao["posicao"] not in (0, None):
+                status = "executada"
+            elif situacao["abertas"] >= 1:
+                status = "trabalhando"
+            else:
+                status = "desconhecido"
+            return {"status": status, "rota": "dom", "preco": float(preco),
+                    "quantidade": int(quantidade)}
+        finally:
+            self.capturador.devolver(anterior)
+
+    def cancelar(self):
+        """True se a ordem saiu da lista. So com posicao zerada, conta certa e
+        uma unica ordem aberta: o botao apaga tambem ordens manuais."""
+        anterior = self.capturador.trazer_para_frente()
+        try:
+            _img, botoes, leitura = self._boleta()
+            if not (self.conta in so_digitos(leitura.conta_rotulo)
+                    and leitura.posicao_qtd == 0
+                    and len(ordens_abertas(leitura)) == 1):
+                return False
+            self.clicador.clicar(*ponto_cancelar(botoes))
+            self.espera(3.0)
+            return self.situacao()["abertas"] == 0
+        finally:
+            self.capturador.devolver(anterior)
+
