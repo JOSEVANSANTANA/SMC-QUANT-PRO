@@ -1219,7 +1219,7 @@ def listar_janelas():
 
         def callback(hwnd, _extra):
             if win32gui.IsWindowVisible(hwnd):
-                t = win32gui.GetWindowText(hwnd)
+                t = _titulo_janela_com_timeout(hwnd)
                 if t.strip():
                     titulos.append(t)
             return True
@@ -1395,6 +1395,27 @@ def melhor_janela_por_titulo(alvo, candidatos):
     return notas[0][1]
 
 
+
+def _titulo_janela_com_timeout(hwnd, timeout_ms=250):
+    """Titulo da janela sem travar numa janela que nao responde.
+
+    GetWindowText manda WM_GETTEXT sincrono: se a janela alvo esta
+    travada/minimizada sem responder, quem chama bloqueia para sempre
+    (28/12 21:53, motor parado na janela Profit, tela branca).
+    SendMessageTimeout desiste no prazo e devolve vazio.
+    """
+    if not (E_WINDOWS and PYWIN32_DISPONIVEL):
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        resultado = ctypes.c_ulong(0)
+        ok = ctypes.windll.user32.SendMessageTimeoutW(
+            int(hwnd), 0x000D, 512, buf, 0x0002, timeout_ms,
+            ctypes.byref(resultado))
+        return buf.value if ok else ""
+    except Exception:
+        return ""
+
 def resolver_janela(nome_parcial):
     """(handle, título com que ele REALMENTE casou).
 
@@ -1414,7 +1435,7 @@ def resolver_janela(nome_parcial):
 
         def callback(hwnd, _extra):
             if win32gui.IsWindowVisible(hwnd):
-                titulo = win32gui.GetWindowText(hwnd)
+                titulo = _titulo_janela_com_timeout(hwnd)
                 if titulo and titulo.strip():
                     abertas.append((hwnd, titulo))
             return True
@@ -1510,7 +1531,7 @@ def titulo_da_janela(handle):
         return ""
     if E_WINDOWS and PYWIN32_DISPONIVEL:
         try:
-            return win32gui.GetWindowText(handle) or ""
+            return _titulo_janela_com_timeout(handle)
         except Exception:
             return ""
     return ""
@@ -1540,12 +1561,23 @@ def preparar_janela(handle, restaurar_se_minimizada=True):
     if E_WINDOWS:
         if not PYWIN32_DISPONIVEL:
             return True
-        # NUNCA restaurar janela minimizada nem forcar repintura: restaurar
-        # muda a tela de Josevan e RedrawWindow faz o Chrome pular. Janela
-        # minimizada = ciclo pulado, PrintWindow cuida do resto.
+        # Minimizada: so restaura se Josevan permitiu no checkbox
+        # 'Restaurar a janela se ela estiver minimizada (nao rouba o
+        # foco)'. SW_SHOWNOACTIVATE + fundo da pilha: reaparece atras,
+        # sem foco, sem pular na frente. Sem permissao, ciclo pulado.
+        # Nunca RedrawWindow forcado (faz o Chrome pular).
         try:
             if win32gui.IsIconic(handle):
-                return False
+                if not restaurar_se_minimizada:
+                    return False
+                win32gui.ShowWindow(handle, 4)  # SW_SHOWNOACTIVATE
+                try:
+                    win32gui.SetWindowPos(
+                        handle, 1, 0, 0, 0, 0,
+                        0x0010 | 0x0002 | 0x0001)  # NOACTIVATE|NOMOVE|NOSIZE, HWND_BOTTOM=1
+                except Exception:
+                    pass
+                return not win32gui.IsIconic(handle)
         except Exception:
             pass
         return True
@@ -1664,10 +1696,21 @@ def capturar_janela(handle):
     if E_WINDOWS:
         if not (PYWIN32_DISPONIVEL and PIL_DISPONIVEL):
             return None
-        try:
-            return _capturar_janela_windows(handle)
-        except Exception:
-            return None
+        # PrintWindow e sincrono contra a janela alvo: alvo travado
+        # congela o motor inteiro. Prazo de 8 s em thread separada;
+        # estourou, devolve None e o ciclo segue (a thread abandonada
+        # e daemon e morre com o processo).
+        import threading as _th
+        _caixa = {}
+        def _capturar():
+            try:
+                _caixa["img"] = _capturar_janela_windows(handle)
+            except Exception:
+                _caixa["img"] = None
+        _t = _th.Thread(target=_capturar, daemon=True)
+        _t.start()
+        _t.join(timeout=8)
+        return _caixa.get("img") if not _t.is_alive() else None
 
     if E_MACOS:
         return capturar_janela_macos(handle)[0]

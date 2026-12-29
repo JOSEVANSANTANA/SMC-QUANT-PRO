@@ -9171,16 +9171,36 @@ def diagnostico_modelos():
             + (f"; o primeiro volta em ~{falta} min" if falta else ""))
 
 TITULOS_NAO_GRAFICO = ("adicionar uma conta", "add account", "entrar",
-                       "login", "sign in", "nova guia", "new tab")
+                       "login", "sign in", "nova guia", "new tab",
+                       # 28/12 21:44: 'Configuracoes' (aba do Chrome) entrou
+                       # na lista monitorada e o motor capturou a janela
+                       # errada por 5 ciclos. Titulo de sistema/navegador e
+                       # do proprio SMC nunca e grafico.
+                       "configuracoes", "configurações", "settings",
+                       "ajustes", "smc quant pro", "painel de licencas",
+                       "painel de licenças", "ativacao de licenca",
+                       "ativação de licença", "historico", "histórico",
+                       "downloads", "extensoes", "extensões")
 
 
 def janela_eh_grafico(titulo):
     """Título de janela que pode ser gráfico monitorado. 'Adicionar uma
     conta' foi fixada como janela de gráfico no replay de 20/12: tela de
     conta/login nunca é gráfico, mesmo se foi salva na lista por engano."""
+    import unicodedata
     t = str(titulo or "").strip().lower()
-    return bool(t) and not any(t.startswith(x) or x == t
-                               for x in TITULOS_NAO_GRAFICO)
+    t = "".join(c for c in unicodedata.normalize("NFKD", t)
+                if not unicodedata.combining(c))
+    return bool(t) and not any(
+        t == "".join(c for c in unicodedata.normalize("NFKD", x)
+                     if not unicodedata.combining(c))
+        or t.startswith("".join(
+            c for c in unicodedata.normalize("NFKD", x)
+            if not unicodedata.combining(c)) + " ")
+        or t.startswith("".join(
+            c for c in unicodedata.normalize("NFKD", x)
+            if not unicodedata.combining(c)) + " -")
+        for x in TITULOS_NAO_GRAFICO)
 
 
 def janelas_monitoradas():
@@ -17082,7 +17102,14 @@ class SmcQuantApp(ctk.CTk):
         # PERF 28/12: 16 ms acordava a UI 62,5x/s mesmo com fila vazia.
         # 50 ms (20x/s) nao muda a percepcao e corta 2/3 das acordadas.
         super().after(50, self._drain_ui_tasks)
-        for _ in range(200):
+        # Orcamento de tempo por tique (28/12, tela branca/nao responde):
+        # drenar 200 callbacks de uma vez segurava a thread da tela e o
+        # Windows fantasmava a janela. No maximo ~8 ms por tique; o resto
+        # fica na fila para o proximo, a tela respira entre lotes.
+        _prazo_ui = time.monotonic() + 0.008
+        for _ in range(40):
+            if time.monotonic() > _prazo_ui:
+                break
             try:
                 ms, func, args = self._ui_tasks.get_nowait()
             except queue.Empty:
@@ -19712,7 +19739,7 @@ class SmcQuantApp(ctk.CTk):
         if not lista:
             ctk.CTkLabel(self.frame_lista_janelas, text_color=COR["dim"],
                          font=ctk.CTkFont(size=11),
-                         text="Nenhuma janela na lista — o motor captura a tela inteira."
+                         text="Nenhuma janela na lista — o motor aguarda, sem capturar tela inteira. Inclua a janela do gráfico acima."
                          ).pack(anchor="w", padx=6, pady=4)
             return
         for i, titulo in enumerate(lista):
@@ -19832,7 +19859,7 @@ class SmcQuantApp(ctk.CTk):
         self._render_lista_janelas()
         self.log(f"🪟 '{titulo}' saiu da análise. "
                   + (f"Restam {len(lista)} gráfico(s)." if lista
-                     else "A lista ficou vazia — o motor volta a capturar a tela inteira."))
+                     else "A lista ficou vazia — o motor aguarda uma janela de gráfico, sem capturar tela inteira."))
 
     def _ao_trocar_janela(self, titulo_escolhido=None):
         """Ao escolher outra janela, tenta descobrir sozinho a plataforma."""
@@ -29848,6 +29875,15 @@ class SmcQuantApp(ctk.CTk):
                     self._lote_log_agendado = True
                     self.after(250, self._despejar_lote_log)
             return
+        # Teto por despejo: rajada de ciclo nao pode segurar a tela
+        # inserindo centenas de linhas de uma vez (28/12).
+        if len(lote) > 100:
+            resto, lote = lote[100:], lote[:100]
+            with self._trava_lote_log:
+                self._lote_log = resto + self._lote_log
+                if not self._lote_log_agendado:
+                    self._lote_log_agendado = True
+                    self.after(120, self._despejar_lote_log)
         texto = "\n".join(lote)
         # DECIDE ANTES DE ESCREVER. Depois da inserção a visão já mudou e
         # a conta de "estava no fim?" responderia sobre o texto novo.
@@ -33326,10 +33362,30 @@ class SmcQuantApp(ctk.CTk):
                          "das outras segue",
                          plataforma_nome=e.get("plataforma"))
                 elif minimizada:
-                    item(f"Janela {e.get('plataforma')}", False,
-                         f"janela '{titulo_vivo or titulo}' "
-                         "minimizada; nao da para capturar",
-                         plataforma_nome=e.get("plataforma"))
+                    # Checkbox 'Restaurar a janela se ela estiver
+                    # minimizada (nao rouba o foco)' marcado: restaurar
+                    # sem ativar e conferir de novo, em vez de desarmar
+                    # o envio por uma janela que da para reabrir atras.
+                    _restaurou = False
+                    if cfg.get("restaurar_janela_minimizada", True):
+                        try:
+                            _restaurou = bool(
+                                plataforma.preparar_janela(handle, True)
+                                and not plataforma.janela_minimizada(handle))
+                        except Exception:
+                            _restaurou = False
+                    if _restaurou:
+                        item(f"Janela {e.get('plataforma')}", True,
+                             f"'{titulo_vivo or titulo}' estava "
+                             "minimizada e foi restaurada sem roubar "
+                             "o foco",
+                             plataforma_nome=e.get("plataforma"),
+                             nivel="aviso")
+                    else:
+                        item(f"Janela {e.get('plataforma')}", False,
+                             f"janela '{titulo_vivo or titulo}' "
+                             "minimizada; nao da para capturar",
+                             plataforma_nome=e.get("plataforma"))
                 else:
                     item(f"Janela {e.get('plataforma')}", True,
                          f"'{titulo_vivo or titulo}' aberta",
@@ -34061,10 +34117,13 @@ class SmcQuantApp(ctk.CTk):
             )
             validas = [
                 j for j in brutas
-                if str(j).strip().lower() != "ajustes"
+                if janela_eh_grafico(j)
                 and not any(b in str(j).lower() for b in _bloqueadas)
             ]
-            return validas or brutas or [""]
+            # 28/12 21:49, tela branca: lista vazia/invalida virava [""]
+            # e o motor capturava a TELA INTEIRA, lendo o proprio SMC e
+            # inventando ticker. Sem janela valida = sem captura.
+            return validas
 
         sinal_ativo = {"estado": "ENCERRADA"}
         ledger_text_memory = "Nenhuma operação aberta no momento. Aguardando primeiro sinal institucional."
@@ -34244,10 +34303,17 @@ class SmcQuantApp(ctk.CTk):
                     for _jn_gate, _mot_gate in _puladas_gate:
                         self.log(f"🌙 '{_jn_gate}': {_mot_gate}; "
                                  "janela pulada.")
-                    _ini_g, _fim_g = horario_pregao_atual()
-                    self.log(f"🌙 Fora do horário global programado "
-                             f"{_ini_g}–{_fim_g} — ciclo pulado sem "
-                             "consumir a API.")
+                    if not _janelas_gate:
+                        self.log("🪟 Nenhuma janela de gráfico válida "
+                                 "na lista — ciclo aguardando, sem "
+                                 "capturar tela inteira e sem consumir "
+                                 "a API. Inclua a janela na aba Motor "
+                                 "ou ative a estação na aba Plataformas.")
+                    else:
+                        _ini_g, _fim_g = horario_pregao_atual()
+                        self.log(f"🌙 Fora do horário global programado "
+                                 f"{_ini_g}–{_fim_g} — ciclo pulado sem "
+                                 "consumir a API.")
                     continue
                 for _jn_gate, _mot_gate in _puladas_gate:
                     self.log(f"🌙 '{_jn_gate}': {_mot_gate}; janela "
@@ -34493,12 +34559,13 @@ class SmcQuantApp(ctk.CTk):
                                     falar("Atenção. Não consigo ler o gráfico atualizado. Análises suspensas.")
                                 continue
                         else:
-                            self.log(f"📸 [{hora_atual}] Nenhuma janela específica configurada — capturando tela inteira...")
-                            screenshot = plataforma.capturar_tela_inteira()
-                            metodo = "Tela inteira"
-                            if screenshot is None or imagem_esta_em_branco(screenshot):
-                                self.log("⚠️ ERRO DE VISUALIZAÇÃO: falha ao capturar a tela inteira (imagem vazia/nula). Ciclo pulado.")
-                                continue
+                            # Nunca tela inteira (28/12): ela inclui o
+                            # proprio SMC e a IA le a interface como se
+                            # fosse grafico.
+                            self.log("🪟 Sem janela de gráfico neste "
+                                     "ciclo — aguardando, sem capturar "
+                                     "tela inteira.")
+                            continue
 
                         # ------------------------------------------------------------
                         # REDE DE SEGURANÇA FINAL: se, apesar de todas as camadas, a
