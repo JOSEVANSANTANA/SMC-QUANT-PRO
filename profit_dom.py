@@ -212,10 +212,8 @@ class ExecutorDom:
             pontos, _leitura, _campos, motivos = self._tudo()
             if motivos:
                 raise pb.BoletaBloqueada(motivos)
-            self.clicador.clicar(*pontos["qtd"])
-            self.clicador.digitar(quantidade)
-            self.clicador.clicar(*pontos["preco"])
-            self.clicador.digitar(preco)
+            self.clicador.escrever(*pontos["qtd"], quantidade)
+            self.clicador.escrever(*pontos["preco"], preco)
             self.espera(0.8)
             pontos, _leitura, campos, motivos = self._tudo()
             if motivos or campos != (quantidade, preco):

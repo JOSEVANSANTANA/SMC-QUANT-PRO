@@ -1530,11 +1530,11 @@ def _focar(hwnd):
             win32gui.GetForegroundWindow(), None)
         usuario.AttachThreadInput(eu, dono, True)
         usuario.keybd_event(0x12, 0, 0, 0)
+        usuario.keybd_event(0x12, 0, 2, 0)
         try:
             usuario.BringWindowToTop(hwnd)
             usuario.SetForegroundWindow(hwnd)
         finally:
-            usuario.keybd_event(0x12, 0, 2, 0)
             usuario.AttachThreadInput(eu, dono, False)
         time.sleep(0.4)
         if win32gui.GetForegroundWindow() == hwnd:
@@ -1666,6 +1666,28 @@ class ClicadorWin32:
                                           int(y) + topo + borda)
         ctypes.windll.user32.mouse_event(0x0002, 0, 0, 0, 0)   # LEFTDOWN
         ctypes.windll.user32.mouse_event(0x0004, 0, 0, 0, 0)   # LEFTUP
+
+    def escrever(self, x, y, texto):
+        """Escreve direto no campo sob o ponto, sem teclado nem foco. So em
+        campo numerico ou de texto: em outra coisa, nao escreve."""
+        import ctypes
+        import win32gui
+        hwnd = win32gui.GetForegroundWindow()
+        if "Profit" not in win32gui.GetWindowText(hwnd):
+            raise BoletaBloqueada(["foreground não é o Profit: não escrevo"])
+        esquerda, topo = win32gui.GetWindowRect(hwnd)[:2]
+        borda = borda_se_maximizada(hwnd)
+        campo = win32gui.WindowFromPoint(
+            (int(x) + esquerda + borda, int(y) + topo + borda))
+        classe = win32gui.GetClassName(campo)
+        if not any(p in classe for p in ("Spin", "Edit")):
+            raise BoletaBloqueada([f"no ponto há '{classe}', não um campo"])
+        enviar = ctypes.windll.user32.SendMessageW
+        enviar(campo, 0x0100, 0x23, 0)                 # End
+        for _ in range(12):
+            enviar(campo, 0x0102, 8, 0)                # apaga
+        for ch in str(texto):
+            enviar(campo, 0x0102, ord(ch), 0)
 
     def digitar(self, texto):
         import ctypes

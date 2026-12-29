@@ -159,5 +159,31 @@ class TestVigiaDaOrdem(unittest.TestCase):
                                       cancelar_dom="invalidado")
         executor.cancelar.assert_not_called()
 
+
+class TestEscreverNoCampo(unittest.TestCase):
+    def escrever(self, classe):
+        import sys
+        from unittest import mock
+        gui = mock.Mock()
+        gui.GetForegroundWindow.return_value = 1
+        gui.GetWindowText.return_value = "ProfitPro"
+        gui.GetWindowRect.return_value = (0, 0, 1920, 1032)
+        gui.GetWindowPlacement.return_value = (0, 1)
+        gui.GetClassName.return_value = classe
+        with mock.patch.dict(sys.modules, {"win32gui": gui}), \
+                mock.patch("ctypes.windll", create=True) as windll:
+            pb.ClicadorWin32().escrever(1750, 952, "170650")
+        return windll.user32.SendMessageW.call_args_list
+
+    def test_apaga_e_escreve_no_campo(self):
+        chamadas = self.escrever("TNelogicaSpin")
+        escrito = "".join(chr(c.args[2]) for c in chamadas
+                          if c.args[1] == 0x0102 and c.args[2] != 8)
+        self.assertEqual(escrito, "170650")
+
+    def test_nao_escreve_em_outra_coisa(self):
+        with self.assertRaises(pb.BoletaBloqueada):
+            self.escrever("TGradientPanel")
+
 if __name__ == "__main__":
     unittest.main()
