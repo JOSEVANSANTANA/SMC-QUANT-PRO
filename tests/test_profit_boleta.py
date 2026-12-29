@@ -650,5 +650,27 @@ class TestQuantidadeDaBoleta(unittest.TestCase):
         self.assertEqual(teclas,
                          [0x24, 0x24, 0x10, 0x23, 0x23, 0x10, 0x33, 0x33])
 
+
+class TestLeituraDeOrdemEPosicao(unittest.TestCase):
+    def test_ordem_aberta_barra_nova_entrada(self):
+        lida = pb.leitura_de_texto("Status\nAberta\nRes. Aberto:")
+        self.assertEqual([o["status"] for o in lida.ordens], ["trabalhando"])
+        calib = calibrar_cena()
+        motivos = pb.conferir_pre_clique(
+            leitura_simulador(ordens=lida.ordens), calib, "WING27", 2,
+            posicao_esperada=0)
+        self.assertTrue(any("ordem aberta" in m for m in motivos), motivos)
+
+    def test_traco_e_zerado_e_digito_nao(self):
+        cinza = (217, 217, 217)
+        traco = pb.imagem_sintetica(494, 295, cinza,
+                                    [(466, 93, 472, 95, (60, 60, 60))])
+        digito = pb.imagem_sintetica(494, 295, cinza,
+                                     [(466, 88, 472, 98, (60, 60, 60))])
+        vazio = pb.imagem_sintetica(494, 295, cinza, [])
+        self.assertTrue(pb.traco_de_posicao_zerada(traco))
+        self.assertFalse(pb.traco_de_posicao_zerada(digito))
+        self.assertFalse(pb.traco_de_posicao_zerada(vazio))
+
 if __name__ == "__main__":
     unittest.main()

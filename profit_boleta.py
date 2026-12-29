@@ -639,6 +639,22 @@ def quantidade_da_linha_mercado(texto):
     return None
 
 
+def traco_de_posicao_zerada(painel):
+    """O '-' do campo Qtd (posicao zerada) e curto demais para o OCR.
+
+    So responde True quando o que ha de escuro no lugar do valor e um
+    traco: baixo e estreito. Digito, vazio ou outra coisa: False.
+    """
+    x0, x1 = int(0.84 * painel.largura), int(0.975 * painel.largura)
+    y0, y1 = int(0.29 * painel.altura), int(0.35 * painel.altura)
+    escuros = [(x, y) for y in range(y0, y1) for x in range(x0, x1)
+               if max(painel.pixel(x, y)) < 140]
+    if not escuros:
+        return False
+    xs, ys = [p[0] for p in escuros], [p[1] for p in escuros]
+    return max(ys) - min(ys) + 1 <= 3 and 2 <= max(xs) - min(xs) + 1 <= 12
+
+
 def leitura_de_texto(texto):
     """Texto OCR do RECORTE da boleta -> leitura estruturada. Não inventa:
     campo não casado fica vazio/None e o pré-clique bloqueia."""
@@ -679,6 +695,9 @@ def leitura_de_texto(texto):
 def _ordem_de_linha(linha):
     n = _norm(linha)
     status = next((s for s in STATUS_CONHECIDOS if s in n), None)
+    # o Profit escreve "Aberta" para a ordem que esta trabalhando
+    if status is None and re.search(r"\baberta\b", n):
+        status = "trabalhando"
     if status is None:
         return None
     m_ativo = _RE_ATIVO.search(linha.upper()) or re.search(
@@ -738,12 +757,19 @@ class LeitorOCRPlataforma:
         texto = self._ocr(plataforma, recorte)
         leitura = leitura_de_texto(texto)
         if not leitura.ativo:
-            # o OCR do painel inteiro perde a aba do ativo: faixa do
-            # cabeçalho ampliada, lida na tela real de 29/12/2026
-            faixa = recorte.recorte(0, 0, int(0.45 * recorte.largura),
-                                    int(0.11 * recorte.altura))
-            leitura.ativo = leitura_de_texto(
-                self._ocr(plataforma, faixa.ampliar(2))).ativo
+            # o OCR do painel inteiro perde a aba do ativo: recortes do
+            # cabecalho ampliados, lidos na tela real de 29/12/2026
+            for (a, b, c, d), zoom in (((0.0, 0.0, 0.45, 0.11), 2),
+                                       ((0.02, 0.0, 0.21, 0.068), 2),
+                                       ((0.045, 0.0, 0.247, 0.075), 2),
+                                       ((0.02, 0.0, 0.21, 0.068), 3)):
+                faixa = recorte.recorte(
+                    int(a * recorte.largura), int(b * recorte.altura),
+                    int(c * recorte.largura), int(d * recorte.altura))
+                leitura.ativo = leitura_de_texto(
+                    self._ocr(plataforma, faixa.ampliar(zoom))).ativo
+                if leitura.ativo:
+                    break
         if leitura.quantidade is None:
             # O OCR do painel inteiro perde a caixinha de quantidade
             # (dígito isolado, sem rótulo). Segunda passada só na linha
@@ -760,6 +786,9 @@ class LeitorOCRPlataforma:
             if texto_linha:
                 leitura.texto_bruto = (texto + "\n[linha mercado]\n"
                                        + texto_linha)
+        if leitura.posicao_qtd is None and "qtd" in _norm(texto) \
+                and traco_de_posicao_zerada(recorte):
+            leitura.posicao_qtd = 0
         return leitura
 
 
@@ -806,6 +835,11 @@ def conferir_pre_clique(leitura, calib, ativo, quantidade, preco=None,
             and classificado != calib.ambiente):
         motivos.append(f"ambiente divergente: boleta é {classificado}, "
                        f"calibração é {calib.ambiente}")
+    if posicao_esperada == 0 and any(
+            o.get("status") in ("trabalhando", "parcial")
+            for o in (leitura.ordens or [])):
+        # entrada por cima de ordem aberta passaria do maximo de contratos
+        motivos.append("há ordem aberta na boleta: não entro por cima")
     if posicao_esperada is not None:
         if leitura.posicao_qtd is None:
             motivos.append("posição ilegível na boleta")
