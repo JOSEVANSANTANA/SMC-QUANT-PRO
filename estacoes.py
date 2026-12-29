@@ -96,6 +96,28 @@ def detectar_plataforma(titulo):
     return "outra"
 
 
+_TICKER_TITULO = re.compile(
+    r"\b(MES|MNQ|MYM|M2K|MGC|MCL|MBT|ES|NQ|YM|RTY|GC|CL|WIN|WDO|IND|DOL)"
+    r"([FGHJKMNQUVXZ]\d{1,2})\b")
+
+def ativo_do_titulo(titulo):
+    """Ticker completo no titulo da janela, ou None. Nunca inventa."""
+    m = _TICKER_TITULO.search(str(titulo or "").upper())
+    return (m.group(1) + m.group(2)) if m else None
+
+def raiz_ativo(ativo):
+    m = re.match(r"^([A-Z]+?)(?:[FGHJKMNQUVXZ]\d{1,2})?$",
+                 str(ativo or "").upper())
+    return m.group(1) if m else None
+
+def _final_conta(conta):
+    conta = conta or {}
+    ident = conta.get("identidade_tela") or {}
+    final = ident.get("final_conta") or (
+        conta.get("plano_trading") or {}).get("conta_plataforma_final")
+    final = re.sub(r"\D", "", str(final or ""))
+    return final or None
+
 def conta_b3_padrao(sessao_global=None):
     """Conta B3 editável, segura: sem capital/risco, somente análise."""
     plano = {
@@ -211,25 +233,47 @@ def migrar_config(cfg):
         novo["conta_ativa"] = conta_ativa
 
     estacoes_brutas = novo.get("estacoes")
-    if not isinstance(estacoes_brutas, list) or not estacoes_brutas:
+    if not isinstance(estacoes_brutas, list):
         estacoes_brutas = []
-        for titulo in (novo.get("janelas_monitoradas") or []):
-            titulo = str(titulo or "").strip()
-            if not titulo or _norm(titulo) in ("configuracoes", "configurações"):
-                continue
-            plataforma = detectar_plataforma(titulo)
-            # Vinculo nasce da PLATAFORMA da janela, nunca da conta em
-            # edicao no Plano: janela Tradovate com B3 no editor nao
-            # pode nascer amarrada na B3 (print 28/12 15:26).
-            conta_id = next(
-                (c["id"] for c in contas
-                 if c.get("plataforma") == plataforma),
-                "conta_b3_profit" if plataforma == "profit"
-                else conta_ativa)
-            estacoes_brutas.append({
-                "titulo_janela": titulo, "plataforma": plataforma,
-                "conta_id": conta_id, "ativa": plataforma == "tradovate",
-            })
+    estacoes_brutas = [dict(e) for e in estacoes_brutas
+                       if isinstance(e, dict)]
+    # RECONCILIACAO 28/12 22h32: janela monitorada acrescentada DEPOIS
+    # (segunda Tradovate MNQH7) nunca ganhava estacao porque a criacao
+    # so rodava com a lista de estacoes vazia. Sem estacao, o ciclo
+    # caia no plano da conta em EDICAO (copia teto 4) em vez da conta
+    # da janela (teto 3), e diario/trava liam contas diferentes.
+    # Agora toda janela monitorada sem estacao exata ganha a sua,
+    # vinculada a conta da plataforma ainda SEM estacao ativa (a copia
+    # que Josevan criou para a segunda conta), nunca a ja vinculada.
+    _titulos_com_estacao = {_norm(e.get("titulo_janela"))
+                            for e in estacoes_brutas}
+    _contas_vinculadas = {e.get("conta_id") for e in estacoes_brutas
+                          if e.get("ativa", True)}
+    for titulo in (novo.get("janelas_monitoradas") or []):
+        titulo = str(titulo or "").strip()
+        if not titulo or _norm(titulo) in ("configuracoes", "configurações"):
+            continue
+        if _norm(titulo) in _titulos_com_estacao:
+            continue
+        plataforma = detectar_plataforma(titulo)
+        candidatas = [c for c in contas
+                      if c.get("plataforma") == plataforma]
+        livres = [c for c in candidatas
+                  if c["id"] not in _contas_vinculadas]
+        editor = novo.get("conta_editor_plano")
+        escolhida = next((c for c in livres if c["id"] == editor),
+                         livres[0] if livres else
+                         (candidatas[0] if candidatas else None))
+        conta_id = (escolhida["id"] if escolhida else
+                    "conta_b3_profit" if plataforma == "profit"
+                    else conta_ativa)
+        estacoes_brutas.append({
+            "titulo_janela": titulo, "plataforma": plataforma,
+            "conta_id": conta_id, "ativa": plataforma == "tradovate",
+            "ativo_esperado": ativo_do_titulo(titulo),
+        })
+        _titulos_com_estacao.add(_norm(titulo))
+        _contas_vinculadas.add(conta_id)
     _rota_raw = str((novo.get("profit_envio") or {}).get("rota")
                     or "").strip().lower()
     rota_profit = ("boleta" if _rota_raw in ("boleta", "boleta_simulador")
@@ -263,7 +307,46 @@ def migrar_config(cfg):
         }, por_id, ids, rota_profit=rota_profit)
         e["motivo_inativa"] = "aguardando Josevan ativar na aba Estações"
         estacoes.append(e)
+    # IDENTIDADE DUPLICADA: duas estacoes ativas da mesma plataforma
+    # vinculadas a contas SMC diferentes mas com o MESMO final de
+    # conta na plataforma (copia final 000030) nao sao duas contas de
+    # plataforma provadas: dimensionar as duas contaria a mesma margem
+    # duas vezes e a ordem da segunda janela cairia na conta da
+    # primeira. Analise segue, dimensionamento executavel nao, ate
+    # Josevan vincular conta de plataforma distinta (final diferente).
+    _finais = {}
+    for e in estacoes:
+        if not e.get("ativa"):
+            continue
+        _final = _final_conta(por_id.get(e.get("conta_id")))
+        if _final:
+            _finais.setdefault((e.get("plataforma"), _final),
+                               []).append(e)
+    for (_plat_c, _final_c), _grupo in _finais.items():
+        _contas_grupo = {e.get("conta_id") for e in _grupo}
+        for e in _grupo:
+            if len(_contas_grupo) > 1:
+                e["conflito_identidade"] = (
+                    f"final de conta {_final_c} repetido em "
+                    f"{len(_contas_grupo)} contas {_plat_c} vinculadas; "
+                    "conta de plataforma distinta nao provada")
+            else:
+                e.pop("conflito_identidade", None)
+    for e in estacoes:
+        if e.get("id") not in {x.get("id") for g in _finais.values()
+                               for x in g}:
+            e.pop("conflito_identidade", None)
     novo["estacoes"] = estacoes
+    # MULTICONTAS COERENTE: o interruptor espelha a montagem real.
+    # Duas estacoes Tradovate ativas em contas distintas = multicontas
+    # ligado; uma so = desligado. Replicacao de ordem entre abas nao
+    # alcanca janela que ja tem estacao propria (main_app), senao a
+    # ordem do MES cairia tambem na conta do MNQ.
+    _tv_contas = {e.get("conta_id") for e in estacoes
+                  if e.get("ativa") and e.get("plataforma") == "tradovate"}
+    _tv_cfg = dict(novo.get("tradovate") or {})
+    _tv_cfg["multicontas_simultaneas"] = len(_tv_contas) >= 2
+    novo["tradovate"] = _tv_cfg
     # 28/12/2026 (print do Josevan): o seletor do Plano de Trading NAO
     # seleciona conta ativa do motor. Ele so escolhe qual plano esta
     # sendo EDITADO. Conta ativa do motor = conta vinculada a cada
@@ -372,13 +455,14 @@ class ContextoCiclo:
     vinculo_valido: bool = True
     identidade_esperada: dict = field(default_factory=dict)
     motivo: str = ""
+    conflito_identidade: str = ""
 
     @property
     def somente_analise(self):
         return self.execucao not in ("automatica_cdp",
                                      "automatica_profitdll",
                                      "automatica_boleta") \
-            or not self.vinculo_valido
+            or not self.vinculo_valido or bool(self.conflito_identidade)
 
     def carimbo(self):
         return {
@@ -416,11 +500,13 @@ def contexto_da_estacao(cfg, titulo_janela, agora=None):
             estacao = e
             break
     if estacao is None:
-        for e in cfg.get("estacoes") or []:
-            padrao = _norm(e.get("padrao_titulo"))
-            if padrao and padrao in titulo_norm:
-                estacao = e
-                break
+        # Padrao generico ("tradovate") casaria as DUAS janelas: so
+        # resolve por padrao quando o casamento e unico.
+        _casam = [e for e in cfg.get("estacoes") or []
+                  if _norm(e.get("padrao_titulo"))
+                  and _norm(e.get("padrao_titulo")) in titulo_norm]
+        if len(_casam) == 1:
+            estacao = _casam[0]
     if estacao is None:
         return None
     conta = next((c for c in cfg["contas"]
@@ -444,6 +530,7 @@ def contexto_da_estacao(cfg, titulo_janela, agora=None):
         identidade_esperada=copy.deepcopy(
             conta.get("identidade_tela") or {}),
         motivo="" if valido else motivo,
+        conflito_identidade=str(estacao.get("conflito_identidade") or ""),
     )
 
 
@@ -476,6 +563,17 @@ def pode_dimensionar(ctx, ativo, texto_tela=None, exigir_identidade=True):
         return False, "estação inativa"
     if not ctx.em_sessao:
         return False, "fora do horario global programado"
+    if ctx.conflito_identidade:
+        return False, (ctx.conflito_identidade
+                       + "; analise segue como estudo, sem dimensionar "
+                       "executavel ate vincular conta de plataforma "
+                       "distinta")
+    _esperado = raiz_ativo(ctx.ativo_esperado)
+    _lido = raiz_ativo(ativo)
+    if _esperado and _lido and _esperado != _lido:
+        return False, (f"ativo divergente da estacao: janela vinculada "
+                       f"a {ctx.ativo_esperado}, leitura de {ativo}; "
+                       "dimensionamento recusado")
     moeda_ativo = moeda_do_ativo(ativo)
     if moeda_ativo and moeda_ativo != ctx.moeda:
         return False, (f"moeda divergente: ativo {ativo} é {moeda_ativo}, "

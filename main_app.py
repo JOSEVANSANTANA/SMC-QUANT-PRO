@@ -1583,12 +1583,14 @@ def carregar_contas():
                         or migrada.get("estacoes") != cfg.get("estacoes")
                         or migrada.get("profit_envio") != cfg.get("profit_envio")
                         or migrada.get("envio_plataformas")
-                        != cfg.get("envio_plataformas")):
+                        != cfg.get("envio_plataformas")
+                        or migrada.get("tradovate") != cfg.get("tradovate")):
                     salvar_config({
                         "contas": migrada["contas"],
                         "estacoes": migrada["estacoes"],
                         "profit_envio": migrada["profit_envio"],
                         "envio_plataformas": migrada["envio_plataformas"],
+                        "tradovate": migrada["tradovate"],
                     })
                     contas = migrada["contas"]
             except Exception as e:
@@ -2469,7 +2471,7 @@ NUCLEO_IA_LOCAL_TIGER = (
     "Nunca invente numero, preco, texto ou suposicao; se nao ler, diga que nao leu. "
     "Dimensionamento, risco e execucao sao codigo deterministico, nunca seus: voce le "
     "cenario (vies, entrada, stop, alvos, confluencias), nao sugere contratos nem risco em dolar.\n"
-    "CONTRATO: leia o ticker no grafico. MES vale US$5 por ponto, tick 0,25. MNQ nao autorizado. "
+    "CONTRATO: leia o ticker no grafico. MES vale US$5 por ponto, tick 0,25, regua de stop 12-60 ticks. MNQ autorizado, vale US$2 por ponto, tick 0,25, regua 16-80 ticks. N janelas, N contas: cada janela opera so o ativo e a conta da sua estacao, com ATR, fluxo e regua do proprio ativo, nunca os do vizinho. "
     "Timeframe e detectado na aba a cada ciclo (30s, 2,5m, 5m, 15m); maior tempo e contexto, menor e gatilho, nome da janela nao define papel. Ciclo estrategico de "
     "5 minutos, loop tatico deterministico a cada 2s entre ciclos (fita/CVD, sweep com reclaim, "
     "rejeicao na zona; rompimento sem reteste nao confirma).\n"
@@ -4985,7 +4987,12 @@ def dimensionar_pelo_plano(entry, stop, ativo, plano=None, restante_dia=None,
                     "estacao_id": _ctx_dim.estacao_id,
                     "conta_id": _ctx_dim.conta_id, "moeda": _ctx_dim.moeda}
         # Plano é sempre o da conta da estação, nunca o da conta ativa global.
+        _folego_lido_dim = {k: plano.get(k) for k in (
+            "capital_plataforma", "piso_plataforma",
+            "trailing_restante_plataforma", "folego_ts", "folego_motivo")
+            if isinstance(plano, dict) and plano.get(k) is not None}
         plano = plano_da_estacao(_ctx_dim)
+        plano.update(_folego_lido_dim)
         if _ctx_dim.plataforma == "profit":
             plano["max_contratos"] = int(
                 plano.get("max_contratos_b3") or plano.get("max_contratos") or 0)
@@ -6368,6 +6375,24 @@ def _conta_destino_sincronizacao(ativo, preferida, contas):
     compativeis = [c for c in contas if _moeda_conta_diario(c) == moeda]
     if not compativeis:
         return None
+    # N janelas: o ATIVO da estacao manda antes de preferida/editor.
+    # Posicao MNQ cai na conta vinculada a janela MNQ, nunca na do MES.
+    _est_mod = globals().get("_estacoes")
+    if _est_mod is not None:
+        try:
+            _cfg_dest = _est_mod.migrar_config(carregar_config())
+            _raiz_pos = _est_mod.raiz_ativo(ativo)
+            _por_ativo = [e for e in _cfg_dest.get("estacoes") or []
+                          if e.get("ativa") and _raiz_pos
+                          and _est_mod.raiz_ativo(
+                              e.get("ativo_esperado")) == _raiz_pos]
+            if len(_por_ativo) == 1:
+                _dest_id = _por_ativo[0].get("conta_id")
+                if _dest_id in por_id and _moeda_conta_diario(
+                        por_id[_dest_id]) == moeda:
+                    return _dest_id
+        except Exception:
+            pass
     if preferida in por_id and _moeda_conta_diario(por_id[preferida]) == moeda:
         return preferida
     try:
@@ -17643,9 +17668,19 @@ class SmcQuantApp(ctk.CTk):
         # Gate do HORARIO GLOBAL no ENVIO: a mesma janela programada
         # por Josevan vale para Profit e Tradovate; sugestao nascida
         # dentro nao envia fora dela.
+        _ctx_envio = None
         if _estacoes is not None:
+            _sinal_pf = next((x for x in carregar_sinais_log()
+                              if x.get("id") == sinal_id), None)
             _ctx_envio = _estacoes.contexto_por_ids(
-                carregar_config(), conta_id="conta_b3_profit")
+                carregar_config(),
+                estacao_id=(_sinal_pf or {}).get("estacao_id"),
+                conta_id=(_sinal_pf or {}).get("conta_id")
+                or "conta_b3_profit")
+            if _ctx_envio is not None and _ctx_envio.conflito_identidade:
+                self.log(f"🚫 Envio Profit não saiu: "
+                         f"{_ctx_envio.conflito_identidade}.")
+                return False
             if _ctx_envio is not None and not _ctx_envio.em_sessao:
                 self.log(
                     f"🌙 Envio Profit não saiu: {_ctx_envio.prefixo_alerta()} "
@@ -17675,9 +17710,22 @@ class SmcQuantApp(ctk.CTk):
                 else:
                     pernas = [(contratos, tp2 or tp1, "unico")]
                 for qtd, alvo, rotulo in pernas:
+                    _conta_envio_pf = (_ctx_envio.conta_id
+                                       if _ctx_envio is not None else
+                                       envio.get("conta_id_smc")
+                                       or "conta_b3_profit")
+                    if _conta_envio_pf != (envio.get("conta_id_smc")
+                                           or "conta_b3_profit"):
+                        # N janelas Profit: a calibracao/boleta e da
+                        # conta configurada; ordem de outra estacao
+                        # nao sai pela boleta da vizinha.
+                        raise RuntimeError(
+                            f"estacao Profit vinculada a "
+                            f"{_conta_envio_pf}, boleta calibrada para "
+                            f"{envio.get('conta_id_smc')}; calibrar a "
+                            "boleta desta estacao antes de enviar")
                     intencao = _profit_envio.IntencaoOrdemProfit(
-                        conta_id=envio.get("conta_id_smc")
-                        or "conta_b3_profit",
+                        conta_id=_conta_envio_pf,
                         ativo=str(ativo).upper(), lado=lado,
                         quantidade=int(qtd), entry=float(entry),
                         stop=float(stop), alvo=float(alvo),
@@ -17740,7 +17788,9 @@ class SmcQuantApp(ctk.CTk):
                 f"{est.get('plataforma')} · Execução: "
                 f"{est.get('execucao')} · Ativo esperado: "
                 f"{est.get('ativo_esperado') or '-'} · "
-                f"{'ATIVA' if est.get('ativa') else 'inativa'}")).pack(
+                f"{'ATIVA' if est.get('ativa') else 'inativa'}"
+                + (f"\n⚠️ {est.get('conflito_identidade')}"
+                   if est.get("conflito_identidade") else ""))).pack(
                     anchor="w", padx=8, pady=4)
             var_conta = tk.StringVar(value=atual)
             def _trocar(rotulo, est=est, compativeis=compativeis):
@@ -19571,7 +19621,7 @@ class SmcQuantApp(ctk.CTk):
         except Exception as e:
             self.log(f"⚠️ Falha ao abrir o Chrome: {e}")
 
-    def _aba_de_execucao(self):
+    def _aba_de_execucao(self, titulo_janela=None):
         """O id da aba do Chrome onde a ordem deve ser digitada — a da PRIMEIRA
         janela monitorada. `None` quando não dá para saber.
 
@@ -19580,7 +19630,7 @@ class SmcQuantApp(ctk.CTk):
         relação nenhuma com a lista de gráficos. Aqui a escolha volta a ser
         dele — a mesma lista que a tela mostra."""
         try:
-            primeira = (janelas_monitoradas() or [None])[0]
+            primeira = titulo_janela or (janelas_monitoradas() or [None])[0]
             if not primeira:
                 return None
             handle = self._resolver_hwnd_corretora(primeira)
@@ -19590,7 +19640,13 @@ class SmcQuantApp(ctk.CTk):
             pass
         return None
 
-    def _tv_conectar(self):
+    def _tv_trava_operacao(self):
+        trava = getattr(self, "_tv_trava_op", None)
+        if trava is None:
+            trava = self._tv_trava_op = threading.RLock()
+        return trava
+
+    def _tv_conectar(self, titulo_janela=None):
         """Devolve uma instância de TradovateAuto REALMENTE conectada.
 
         Antes bastava `bot.ws` estar preenchido para o app achar que estava tudo
@@ -19602,15 +19658,31 @@ class SmcQuantApp(ctk.CTk):
         if self._tv_bot is None:
             self._tv_bot = tradovate_auto.TradovateAuto(log=self.log)
         bot = self._tv_bot
+        _ctx_con = contexto_ciclo_atual()
+        _titulo_con = titulo_janela or (
+            _ctx_con.titulo_janela if _ctx_con is not None
+            and _ctx_con.plataforma == "tradovate" else None)
+        _aba_desejada = self._aba_de_execucao(_titulo_con)
 
-        # Já conectado? confirma que ainda responde antes de confiar.
+        # Ja conectado NA ABA CERTA? N janelas Tradovate = N contas:
+        # socket vivo na aba do MES nao serve para a ordem do MNQ.
         if bot.ws is not None and bot.conexao_viva():
-            return bot
+            if (not _aba_desejada
+                    or getattr(self, "_tv_aba_conectada", None)
+                    == _aba_desejada):
+                return bot
+            self.log("🔀 Trocando a conexão CDP para a aba da estação "
+                     f"'{_titulo_con}' (conta daquela janela).")
+            try:
+                bot.desconectar()
+            except Exception:
+                pass
 
         if bot.ws is not None:
             self.log("🔌 A conexão com o Chrome tinha caído — reconectando...")
-        if not bot.conectar(self._aba_de_execucao()):
+        if not bot.conectar(_aba_desejada):
             return None
+        self._tv_aba_conectada = _aba_desejada
         # Nova conexão de pé: zera o intervalo de aviso para você ver o próximo
         # resultado na hora.
         self._tv_ultimo_aviso_falha = 0
@@ -23121,7 +23193,7 @@ class SmcQuantApp(ctk.CTk):
             #
             # Agora vai a mesma frase que o painel mostra, e ela diz a
             # verdade — inclusive quando a verdade é "não tenho".
-            partes.append(f"• Fluxo de ordens: {self._texto_de_order_flow()}")
+            partes.append(f"• Fluxo de ordens: {self._texto_de_order_flow(ativo)}")
 
             if ua.get("ativo"):
                 # O padrão "BOS + Order Block" entregava duas confluências que
@@ -25727,9 +25799,14 @@ class SmcQuantApp(ctk.CTk):
                           "robô acompanha o resultado normalmente.")
             return
 
+        _ctx_sync = contexto_ciclo_atual()
         def tarefa():
+            definir_contexto_ciclo(_ctx_sync)
             try:
-                bot = self._tv_conectar()
+              with self._tv_trava_operacao():
+                bot = self._tv_conectar(
+                    _ctx_sync.titulo_janela if _ctx_sync is not None
+                    and _ctx_sync.plataforma == "tradovate" else None)
                 if not bot:
                     # ANTES isso era silencioso no modo automático — você marcava
                     # a caixinha e ficava sem nenhum retorno na tela, parecendo
@@ -25771,7 +25848,8 @@ class SmcQuantApp(ctk.CTk):
                 # Com mais de uma, não há como saber qual é qual: descartamos.
                 sem_ativo = [ln for ln in linhas if not ln.get("ativo")]
                 if sem_ativo:
-                    atual = getattr(self, "_ultimo_ativo_lido", None)
+                    atual = ((_ctx_sync.ativo_esperado if _ctx_sync else None)
+                             or getattr(self, "_ultimo_ativo_lido", None))
                     # COM MAIS DE UM ATIVO NA MESA, NÃO DÁ PARA ADIVINHAR.
                     #
                     # `_ultimo_ativo_lido` é o da janela PRINCIPAL. Quando ele
@@ -25800,13 +25878,16 @@ class SmcQuantApp(ctk.CTk):
                         self.log("⚠️ Havia leitura(s) de POSIÇÃO sem ticker identificável "
                                   "— descartadas para não atribuir ao ativo errado.")
 
-                resumo = sincronizar_posicoes_plataforma(linhas, log=self.log)
+                resumo = sincronizar_posicoes_plataforma(
+                    linhas, log=self.log,
+                    conta_id=(_ctx_sync.conta_id if _ctx_sync is not None
+                              else None))
                 houve = any(resumo[k] for k in
                             ("criadas", "encerradas", "corrigidas", "confirmadas",
                              "fundidas"))
                 if houve or not silencioso:
                     self.log(
-                        f"🔎 Posições da plataforma (conta '{nome_conta_ativa()}'): "
+                        f"🔎 Posições da plataforma (conta '{(_ctx_sync.conta_nome if _ctx_sync is not None else nome_conta_ativa())}'): "
                         f"{resumo['criadas']} nova(s), {resumo['atualizadas']} atualizada(s), "
                         f"{resumo['encerradas']} encerrada(s), "
                         f"{resumo['confirmadas']} confirmada(s), "
@@ -25824,6 +25905,8 @@ class SmcQuantApp(ctk.CTk):
                 self._avisar_falha_sync(
                     f"⚠️ Detecção de posições falhou: {e}", silencioso)
                 self._tv_bot = None   # força reconexão limpa na próxima
+            finally:
+                definir_contexto_ciclo(None)
 
         threading.Thread(target=tarefa, daemon=True).start()
 
@@ -25857,8 +25940,16 @@ class SmcQuantApp(ctk.CTk):
         # Le CAPITAL/trailing da aba ativa e devolve copia do plano com a
         # leitura mesclada. Cache curto por conta cobre o acatar manual
         # minutos depois; validade continua sendo a de folego_real, 600s.
+        _ctx_folego = contexto_ciclo_atual()
+        if plano is None and _ctx_folego is not None:
+            plano = plano_da_estacao(_ctx_folego)
         plano = dict(plano or plano_da_conta_ativa())
+        if bot is None and _ctx_folego is not None \
+                and _ctx_folego.plataforma == "tradovate":
+            bot = self._tv_conectar(_ctx_folego.titulo_janela)
         bot = bot or getattr(self, "_tv_bot", None)
+        _conta_folego_id = (_ctx_folego.conta_id if _ctx_folego is not None
+                            else conta_ativa_id())
         leitura = {}
         if bot is not None and hasattr(bot, "ler_conta_folego"):
             try:
@@ -25880,7 +25971,7 @@ class SmcQuantApp(ctk.CTk):
             tem_valor = False
         if tem_valor and guardar_cache:
             self._ultimo_folego_lido = dict(leitura)
-            self._ultimo_folego_conta_id = conta_ativa_id()
+            self._ultimo_folego_conta_id = _conta_folego_id
         if not tem_valor and guardar_cache:
             cache = getattr(self, "_ultimo_folego_lido", None) or {}
             try:
@@ -25889,7 +25980,7 @@ class SmcQuantApp(ctk.CTk):
                 idade = 999999
             if (cache and idade <= 600
                     and getattr(self, "_ultimo_folego_conta_id", None)
-                    == conta_ativa_id()):
+                    == _conta_folego_id):
                 leitura = dict(cache)
                 tem_valor = True
         if _pacote is not None:
@@ -25920,6 +26011,21 @@ class SmcQuantApp(ctk.CTk):
         # fresco aqui; plano fresco sem CAPITAL era o zero de 23/12 22:47.
         sinal_gate = next((x for x in carregar_sinais_log()
                            if x.get("id") == sinal_id), None)
+        _ctx_gate_ant = contexto_ciclo_atual()
+        if _estacoes is not None and sinal_gate:
+            _ctx_gate = _estacoes.contexto_por_ids(
+                carregar_config(),
+                estacao_id=sinal_gate.get("estacao_id"),
+                conta_id=sinal_gate.get("conta_id"))
+            if _ctx_gate is not None:
+                definir_contexto_ciclo(_ctx_gate)
+        try:
+            return self._validar_gate_automatico_estacao(
+                sinal_gate, ativo, contratos)
+        finally:
+            definir_contexto_ciclo(_ctx_gate_ant)
+
+    def _validar_gate_automatico_estacao(self, sinal_gate, ativo, contratos):
         plano_gate, _leitura = self._plano_com_folego_lido()
         if _pacote is not None:
             _conta_ok, _conta_motivo, _esp, _lid = conferir_conta_plataforma(
@@ -25929,8 +26035,12 @@ class SmcQuantApp(ctk.CTk):
         pode_freio, motivo_freio = freio_de_sugestoes(plano_gate)
         if not pode_freio:
             raise RuntimeError(motivo_freio or "freio de sugestões ativo")
+        _ctx_pos_gate = contexto_ciclo_atual()
         posicoes_gate = [p for p in carregar_posicoes()
-                         if _e_da_conta_ativa(p)]
+                         if (_ctx_pos_gate is not None
+                             and p.get("conta_id") == _ctx_pos_gate.conta_id)
+                         or (_ctx_pos_gate is None
+                             and _e_da_conta_ativa(p))]
         try:
             with open(POSITIONS_FILE, encoding="utf-8") as _fh:
                 _bruto_gate = json.load(_fh)
@@ -25973,7 +26083,17 @@ class SmcQuantApp(ctk.CTk):
         # não dispara o caminho autônomo; "Automático" segue o
         # comportamento de antes (o interruptor da Tradovate decide).
         # O perfil Apex só carrega padrões e nunca impõe o modo.
-        if modo_execucao_e_sugestao(plano_da_conta_ativa()):
+        _sinal_modo = next((x for x in carregar_sinais_log()
+                            if x.get("id") == sinal_id), None)
+        _ctx_modo = None
+        if _estacoes is not None and _sinal_modo:
+            _ctx_modo = _estacoes.contexto_por_ids(
+                carregar_config(),
+                estacao_id=_sinal_modo.get("estacao_id"),
+                conta_id=_sinal_modo.get("conta_id"))
+        if modo_execucao_e_sugestao(
+                plano_da_estacao(_ctx_modo) if _ctx_modo is not None
+                else plano_da_conta_ativa()):
             _motivo_modo = ("modo de execução 'Sugestão' escolhido nesta "
                             "conta — acate você mesmo se quiser entrar")
             self.log(f"🤖 NÃO executei sozinha: {_motivo_modo}.")
@@ -26500,9 +26620,30 @@ class SmcQuantApp(ctk.CTk):
             ordens_conhecidas = False
             ordens = 0
 
+        _ctx_conf = contexto_ciclo_atual()
+        if _ctx_conf is not None and _ctx_conf.conflito_identidade:
+            return False, _ctx_conf.conflito_identidade
+        if _ctx_conf is not None:
+            _final_esp = str((plano_da_estacao(_ctx_conf) or {}).get(
+                "conta_plataforma_final") or "")
+            if _final_esp:
+                try:
+                    _final_lido = str((bot.ler_conta_folego() or {}).get(
+                        "conta_plataforma_final") or "")
+                except Exception:
+                    _final_lido = ""
+                if not _final_lido or not _final_lido.endswith(_final_esp):
+                    return False, (
+                        f"conta da aba nao prova ser a da estacao "
+                        f"(esperado final {_final_esp}, lido "
+                        f"{_final_lido or 'ilegivel'}); ordem nao sai "
+                        "na conta errada")
         try:
             exposicao = exposicao_do_diario_no_ativo(
-                [p for p in carregar_posicoes() if _e_da_conta_ativa(p)],
+                [p for p in carregar_posicoes()
+                 if (_ctx_conf is not None
+                     and p.get("conta_id") == _ctx_conf.conta_id)
+                 or (_ctx_conf is None and _e_da_conta_ativa(p))],
                 ativo, ignorar_sinal_id=sinal_id)
         except Exception:
             exposicao = (0, 0)
@@ -26774,388 +26915,407 @@ class SmcQuantApp(ctk.CTk):
         if not dry:
             self._marcar_ordem_na_corretora(sinal_id)
 
+        _ctx_envio_tv = contexto_ciclo_atual()
         def tarefa():
+            definir_contexto_ciclo(_ctx_envio_tv)
             try:
-                bot = self._tv_conectar()
-                if not bot:
-                    registrar_evento(
-                        "ordem_resultado_envio", ativo=ativo, direcao=direcao,
-                        contratos=qtd, entry=entry, stop=stop, alvo=alvo,
-                        ok=False, incerto=False, exposto=False, teste=bool(dry),
-                        resultado="falha_conexao_antes_do_clique",
-                        probabilidade=probabilidade, sinal_id=sinal_id)
-                    if not dry:
-                        self.after(0, lambda: self._marcar_nao_enviada(
-                            sinal_id, "sem conexao com o Chrome antes do clique"))
-                    self.log("❌ Tradovate: sem conexão. Abra o Chrome pelo botão e faça login.")
-                    return
-                # A CORRETORA TEM A ÚLTIMA PALAVRA. Ver
-                # `decidir_envio_contra_a_plataforma`: a trava contra empilhar
-                # pergunta ao diário, e o que o diário não sabe, para ela, não
-                # existe. Aqui a pergunta é feita à TELA, e é a última coisa
-                # antes do clique. Em modo teste nada sai, então nada se
-                # confere — e conferir ali gastaria dois CDP à toa.
-                if not dry:
-                    _pode, _porque = self._conferir_plataforma_antes_de_enviar(
-                        bot, ativo or getattr(self, "_ultimo_ativo_lido", None),
-                        sinal_id)
-                    if _pode and news_enabled:
-                        _pode, _porque = self._avaliar_gate_macro_ordem_seguro(
-                            bot, direcao, entry, stop, alvo, qtd, ativo,
-                            news_analysis)
-                    _recusa_news = news_enabled and not _pode
-                    if not _pode:
-                        aviso = f"⛔ NÃO MANDEI A ORDEM: {_porque}"
-                        tipo_recusa = ("ordem_bloqueada_news_trading" if _recusa_news
-                                       else "ordem_recusada_pela_plataforma")
-                        try:
-                            self.after(0, lambda m=_porque: self._marcar_nao_enviada(sinal_id, m))
-                        except Exception:
-                            pass
-                        registrar_evento(
-                            tipo_recusa, ativo=ativo,
-                            direcao=direcao, contratos=qtd, entry=entry,
-                            stop=stop, alvo=alvo, motivo=_porque,
-                            sinal_id=sinal_id)
-                        self.log(aviso)
-                        self._chat_feed(aviso)
-                        return
-                # ws pode ter caído entre um uso e outro — força reconferir
-                rotulo_ativo = f" {ativo}" if ativo else ""
-                # AS PERNAS DA OPERAÇÃO. Sem parcial, uma perna só, como
-                # sempre. Com parcial, TP1 primeiro e runner depois, na
-                # mesma thread e no mesmo ticket: duas chamadas paralelas
-                # disputariam a tela e a trava anti-empilhar barraria a
-                # segunda perna pela primeira.
-                if qtd_parcial and alvo_runner and 0 < int(qtd_parcial) < int(qtd):
-                    pernas = [("PARCIAL_TP1", int(qtd_parcial), alvo),
-                              ("RUNNER_TP2", int(qtd) - int(qtd_parcial),
-                               alvo_runner)]
-                else:
-                    pernas = [("UNICA", int(qtd), alvo)]
-                resultados = []
-                for perna, qtd_perna, alvo_perna in pernas:
-                    _rr_perna = None
-                    try:
-                        _risco_p = abs(float(entry) - float(stop))
-                        if _risco_p > 0:
-                            _rr_perna = abs(float(alvo_perna) - float(entry)) / _risco_p
-                    except (TypeError, ValueError, ZeroDivisionError):
-                        _rr_perna = None
-                    registrar_evento(
-                        "ordem_tentativa_envio", ativo=ativo, direcao=direcao,
-                        entry=entry, stop=stop, alvo=alvo_perna,
-                        contratos=qtd_perna, perna=perna,
-                        teste=bool(dry), probabilidade=probabilidade,
-                        sinal_id=sinal_id, drawdown_restante=_dd_resta,
-                        rr=_rr_perna,
-                        ambiente=ambiente_da_decisao(dry_run=bool(dry)),
-                        versao_app=VERSAO_ATUAL,
-                        snapshot_parametros=snapshot_parametros_plano(
-                            plano_da_conta_ativa()))
-                    self.log(f"🎯 Tradovate: enviando bracket {direcao}{rotulo_ativo} "
-                             f"[{perna}] (entrada {entry} · stop {stop} · alvo "
-                             f"{alvo_perna} · {qtd_perna} ctr)"
-                             + (" [TESTE]" if dry else ""))
-                    res_perna = None
-                    if tick:
-                        _atr_ticks = self._ruido_ticks_do_ativo(
-                            ativo or getattr(self, "_ultimo_ativo_lido", None), tick)
-                        # Trail só no runner (ou na perna única): a parcial
-                        # tem alvo fixo no TP1, trail nela moveria o stop
-                        # antes da realização que ela existe para fazer.
-                        trailing = None
-                        if perna != "PARCIAL_TP1":
-                            trailing = tradovate_auto.plano_trailing_inteligente(
-                                tradovate_auto.ticks_entre(entry, stop, tick),
-                                rr=_rr_perna, probabilidade=probabilidade,
-                                contratos=qtd_perna, valor_do_tick=_vt,
-                                drawdown_restante=_dd_resta, ligado=usar_trail,
-                                modo_r=getattr(self, "tv_trail_modo_var", None).get() if getattr(self, "tv_trail_modo_var", None) else "auto",
-                                ruido_ticks=_atr_ticks,
-                                ativo=ativo or getattr(self, "_ultimo_ativo_lido", None))
-                        if trailing:
-                            self.log(f"🪜 TRAIL: arma em {trailing['acionar']} ticks "
-                                     f"e segue a {trailing['stop']} ticks — "
-                                     f"{trailing['motivo']}.")
-                            self._ultimo_trail_txt = (
-                                f"Auto Trail: arma {trailing['acionar']} ticks · "
-                                f"segue {trailing['stop']} ticks")
-                            if trailing.get("aperto_pela_mesa"):
-                                self._chat_feed(
-                                    "⚠️ ATENÇÃO AO TAMANHO DA POSIÇÃO: "
-                                    + trailing["motivo"].split(" · ")[-1] + ".")
-                        elif perna != "PARCIAL_TP1":
-                            # 20/12 09:35: runner saiu com stop puro e
-                            # ninguem soube, porque a preferencia trailing
-                            # estava desligada na config e o log calou.
-                            # Runner sem trail agora grita o motivo.
-                            _rotulo_perna = ("ordem única sem parciais"
-                                             if perna == "UNICA" else "runner")
-                            self.log(
-                                f"⚠️ SEM AUTO TRAIL no {_rotulo_perna}: preferencia "
-                                f"trailing={'ligada' if usar_trail else 'DESLIGADA'} "
-                                "na config, stop puro nesta perna. Ligue o "
-                                "trailing nas preferencias para o runner "
-                                "perseguir o preco.")
-                        if exigir_trail and perna == "UNICA" and not trailing:
-                            # Sem parciais com stop puro silencioso, nunca:
-                            # ou Auto Trail montado e confirmado no ticket,
-                            # ou recusa nomeada antes do clique.
-                            res_perna = {
-                                "ok": False,
-                                "erro": ("AUTO TRAIL obrigatório na ordem "
-                                         "única sem parciais não foi montado; "
-                                         "ordem não enviada com stop puro"),
-                            }
-                            registrar_evento(
-                                "ordem_resultado_envio", ativo=ativo,
-                                direcao=direcao, contratos=qtd_perna,
-                                entry=entry, stop=stop, alvo=alvo_perna,
-                                perna=perna, ok=False, incerto=False,
-                                exposto=False, teste=bool(dry),
-                                erro=res_perna["erro"],
-                                probabilidade=probabilidade,
-                                sinal_id=sinal_id, rr=_rr_perna)
-                            resultados.append(res_perna)
-                            break
-                        res_perna = bot.enviar_ordem_com_atm(
-                            direcao, entry, stop, alvo_perna, tick,
-                            qtd=qtd_perna, enviar=not dry, trailing=trailing,
-                            ativo=ativo or getattr(self, "_ultimo_ativo_lido", None))
-                        if not res_perna.get("ok"):
-                            self.log(f"⛔ ORDEM RECUSADA POR SEGURANÇA [{perna}]: "
-                                     f"{res_perna.get('erro') or 'Falha ao vincular ATM/OCO'}. "
-                                     "Não envio ordens avulsas ou separadas na pedra "
-                                     "para evitar abertura involuntária a descoberto.")
-                    else:
-                        self.log(f"⛔ ORDEM RECUSADA POR SEGURANÇA: Não conheço o tick de "
-                                 f"'{ativo or '?'}' — sem ele não dá para converter stop "
-                                 "e alvo em ticks no modelo ATM nativo.")
-                        res_perna = {"ok": False, "erro": "Tick desconhecido para ATM"}
-                    registrar_evento(
-                        "ordem_resultado_envio", ativo=ativo, direcao=direcao,
-                        contratos=qtd_perna, entry=entry, stop=stop,
-                        alvo=alvo_perna, perna=perna,
-                        ok=bool(res_perna.get("ok")),
-                        incerto=bool(res_perna.get("incerto")),
-                        exposto=bool(res_perna.get("exposto")),
-                        teste=bool(dry), erro=res_perna.get("erro"),
-                        probabilidade=probabilidade, sinal_id=sinal_id,
-                        rr=_rr_perna)
-                    if res_perna.get("ok") and not dry:
-                        registrar_evento(
-                            "ordem_enviada", ativo=ativo, direcao=direcao,
-                            contratos=qtd_perna, entry=entry, stop=stop,
-                            alvo=alvo_perna, perna=perna,
-                            probabilidade=probabilidade, sinal_id=sinal_id,
-                            rr=_rr_perna, confirmada=True)
-                    resultados.append(res_perna)
-                    if not res_perna.get("ok"):
-                        # Primeira perna recusada ou incerta: a segunda não
-                        # sai. Runner sem parcial, ou ordem duplicada sobre
-                        # incerteza, é pior que não operar.
-                        break
-                res = agregar_resultados_pernas(resultados)
-                # O CARIMBO JÁ FOI POSTO ANTES DO CLIQUE. Aqui só se DESFAZ, e
-                # só quando a falha é provada: voltou sem exceção, dizendo que
-                # não enviou, sem `incerto` e sem `exposto`. `exposto` é o caso
-                # em que a ENTRADA saiu e a proteção não — ordem na corretora,
-                # carimbo fica.
-                if (not dry and not res.get("ok")
-                        and not res.get("envio_parcial")
-                        and not res.get("incerto") and not res.get("exposto")):
-                    self.after(0, lambda e=str(res.get("erro") or "falha provada antes do clique"): self._marcar_nao_enviada(sinal_id, e))
+              with self._tv_trava_operacao():
+                return self._tv_enviar_bracket_tarefa(
+                    direcao, entry, stop, alvo, qtd, ativo, sinal_id,
+                    probabilidade, qtd_parcial, alvo_runner, dry, tick,
+                    usar_trail, _vt, _dd_resta, news_enabled,
+                    news_analysis, _rr)
+            finally:
+                definir_contexto_ciclo(None)
 
-                # ---- A CONFIRMAÇÃO. O QUE ACONTECEU DE VERDADE. ----
-                # 19/08, ele: "nao pode falar que fez e nao ter feito". A
-                # mensagem que sai antes do envio agora diz que está MANDANDO;
-                # esta aqui é a que diz se foi. Sem ela, a única frase que ele
-                # lia era a do futuro do pretérito, e ordem nenhuma desmentia.
-                rotulo = f"{direcao} {ativo or ''} {qtd} ctr @ {entry}".strip()
-                _ids_ordem = []
-                if not dry and res.get("ok"):
-                    try:
-                        _cont = bot.contar_ordens_vivas() or {}
-                        _ids_ordem = ((_cont.get("ids_por_ativo") or {})
-                                      .get(str(ativo or "").upper()) or [])
-                    except Exception:
-                        _ids_ordem = []
-                    if _ids_ordem and sinal_id:
-                        try:
-                            _lista = carregar_posicoes()
-                            for _pp in _lista:
-                                if _pp.get("sinal_id") == sinal_id:
-                                    _pp["ordem_id"] = _ids_ordem[0]
-                                    _pp["ordens_ids"] = list(_ids_ordem)
-                            salvar_posicoes(_lista)
-                        except Exception:
-                            pass
-                _txt_ids = (f" ID da ordem: {', '.join(_ids_ordem)}."
-                            if _ids_ordem else
-                            " ID da ordem ainda nao lido no painel.")
-                if dry:
-                    aviso = (f"🧪 MODO TESTE: preenchi o ticket de {rotulo} e "
-                             "NÃO enviei. Nenhuma ordem foi para a plataforma.")
-                elif res.get("incerto"):
-                    aviso = (f"⚠️ {rotulo}: a ligação com o Chrome caiu no "
-                             "momento do clique de Enviar. NÃO SEI dizer se a "
-                             "ordem saiu. CONFIRA A PLATAFORMA AGORA.")
-                elif res.get("ok") and len(pernas) > 1:
-                    aviso = (f"✅ ORDENS ENVIADAS: {rotulo} · stop {stop} · "
-                             f"parcial {pernas[0][1]} ctr no TP1 {pernas[0][2]} + "
-                             f"runner {pernas[1][1]} ctr no TP2 {pernas[1][2]}. "
-                             "Stop e alvos foram anexados pela Tradovate, "
-                             "cada perna com seu OCO." + _txt_ids)
-                elif res.get("ok"):
-                    aviso = (f"✅ ORDEM ENVIADA: {rotulo} · stop {stop} · alvo "
-                             f"{alvo}"
-                             + (f" ({res['ticks_stop']}/{res['ticks_alvo']} ticks)"
-                                if res.get("ticks_stop") else "")
-                             + ". Stop e alvo foram anexados pela Tradovate."
-                             + _txt_ids)
-                elif res.get("envio_parcial"):
-                    aviso = (f"⚠️ ENVIO PARCIAL: {rotulo} · a perna "
-                             f"{pernas[0][0]} ({pernas[0][1]} ctr, alvo "
-                             f"{pernas[0][2]}) FOI para a plataforma, mas a "
-                             f"perna {pernas[1][0]} ({pernas[1][1]} ctr, alvo "
-                             f"{pernas[1][2]}) NÃO foi: "
-                             f"{res.get('erro') or 'motivo não informado'}. "
-                             "CONFIRA A PLATAFORMA AGORA — existe ordem viva "
-                             "com tamanho menor que o dimensionado.")
-                else:
-                    aviso = (f"❌ NÃO ENVIEI {rotulo}: {res.get('erro') or 'motivo não informado'}. "
-                             "NENHUMA ordem foi para a plataforma — a sugestão "
-                             "continua no diário, mas não existe posição.")
-                self.log(aviso)
-                self._chat_feed(aviso)
-                try:
-                    enviar_relatorio_whatsapp(aviso, None, self.log)
-                except Exception:
-                    pass
-                if isinstance(res, dict):
-                    # Resultado e confirmação já foram registrados POR PERNA
-                    # no loop de envio; aqui só a marca de incerteza.
-                    if res.get("incerto") or res.get("exposto") or res.get("envio_parcial"):
-                        self._marcar_execucao_incerta(
-                            sinal_id,
-                            str(res.get("erro") or "resultado incerto/exposto/parcial")[:120])
-                # Compatível com versões que devolviam só True/False.
-                if not isinstance(res, dict):
-                    return
+        threading.Thread(target=tarefa, daemon=True).start()
+        return
 
-                # CONFERÊNCIA DO BRACKET — o que a corretora ACEITOU é o que
-                # eu DECIDI? Ver `divergencia_do_bracket`. Isto lê o extrato
-                # UMA vez, logo após o envio, e é a única chance de pegar um
-                # stop trocado antes que ele vire prejuízo.
-                if not dry and res.get("ok"):
-                    if self._tradovate_preferencia("multicontas_simultaneas"):
-                        try:
-                            self._tv_replicar_bracket_multicontas(
-                                bot, direcao, entry, stop, alvo, tick, ativo,
-                                sinal_id=sinal_id, probabilidade=probabilidade,
-                                usar_trail=usar_trail,
-                                alvo_runner=alvo_runner if len(pernas) > 1 else None)
-                        except Exception as _e_mc:
-                            self.log(f"⚠️ Multi-Contas: falha ao replicar ordem ({_e_mc}).")
-                    try:
-                        extrato = bot.ler_execucoes() or {}
-                        if extrato.get("ok") and extrato.get("ordens"):
-                            bate, avisos = True, []
-                            for _perna_nome, _qtd_p, _alvo_p in pernas:
-                                _bate_p, _avisos_p = divergencia_do_bracket(
-                                    extrato["ordens"], direcao, stop, _alvo_p,
-                                    ativo=ativo, tick=tick)
-                                bate = bate and _bate_p
-                                avisos.extend(
-                                    f"[{_perna_nome}] {a}" for a in _avisos_p)
-                            if not bate:
-                                alerta = (
-                                    f"🚨 BRACKET DIFERENTE DO QUE EU DECIDI — "
-                                    f"{direcao} {ativo or ''} {qtd} ctr: "
-                                    + "; ".join(avisos)
-                                    + ". A gestão de risco daqui para a frente "
-                                      "está sendo calculada em cima dos MEUS "
-                                      "números, não dos que estão lá. CONFIRA "
-                                      "A PLATAFORMA AGORA.")
-                                self.log(alerta)
-                                self._chat_feed(alerta)
-                                self._notificar_desktop(
-                                    "🚨 BRACKET DIFERENTE NA PLATAFORMA",
-                                    avisos + ["Confira a Tradovate agora."],
-                                    cor="#c53030", segundos=600)
-                                try:
-                                    enviar_relatorio_whatsapp(alerta, None, self.log)
-                                except Exception:
-                                    pass
-                            else:
-                                _alvos_txt = " e ".join(
-                                    f"alvo {a}" for _, _, a in pernas)
-                                self.log("🔎 Bracket conferido no extrato: stop "
-                                         f"{stop} e {_alvos_txt} são os que estão "
-                                         "na plataforma.")
-                    except Exception as e:
-                        # Não conseguir conferir NÃO é o mesmo que conferir e
-                        # estar certo — e o log tem de saber a diferença.
-                        self.log(f"⚠️ Não consegui conferir o bracket no extrato "
-                                 f"({e}). Os números do painel são os que EU "
-                                 "decidi; não os confirmei na plataforma.")
-
-                if res.get("exposto"):
-                    # ENTRADA no mercado SEM proteção: é o pior estado possível.
-                    # Grita no log, no alerta da tela e no WhatsApp.
-                    faltando = " e ".join(res.get("faltando", [])) or "a proteção"
-                    aviso = (f"🚨 ATENÇÃO — {direcao} {qtd} contrato(s): a ENTRADA foi "
-                             f"enviada, mas {faltando} NÃO. Se ela executar, a posição "
-                             f"fica SEM PROTEÇÃO. Coloque stop ({stop}) e alvo ({alvo}) "
-                             f"na mão na plataforma AGORA.")
-                    self.log(aviso)
-                    self._notificar_desktop(
-                        "🚨 POSIÇÃO SEM PROTEÇÃO NA PLATAFORMA",
-                        [f"{direcao} {qtd} ctr — entrada {entry} enviada.",
-                         f"NÃO foi enviado: {faltando}.",
-                         f"Coloque stop {stop} e alvo {alvo} na mão AGORA."],
-                        cor="#c53030", segundos=600)
-                    enviar_relatorio_whatsapp(aviso, None, self.log)
-                elif not res.get("ok"):
-                    self.log("⚠️ Tradovate: o bracket NÃO foi enviado por completo "
-                             f"({res.get('erro') or 'motivo não informado'}). "
-                             "Nenhuma ordem sua ficou solta — confira a plataforma.")
-            except Exception as e:
-                # ESTE ERA O BURACO DE 23/08 ÀS 12:33. A mensagem anterior ao
-                # envio promete "confirmo aqui se ela foi aceita" — e este
-                # ramo só escrevia no LOG. No chat, a última linha que ele lia
-                # era a promessa, e depois silêncio. A ordem estava na
-                # corretora, preenchida, 3 contratos.
-                #
-                # Promessa feita é promessa cumprida em TODOS os desfechos,
-                # inclusive (e principalmente) neste, que é o único em que eu
-                # não sei o que aconteceu.
-                aviso = (f"⚠️ {direcao} {ativo or ''} {qtd} ctr @ {entry}: "
-                         f"a ligação com o Chrome falhou no meio do envio ({e}). "
-                         "NÃO SEI dizer se a ordem saiu — estou tratando como "
-                         "SE TIVESSE SAÍDO até o extrato dizer o contrário. "
-                         "CONFIRA A PLATAFORMA AGORA.").strip()
-                self.log(aviso)
-                self._chat_feed(aviso)
-                try:
-                    enviar_relatorio_whatsapp(aviso, None, self.log)
-                except Exception:
-                    pass
-                # O carimbo posto antes do clique FICA. Exceção depois do
-                # Enviar é exatamente o caso em que a ordem pode existir sem
-                # eu saber, e é para ele que o carimbo antecipado existe.
+    def _tv_enviar_bracket_tarefa(self, direcao, entry, stop, alvo, qtd,
+                                  ativo, sinal_id, probabilidade,
+                                  qtd_parcial, alvo_runner, dry, tick,
+                                  usar_trail, _vt, _dd_resta,
+                              news_enabled, news_analysis, _rr):
+        try:
+            bot = self._tv_conectar()
+            if not bot:
                 registrar_evento(
                     "ordem_resultado_envio", ativo=ativo, direcao=direcao,
                     contratos=qtd, entry=entry, stop=stop, alvo=alvo,
-                    ok=False, incerto=True, exposto=False, teste=bool(dry),
-                    resultado="excecao_durante_envio", erro=str(e)[:200],
+                    ok=False, incerto=False, exposto=False, teste=bool(dry),
+                    resultado="falha_conexao_antes_do_clique",
                     probabilidade=probabilidade, sinal_id=sinal_id)
-                self._marcar_execucao_incerta(sinal_id, str(e)[:120])
-                # zera a conexão pra forçar reconexão limpa no próximo envio
-                self._tv_bot = None
+                if not dry:
+                    self.after(0, lambda: self._marcar_nao_enviada(
+                        sinal_id, "sem conexao com o Chrome antes do clique"))
+                self.log("❌ Tradovate: sem conexão. Abra o Chrome pelo botão e faça login.")
+                return
+            # A CORRETORA TEM A ÚLTIMA PALAVRA. Ver
+            # `decidir_envio_contra_a_plataforma`: a trava contra empilhar
+            # pergunta ao diário, e o que o diário não sabe, para ela, não
+            # existe. Aqui a pergunta é feita à TELA, e é a última coisa
+            # antes do clique. Em modo teste nada sai, então nada se
+            # confere — e conferir ali gastaria dois CDP à toa.
+            if not dry:
+                _pode, _porque = self._conferir_plataforma_antes_de_enviar(
+                    bot, ativo or getattr(self, "_ultimo_ativo_lido", None),
+                    sinal_id)
+                if _pode and news_enabled:
+                    _pode, _porque = self._avaliar_gate_macro_ordem_seguro(
+                        bot, direcao, entry, stop, alvo, qtd, ativo,
+                        news_analysis)
+                _recusa_news = news_enabled and not _pode
+                if not _pode:
+                    aviso = f"⛔ NÃO MANDEI A ORDEM: {_porque}"
+                    tipo_recusa = ("ordem_bloqueada_news_trading" if _recusa_news
+                                   else "ordem_recusada_pela_plataforma")
+                    try:
+                        self.after(0, lambda m=_porque: self._marcar_nao_enviada(sinal_id, m))
+                    except Exception:
+                        pass
+                    registrar_evento(
+                        tipo_recusa, ativo=ativo,
+                        direcao=direcao, contratos=qtd, entry=entry,
+                        stop=stop, alvo=alvo, motivo=_porque,
+                        sinal_id=sinal_id)
+                    self.log(aviso)
+                    self._chat_feed(aviso)
+                    return
+            # ws pode ter caído entre um uso e outro — força reconferir
+            rotulo_ativo = f" {ativo}" if ativo else ""
+            # AS PERNAS DA OPERAÇÃO. Sem parcial, uma perna só, como
+            # sempre. Com parcial, TP1 primeiro e runner depois, na
+            # mesma thread e no mesmo ticket: duas chamadas paralelas
+            # disputariam a tela e a trava anti-empilhar barraria a
+            # segunda perna pela primeira.
+            if qtd_parcial and alvo_runner and 0 < int(qtd_parcial) < int(qtd):
+                pernas = [("PARCIAL_TP1", int(qtd_parcial), alvo),
+                          ("RUNNER_TP2", int(qtd) - int(qtd_parcial),
+                           alvo_runner)]
+            else:
+                pernas = [("UNICA", int(qtd), alvo)]
+            resultados = []
+            for perna, qtd_perna, alvo_perna in pernas:
+                _rr_perna = None
+                try:
+                    _risco_p = abs(float(entry) - float(stop))
+                    if _risco_p > 0:
+                        _rr_perna = abs(float(alvo_perna) - float(entry)) / _risco_p
+                except (TypeError, ValueError, ZeroDivisionError):
+                    _rr_perna = None
+                registrar_evento(
+                    "ordem_tentativa_envio", ativo=ativo, direcao=direcao,
+                    entry=entry, stop=stop, alvo=alvo_perna,
+                    contratos=qtd_perna, perna=perna,
+                    teste=bool(dry), probabilidade=probabilidade,
+                    sinal_id=sinal_id, drawdown_restante=_dd_resta,
+                    rr=_rr_perna,
+                    ambiente=ambiente_da_decisao(dry_run=bool(dry)),
+                    versao_app=VERSAO_ATUAL,
+                    snapshot_parametros=snapshot_parametros_plano(
+                        plano_da_conta_ativa()))
+                self.log(f"🎯 Tradovate: enviando bracket {direcao}{rotulo_ativo} "
+                         f"[{perna}] (entrada {entry} · stop {stop} · alvo "
+                         f"{alvo_perna} · {qtd_perna} ctr)"
+                         + (" [TESTE]" if dry else ""))
+                res_perna = None
+                if tick:
+                    _atr_ticks = self._ruido_ticks_do_ativo(
+                        ativo or getattr(self, "_ultimo_ativo_lido", None), tick)
+                    # Trail só no runner (ou na perna única): a parcial
+                    # tem alvo fixo no TP1, trail nela moveria o stop
+                    # antes da realização que ela existe para fazer.
+                    trailing = None
+                    if perna != "PARCIAL_TP1":
+                        trailing = tradovate_auto.plano_trailing_inteligente(
+                            tradovate_auto.ticks_entre(entry, stop, tick),
+                            rr=_rr_perna, probabilidade=probabilidade,
+                            contratos=qtd_perna, valor_do_tick=_vt,
+                            drawdown_restante=_dd_resta, ligado=usar_trail,
+                            modo_r=getattr(self, "tv_trail_modo_var", None).get() if getattr(self, "tv_trail_modo_var", None) else "auto",
+                            ruido_ticks=_atr_ticks,
+                            ativo=ativo or getattr(self, "_ultimo_ativo_lido", None))
+                    if trailing:
+                        self.log(f"🪜 TRAIL: arma em {trailing['acionar']} ticks "
+                                 f"e segue a {trailing['stop']} ticks — "
+                                 f"{trailing['motivo']}.")
+                        self._ultimo_trail_txt = (
+                            f"Auto Trail: arma {trailing['acionar']} ticks · "
+                            f"segue {trailing['stop']} ticks")
+                        if trailing.get("aperto_pela_mesa"):
+                            self._chat_feed(
+                                "⚠️ ATENÇÃO AO TAMANHO DA POSIÇÃO: "
+                                + trailing["motivo"].split(" · ")[-1] + ".")
+                    elif perna != "PARCIAL_TP1":
+                        # 20/12 09:35: runner saiu com stop puro e
+                        # ninguem soube, porque a preferencia trailing
+                        # estava desligada na config e o log calou.
+                        # Runner sem trail agora grita o motivo.
+                        _rotulo_perna = ("ordem única sem parciais"
+                                         if perna == "UNICA" else "runner")
+                        self.log(
+                            f"⚠️ SEM AUTO TRAIL no {_rotulo_perna}: preferencia "
+                            f"trailing={'ligada' if usar_trail else 'DESLIGADA'} "
+                            "na config, stop puro nesta perna. Ligue o "
+                            "trailing nas preferencias para o runner "
+                            "perseguir o preco.")
+                    if exigir_trail and perna == "UNICA" and not trailing:
+                        # Sem parciais com stop puro silencioso, nunca:
+                        # ou Auto Trail montado e confirmado no ticket,
+                        # ou recusa nomeada antes do clique.
+                        res_perna = {
+                            "ok": False,
+                            "erro": ("AUTO TRAIL obrigatório na ordem "
+                                     "única sem parciais não foi montado; "
+                                     "ordem não enviada com stop puro"),
+                        }
+                        registrar_evento(
+                            "ordem_resultado_envio", ativo=ativo,
+                            direcao=direcao, contratos=qtd_perna,
+                            entry=entry, stop=stop, alvo=alvo_perna,
+                            perna=perna, ok=False, incerto=False,
+                            exposto=False, teste=bool(dry),
+                            erro=res_perna["erro"],
+                            probabilidade=probabilidade,
+                            sinal_id=sinal_id, rr=_rr_perna)
+                        resultados.append(res_perna)
+                        break
+                    res_perna = bot.enviar_ordem_com_atm(
+                        direcao, entry, stop, alvo_perna, tick,
+                        qtd=qtd_perna, enviar=not dry, trailing=trailing,
+                        ativo=ativo or getattr(self, "_ultimo_ativo_lido", None))
+                    if not res_perna.get("ok"):
+                        self.log(f"⛔ ORDEM RECUSADA POR SEGURANÇA [{perna}]: "
+                                 f"{res_perna.get('erro') or 'Falha ao vincular ATM/OCO'}. "
+                                 "Não envio ordens avulsas ou separadas na pedra "
+                                 "para evitar abertura involuntária a descoberto.")
+                else:
+                    self.log(f"⛔ ORDEM RECUSADA POR SEGURANÇA: Não conheço o tick de "
+                             f"'{ativo or '?'}' — sem ele não dá para converter stop "
+                             "e alvo em ticks no modelo ATM nativo.")
+                    res_perna = {"ok": False, "erro": "Tick desconhecido para ATM"}
+                registrar_evento(
+                    "ordem_resultado_envio", ativo=ativo, direcao=direcao,
+                    contratos=qtd_perna, entry=entry, stop=stop,
+                    alvo=alvo_perna, perna=perna,
+                    ok=bool(res_perna.get("ok")),
+                    incerto=bool(res_perna.get("incerto")),
+                    exposto=bool(res_perna.get("exposto")),
+                    teste=bool(dry), erro=res_perna.get("erro"),
+                    probabilidade=probabilidade, sinal_id=sinal_id,
+                    rr=_rr_perna)
+                if res_perna.get("ok") and not dry:
+                    registrar_evento(
+                        "ordem_enviada", ativo=ativo, direcao=direcao,
+                        contratos=qtd_perna, entry=entry, stop=stop,
+                        alvo=alvo_perna, perna=perna,
+                        probabilidade=probabilidade, sinal_id=sinal_id,
+                        rr=_rr_perna, confirmada=True)
+                resultados.append(res_perna)
+                if not res_perna.get("ok"):
+                    # Primeira perna recusada ou incerta: a segunda não
+                    # sai. Runner sem parcial, ou ordem duplicada sobre
+                    # incerteza, é pior que não operar.
+                    break
+            res = agregar_resultados_pernas(resultados)
+            # O CARIMBO JÁ FOI POSTO ANTES DO CLIQUE. Aqui só se DESFAZ, e
+            # só quando a falha é provada: voltou sem exceção, dizendo que
+            # não enviou, sem `incerto` e sem `exposto`. `exposto` é o caso
+            # em que a ENTRADA saiu e a proteção não — ordem na corretora,
+            # carimbo fica.
+            if (not dry and not res.get("ok")
+                    and not res.get("envio_parcial")
+                    and not res.get("incerto") and not res.get("exposto")):
+                self.after(0, lambda e=str(res.get("erro") or "falha provada antes do clique"): self._marcar_nao_enviada(sinal_id, e))
 
-        threading.Thread(target=tarefa, daemon=True).start()
+            # ---- A CONFIRMAÇÃO. O QUE ACONTECEU DE VERDADE. ----
+            # 19/08, ele: "nao pode falar que fez e nao ter feito". A
+            # mensagem que sai antes do envio agora diz que está MANDANDO;
+            # esta aqui é a que diz se foi. Sem ela, a única frase que ele
+            # lia era a do futuro do pretérito, e ordem nenhuma desmentia.
+            rotulo = f"{direcao} {ativo or ''} {qtd} ctr @ {entry}".strip()
+            _ids_ordem = []
+            if not dry and res.get("ok"):
+                try:
+                    _cont = bot.contar_ordens_vivas() or {}
+                    _ids_ordem = ((_cont.get("ids_por_ativo") or {})
+                                  .get(str(ativo or "").upper()) or [])
+                except Exception:
+                    _ids_ordem = []
+                if _ids_ordem and sinal_id:
+                    try:
+                        _lista = carregar_posicoes()
+                        for _pp in _lista:
+                            if _pp.get("sinal_id") == sinal_id:
+                                _pp["ordem_id"] = _ids_ordem[0]
+                                _pp["ordens_ids"] = list(_ids_ordem)
+                        salvar_posicoes(_lista)
+                    except Exception:
+                        pass
+            _txt_ids = (f" ID da ordem: {', '.join(_ids_ordem)}."
+                        if _ids_ordem else
+                        " ID da ordem ainda nao lido no painel.")
+            if dry:
+                aviso = (f"🧪 MODO TESTE: preenchi o ticket de {rotulo} e "
+                         "NÃO enviei. Nenhuma ordem foi para a plataforma.")
+            elif res.get("incerto"):
+                aviso = (f"⚠️ {rotulo}: a ligação com o Chrome caiu no "
+                         "momento do clique de Enviar. NÃO SEI dizer se a "
+                         "ordem saiu. CONFIRA A PLATAFORMA AGORA.")
+            elif res.get("ok") and len(pernas) > 1:
+                aviso = (f"✅ ORDENS ENVIADAS: {rotulo} · stop {stop} · "
+                         f"parcial {pernas[0][1]} ctr no TP1 {pernas[0][2]} + "
+                         f"runner {pernas[1][1]} ctr no TP2 {pernas[1][2]}. "
+                         "Stop e alvos foram anexados pela Tradovate, "
+                         "cada perna com seu OCO." + _txt_ids)
+            elif res.get("ok"):
+                aviso = (f"✅ ORDEM ENVIADA: {rotulo} · stop {stop} · alvo "
+                         f"{alvo}"
+                         + (f" ({res['ticks_stop']}/{res['ticks_alvo']} ticks)"
+                            if res.get("ticks_stop") else "")
+                         + ". Stop e alvo foram anexados pela Tradovate."
+                         + _txt_ids)
+            elif res.get("envio_parcial"):
+                aviso = (f"⚠️ ENVIO PARCIAL: {rotulo} · a perna "
+                         f"{pernas[0][0]} ({pernas[0][1]} ctr, alvo "
+                         f"{pernas[0][2]}) FOI para a plataforma, mas a "
+                         f"perna {pernas[1][0]} ({pernas[1][1]} ctr, alvo "
+                         f"{pernas[1][2]}) NÃO foi: "
+                         f"{res.get('erro') or 'motivo não informado'}. "
+                         "CONFIRA A PLATAFORMA AGORA — existe ordem viva "
+                         "com tamanho menor que o dimensionado.")
+            else:
+                aviso = (f"❌ NÃO ENVIEI {rotulo}: {res.get('erro') or 'motivo não informado'}. "
+                         "NENHUMA ordem foi para a plataforma — a sugestão "
+                         "continua no diário, mas não existe posição.")
+            self.log(aviso)
+            self._chat_feed(aviso)
+            try:
+                enviar_relatorio_whatsapp(aviso, None, self.log)
+            except Exception:
+                pass
+            if isinstance(res, dict):
+                # Resultado e confirmação já foram registrados POR PERNA
+                # no loop de envio; aqui só a marca de incerteza.
+                if res.get("incerto") or res.get("exposto") or res.get("envio_parcial"):
+                    self._marcar_execucao_incerta(
+                        sinal_id,
+                        str(res.get("erro") or "resultado incerto/exposto/parcial")[:120])
+            # Compatível com versões que devolviam só True/False.
+            if not isinstance(res, dict):
+                return
+
+            # CONFERÊNCIA DO BRACKET — o que a corretora ACEITOU é o que
+            # eu DECIDI? Ver `divergencia_do_bracket`. Isto lê o extrato
+            # UMA vez, logo após o envio, e é a única chance de pegar um
+            # stop trocado antes que ele vire prejuízo.
+            if not dry and res.get("ok"):
+                if self._tradovate_preferencia("multicontas_simultaneas"):
+                    try:
+                        self._tv_replicar_bracket_multicontas(
+                            bot, direcao, entry, stop, alvo, tick, ativo,
+                            sinal_id=sinal_id, probabilidade=probabilidade,
+                            usar_trail=usar_trail,
+                            alvo_runner=alvo_runner if len(pernas) > 1 else None)
+                    except Exception as _e_mc:
+                        self.log(f"⚠️ Multi-Contas: falha ao replicar ordem ({_e_mc}).")
+                try:
+                    extrato = bot.ler_execucoes() or {}
+                    if extrato.get("ok") and extrato.get("ordens"):
+                        bate, avisos = True, []
+                        for _perna_nome, _qtd_p, _alvo_p in pernas:
+                            _bate_p, _avisos_p = divergencia_do_bracket(
+                                extrato["ordens"], direcao, stop, _alvo_p,
+                                ativo=ativo, tick=tick)
+                            bate = bate and _bate_p
+                            avisos.extend(
+                                f"[{_perna_nome}] {a}" for a in _avisos_p)
+                        if not bate:
+                            alerta = (
+                                f"🚨 BRACKET DIFERENTE DO QUE EU DECIDI — "
+                                f"{direcao} {ativo or ''} {qtd} ctr: "
+                                + "; ".join(avisos)
+                                + ". A gestão de risco daqui para a frente "
+                                  "está sendo calculada em cima dos MEUS "
+                                  "números, não dos que estão lá. CONFIRA "
+                                  "A PLATAFORMA AGORA.")
+                            self.log(alerta)
+                            self._chat_feed(alerta)
+                            self._notificar_desktop(
+                                "🚨 BRACKET DIFERENTE NA PLATAFORMA",
+                                avisos + ["Confira a Tradovate agora."],
+                                cor="#c53030", segundos=600)
+                            try:
+                                enviar_relatorio_whatsapp(alerta, None, self.log)
+                            except Exception:
+                                pass
+                        else:
+                            _alvos_txt = " e ".join(
+                                f"alvo {a}" for _, _, a in pernas)
+                            self.log("🔎 Bracket conferido no extrato: stop "
+                                     f"{stop} e {_alvos_txt} são os que estão "
+                                     "na plataforma.")
+                except Exception as e:
+                    # Não conseguir conferir NÃO é o mesmo que conferir e
+                    # estar certo — e o log tem de saber a diferença.
+                    self.log(f"⚠️ Não consegui conferir o bracket no extrato "
+                             f"({e}). Os números do painel são os que EU "
+                             "decidi; não os confirmei na plataforma.")
+
+            if res.get("exposto"):
+                # ENTRADA no mercado SEM proteção: é o pior estado possível.
+                # Grita no log, no alerta da tela e no WhatsApp.
+                faltando = " e ".join(res.get("faltando", [])) or "a proteção"
+                aviso = (f"🚨 ATENÇÃO — {direcao} {qtd} contrato(s): a ENTRADA foi "
+                         f"enviada, mas {faltando} NÃO. Se ela executar, a posição "
+                         f"fica SEM PROTEÇÃO. Coloque stop ({stop}) e alvo ({alvo}) "
+                         f"na mão na plataforma AGORA.")
+                self.log(aviso)
+                self._notificar_desktop(
+                    "🚨 POSIÇÃO SEM PROTEÇÃO NA PLATAFORMA",
+                    [f"{direcao} {qtd} ctr — entrada {entry} enviada.",
+                     f"NÃO foi enviado: {faltando}.",
+                     f"Coloque stop {stop} e alvo {alvo} na mão AGORA."],
+                    cor="#c53030", segundos=600)
+                enviar_relatorio_whatsapp(aviso, None, self.log)
+            elif not res.get("ok"):
+                self.log("⚠️ Tradovate: o bracket NÃO foi enviado por completo "
+                         f"({res.get('erro') or 'motivo não informado'}). "
+                         "Nenhuma ordem sua ficou solta — confira a plataforma.")
+        except Exception as e:
+            # ESTE ERA O BURACO DE 23/08 ÀS 12:33. A mensagem anterior ao
+            # envio promete "confirmo aqui se ela foi aceita" — e este
+            # ramo só escrevia no LOG. No chat, a última linha que ele lia
+            # era a promessa, e depois silêncio. A ordem estava na
+            # corretora, preenchida, 3 contratos.
+            #
+            # Promessa feita é promessa cumprida em TODOS os desfechos,
+            # inclusive (e principalmente) neste, que é o único em que eu
+            # não sei o que aconteceu.
+            aviso = (f"⚠️ {direcao} {ativo or ''} {qtd} ctr @ {entry}: "
+                     f"a ligação com o Chrome falhou no meio do envio ({e}). "
+                     "NÃO SEI dizer se a ordem saiu — estou tratando como "
+                     "SE TIVESSE SAÍDO até o extrato dizer o contrário. "
+                     "CONFIRA A PLATAFORMA AGORA.").strip()
+            self.log(aviso)
+            self._chat_feed(aviso)
+            try:
+                enviar_relatorio_whatsapp(aviso, None, self.log)
+            except Exception:
+                pass
+            # O carimbo posto antes do clique FICA. Exceção depois do
+            # Enviar é exatamente o caso em que a ordem pode existir sem
+            # eu saber, e é para ele que o carimbo antecipado existe.
+            registrar_evento(
+                "ordem_resultado_envio", ativo=ativo, direcao=direcao,
+                contratos=qtd, entry=entry, stop=stop, alvo=alvo,
+                ok=False, incerto=True, exposto=False, teste=bool(dry),
+                resultado="excecao_durante_envio", erro=str(e)[:200],
+                probabilidade=probabilidade, sinal_id=sinal_id)
+            self._marcar_execucao_incerta(sinal_id, str(e)[:120])
+            # zera a conexão pra forçar reconexão limpa no próximo envio
+            self._tv_bot = None
+
 
     def _tv_replicar_bracket_multicontas(self, bot_primario, direcao, entry,
                                          stop, alvo, tick, ativo,
@@ -27177,10 +27337,29 @@ class SmcQuantApp(ctk.CTk):
         # MODO DE EXECUÇÃO (escolha do trader): conta em "Sugestão"
         # não vira envio automático em outras abas — espelhe na mão
         # se quiser. "Automático" replica como antes.
-        if modo_execucao_e_sugestao(plano_da_conta_ativa()):
+        _ctx_rep = contexto_ciclo_atual()
+        if modo_execucao_e_sugestao(
+                plano_da_estacao(_ctx_rep) if _ctx_rep is not None
+                else plano_da_conta_ativa()):
             self.log("🛑 Multi-Contas: conta em modo 'Sugestão' — espelhamento "
                      "automático desligado por escolha do trader.")
             return
+        # N janelas/N contas: janela ou conta COM estacao ativa propria
+        # opera pelo ciclo dela. Replicar para ela mandaria a ordem do
+        # MES tambem para a conta do MNQ. Replicacao so alcanca aba ou
+        # conta Tradovate sem estacao propria.
+        _titulos_estacao = set()
+        _contas_com_estacao = set()
+        if _estacoes is not None:
+            try:
+                _cfg_rep = _estacoes.migrar_config(carregar_config())
+                for _e_rep in _cfg_rep.get("estacoes") or []:
+                    if _e_rep.get("ativa"):
+                        _titulos_estacao.add(
+                            _estacoes._norm(_e_rep.get("titulo_janela")))
+                        _contas_com_estacao.add(_e_rep.get("conta_id"))
+            except Exception:
+                pass
         ativo_alvo = ativo or getattr(self, "_ultimo_ativo_lido", None)
         _vt = (valor_por_ponto_do_ativo(ativo_alvo or "") or 0) * (tick or 0)
         _risco = abs(float(entry) - float(stop))
@@ -27207,11 +27386,14 @@ class SmcQuantApp(ctk.CTk):
             abas = bot_primario.listar_abas_tradovate() or []
         except Exception:
             abas = []
-        aba_primaria = getattr(bot_primario, "aba_id", None)
+        aba_primaria = (getattr(bot_primario, "aba_id", None)
+                        or getattr(self, "_tv_aba_conectada", None))
         abas_extras = [
             a for a in abas
             if a.get("id") and a.get("id") != aba_primaria
             and a.get("webSocketDebuggerUrl")
+            and (_estacoes is None
+                 or _estacoes._norm(a.get("title")) not in _titulos_estacao)
         ]
         for idx, aba in enumerate(abas_extras, start=2):
             aba_id = aba.get("id")
@@ -27226,8 +27408,33 @@ class SmcQuantApp(ctk.CTk):
                 if not _pode:
                     self.log(f"⛔ Multi-Contas ({titulo_aba}): ordem segurada — {_motivo}")
                     continue
+                _leitura_id = {}
+                try:
+                    _leitura_id = bot_extra.ler_conta_folego() or {}
+                except Exception:
+                    _leitura_id = {}
+                _final_aba = str(
+                    _leitura_id.get("conta_plataforma_final") or "")
+                _conta_aba = next(
+                    (c for c in carregar_contas()
+                     if c.get("plataforma", "tradovate") == "tradovate"
+                     and c.get("id") not in _contas_com_estacao
+                     and _final_aba and str(
+                         (c.get("plano_trading") or {}).get(
+                             "conta_plataforma_final") or "")
+                     and _final_aba.endswith(str(
+                         (c.get("plano_trading") or {}).get(
+                             "conta_plataforma_final")))),
+                    None)
+                if _conta_aba is None:
+                    self.log(f"⛔ Multi-Contas ({titulo_aba}): conta da aba "
+                             "nao identificada ou ja tem estacao propria; "
+                             "replicacao nao sai no escuro.")
+                    continue
+                _plano_aba_base = dict(PLANO_PADRAO)
+                _plano_aba_base.update(_conta_aba.get("plano_trading") or {})
                 plano_aba, _leitura_aba = self._plano_com_folego_lido(
-                    plano_da_conta_ativa(), bot=bot_extra,
+                    _plano_aba_base, bot=bot_extra,
                     guardar_cache=False)
                 pode_aba, motivo_aba = freio_de_sugestoes(plano_aba)
                 if not pode_aba:
@@ -27240,7 +27447,13 @@ class SmcQuantApp(ctk.CTk):
                         sinal_id=sinal_id, probabilidade=probabilidade)
                     self.log(f"⛔ Multi-Contas ({titulo_aba}): {motivo_aba}")
                     continue
-                sizing_aba = dimensionar_pelo_plano(entry, stop, ativo_alvo, plano_aba)
+                _ctx_ant_rep = contexto_ciclo_atual()
+                definir_contexto_ciclo(None)
+                try:
+                    sizing_aba = dimensionar_pelo_plano(
+                        entry, stop, ativo_alvo, plano_aba)
+                finally:
+                    definir_contexto_ciclo(_ctx_ant_rep)
                 qtd_aba = int(sizing_aba.get("contratos") or 0)
                 if qtd_aba <= 0:
                     self.log(f"⛔ Multi-Contas ({titulo_aba}): 0 contratos pelo plano.")
@@ -27295,9 +27508,13 @@ class SmcQuantApp(ctk.CTk):
         contas = carregar_contas()
         id_ativa = conta_ativa_id()
         nome_ativa = nome_conta_ativa()
+        _conta_primaria_id = (_ctx_rep.conta_id if _ctx_rep is not None
+                              else id_ativa)
         contas_extras = [
             c for c in contas
-            if c.get("id") != id_ativa
+            if c.get("id") != _conta_primaria_id
+            and c.get("id") not in _contas_com_estacao
+            and c.get("plataforma", "tradovate") == "tradovate"
             and bool((c.get("plano_trading") or {}).get("participar_multicontas", True))
             and not modo_execucao_e_sugestao(c.get("plano_trading") or {})
         ]
@@ -27317,7 +27534,13 @@ class SmcQuantApp(ctk.CTk):
                 if not pode_c:
                     self.log(f"🛑 Multi-Contas ('{nome_c}'): {motivo_c}")
                     continue
-                sizing_c = dimensionar_pelo_plano(entry, stop, ativo_alvo, plano_c)
+                _ctx_ant_rep = contexto_ciclo_atual()
+                definir_contexto_ciclo(None)
+                try:
+                    sizing_c = dimensionar_pelo_plano(
+                        entry, stop, ativo_alvo, plano_c)
+                finally:
+                    definir_contexto_ciclo(_ctx_ant_rep)
                 qtd_c = int(sizing_c.get("contratos") or 0)
                 if qtd_c <= 0:
                     self.log(f"⛔ Multi-Contas ('{nome_c}'): 0 contratos ({sizing_c.get('motivo_limite')}).")
@@ -28235,7 +28458,9 @@ class SmcQuantApp(ctk.CTk):
         dimensiona ordem nenhuma."""
         agora = time.time()
         cache = getattr(self, "_cache_ativo_da_fita", None)
-        if cache and (agora - cache[1]) < validade_s:
+        _aba_cache = getattr(self, "_tv_aba_conectada", None)
+        if (cache and len(cache) > 2 and cache[2] == _aba_cache
+                and (agora - cache[1]) < validade_s):
             return cache[0]
         bot = bot or getattr(self, "_tv_bot", None)
         ativo = None
@@ -28248,16 +28473,9 @@ class SmcQuantApp(ctk.CTk):
                 ativo = (str(lido).strip().upper() or None) if lido else None
             except Exception:
                 ativo = None
-        if not ativo:
-            try:
-                for _jn in (janelas_monitoradas() or []):
-                    _mj = re.search(r"\b(MNQ|MES|MGC|MBT|MYM|M2K|MCL)\b", str(_jn).upper())
-                    if _mj:
-                        ativo = _mj.group(1)
-                        break
-            except Exception:
-                pass
-        self._cache_ativo_da_fita = (ativo, agora)
+        # Sem leitura da aba, ativo desconhecido: chutar o primeiro
+        # ticker da lista rotulava a fita do MNQ como MES.
+        self._cache_ativo_da_fita = (ativo, agora, _aba_cache)
         return ativo
 
     def _guardar_negocios_para_candles(self, novos, ativo=None):
@@ -30552,7 +30770,7 @@ class SmcQuantApp(ctk.CTk):
         posicoes = carregar_posicoes()
         mexeu = False
         for p in posicoes:
-            if not _e_da_conta_ativa(p) or p.get("status") != "ABERTA":
+            if p.get("status") != "ABERTA":
                 continue
             ativo_p = p.get("ativo") or ""
             if ativo_fita and not _mesmo_contrato(ativo_p, ativo_fita):
@@ -30856,16 +31074,20 @@ class SmcQuantApp(ctk.CTk):
         n = self._ciclos_preco_cdp_igual + 1
         return (n >= CICLOS_PARA_PRECO_CONGELADO), preco, n
 
-    def _tem_fluxo_medido(self):
+    def _tem_fluxo_medido(self, ativo=None):
         """Existe negócio REGISTRADO no motor? É a única porta para o fluxo
         entrar no prompt da análise — e ela é fechada por padrão."""
+        if ativo:
+            balde = (getattr(self, "_paper_flow_by_asset", {}) or {}).get(
+                raiz_do_contrato(ativo) or str(ativo).upper())
+            return bool(balde)
         motor = getattr(self, "order_flow", None)
         try:
             return bool(motor is not None and len(getattr(motor, "ticks", []) or []))
         except Exception:
             return False
 
-    def _texto_de_order_flow(self):
+    def _texto_de_order_flow(self, ativo=None):
         """O fluxo de ordens, quando ele existe — e a verdade quando não existe.
 
         REGRA: só sai número daqui se vier de negócio observado, com tamanho.
@@ -30878,6 +31100,20 @@ class SmcQuantApp(ctk.CTk):
         Um número inventado aqui vira raciocínio dela lá, e vira decisão dele
         depois.
         """
+        if ativo:
+            # Fluxo e do ativo da janela: CVD do MES nunca entra como
+            # confirmacao do MNQ (e vice-versa).
+            balde = (getattr(self, "_paper_flow_by_asset", {}) or {}).get(
+                raiz_do_contrato(ativo) or str(ativo).upper())
+            if not balde:
+                return (f"Order Flow {str(ativo).upper()}: — (sem "
+                        "negocios medidos deste ativo ainda; fluxo de "
+                        "outro ativo nao e usado)")
+            cvd_ativo = sum(v for _ts, v in balde)
+            lado_ativo = ("Comprador" if cvd_ativo > 0 else
+                          "Vendedor" if cvd_ativo < 0 else "Neutro")
+            return (f"CVD Delta {str(ativo).upper()}: {cvd_ativo:+,.0f} "
+                    f"({lado_ativo}) · {len(balde)} negócio(s)")
         motor = getattr(self, "order_flow", None)
         if motor is None:
             return "Order Flow: motor não disponível nesta instalação"
@@ -33337,6 +33573,14 @@ class SmcQuantApp(ctk.CTk):
                          for e in ativas)) if ativas else
                      "sem estacao ativa; janela monitorada legada",
                      base=True)
+            for e in ativas:
+                if e.get("conflito_identidade"):
+                    item(f"Identidade {e.get('plataforma')}", False,
+                         str(e.get("conflito_identidade"))
+                         + "; analise segue, dimensionamento executavel "
+                         "segurado ate vincular conta de plataforma "
+                         "distinta",
+                         plataforma_nome=e.get("plataforma"))
             for e in estacoes:
                 if not e.get("ativa") and e.get("motivo_inativa"):
                     item(f"Estacao {e.get('plataforma')}", False,
@@ -34428,10 +34672,12 @@ class SmcQuantApp(ctk.CTk):
                         self.log(f"🧭 Janela '{nome_janela}' → {_ctx_estacao.prefixo_alerta()} · estação {_ctx_estacao.estacao_id} · {_ctx_estacao.execucao} · {_ctx_estacao.rotulo_sessao()}")
                     # Principal = primeira janela Tradovate vinculada,
                     # independente da conta em edicao no Plano.
-                    janela_principal = (_idx_janela == 0 and (
-                        _ctx_estacao is None or (
-                            _ctx_estacao.plataforma == "tradovate"
-                            and not _ctx_estacao.somente_analise)))
+                    # N janelas: cada estacao Tradovate e principal da
+                    # SUA conta (sync, tela parada, ativo lido dela).
+                    janela_principal = (
+                        (_ctx_estacao is not None
+                         and _ctx_estacao.plataforma == "tradovate")
+                        or (_idx_janela == 0 and _ctx_estacao is None))
                     est = estados_janela.setdefault(nome_janela, novo_estado_janela())
                     sinal_ativo = est["sinal_ativo"]
                     hash_captura_anterior = est["hash_captura_anterior"]
@@ -34684,6 +34930,10 @@ class SmcQuantApp(ctk.CTk):
                         # exatamente isso — nada é inventado para preencher.
                         try:
                             with self._trava_coleta_fluxo:
+                                _ctx_fluxo = contexto_ciclo_atual()
+                                if (_ctx_fluxo is not None
+                                        and _ctx_fluxo.plataforma == "tradovate"):
+                                    self._tv_conectar(_ctx_fluxo.titulo_janela)
                                 _n_fluxo, _ = self._coletar_order_flow()
                             if _n_fluxo:
                                 self.log(f"📶 Fluxo: {_n_fluxo} negócio(s) novos "
@@ -34714,9 +34964,7 @@ class SmcQuantApp(ctk.CTk):
                                         or str(_ativo_fita or "").upper())):
                                 self._medir_atr_em_observacao(
                                     _ativo_est, tempos_segundos=_tf_segundos,
-                                    contrato_estacao=(
-                                        _ctx_atr.ativo_esperado
-                                        if _ctx_atr else None),
+                                    contrato_estacao=_ativo_est,
                                     plataforma_estacao=(
                                         _ctx_atr.plataforma
                                         if _ctx_atr else None))
@@ -34881,7 +35129,7 @@ class SmcQuantApp(ctk.CTk):
                             # acontecer é ela receber um delta inventado e
                             # tratá-lo como confirmação.
                             + (f"\n--- FLUXO DE ORDENS MEDIDO NA FITA ---\n"
-                               f"{self._texto_de_order_flow()}\n"
+                               f"{self._texto_de_order_flow((contexto_ciclo_atual().ativo_esperado if contexto_ciclo_atual() is not None else None) or est.get('ultimo_ativo'))}\n"
                                + (f"{self.predictive_engine.gerar_insight_preditivo(getattr(self, '_ultimo_ativo_lido', None) or 'GERAL', getattr(self, '_ultimo_preco_lido', None) or 0.0)}\n"
                                   if getattr(self, "predictive_engine", None) is not None else "")
                                + "Use isto como CONFIRMAÇÃO da entrada dentro do "
@@ -34889,7 +35137,7 @@ class SmcQuantApp(ctk.CTk):
                                "motivo principal do cenário. Delta contra a "
                                "direção da estrutura é motivo para HOLD, não "
                                "para inverter a mão.\n\n"
-                               if self._tem_fluxo_medido() else "")
+                               if self._tem_fluxo_medido((contexto_ciclo_atual().ativo_esperado if contexto_ciclo_atual() is not None else None) or est.get('ultimo_ativo')) else "")
                             + f"ÚLTIMO ESTADO DO LEDGER:\n{ledger_text_memory}\n"
                             f"CONTEXTO DA TELA: {DICAS_PLATAFORMA.get(self.plataforma_atual, DICAS_PLATAFORMA['outra'])}\n"
                             + (f"ESTAÇÃO: {contexto_ciclo_atual().prefixo_alerta()} · ativo esperado {contexto_ciclo_atual().ativo_esperado} · execução {contexto_ciclo_atual().execucao}. Declare a conta selecionada lida na tela.\n"

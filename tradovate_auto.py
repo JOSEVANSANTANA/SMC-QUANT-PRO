@@ -640,18 +640,23 @@ class TradovateAuto:
             for aba in abas:
                 if str(aba.get("id")) == str(id_preferida):
                     self.log(f"   🎯 aba de execução: '{(aba.get('title') or '')[:40]}' "
-                             "(a primeira da lista de gráficos).")
+                             "(a janela da estação).")
+                    self.aba_id = aba.get("id")
                     return aba.get("webSocketDebuggerUrl")
-            self.log("   ⚠️ a aba da primeira janela monitorada não está mais "
-                     "aberta — usando outra aba da Tradovate para digitar a "
-                     "ordem. O instrumento é conferido no ticket de qualquer "
-                     "jeito, antes de enviar.")
+            # N janelas/N contas: aba da estacao fechada NAO cai para
+            # outra aba, que e outra conta. Sem aba exata, sem ordem.
+            self.log("   ⛔ a aba da estação não está aberta — não uso "
+                     "outra aba da Tradovate, que é outra conta.")
+            return None
         if len(abas) > 1 and not id_preferida:
             self.log(f"   ℹ️ {len(abas)} abas da Tradovate abertas e nenhuma "
                      "indicada — vou digitar na primeira que o Chrome listar.")
-        return abas[0].get("webSocketDebuggerUrl") if abas else None
+        if abas:
+            self.aba_id = abas[0].get("id")
+            return abas[0].get("webSocketDebuggerUrl")
+        return None
 
-    def conectar(self, id_aba=None):
+    def conectar(self, id_aba=None, aba_id=None):
         """Abre o WebSocket CDP na aba da Tradovate. Retorna True/False."""
         if not self.chrome_ligado():
             if not self._aviso_cdp_ausente:
@@ -660,7 +665,7 @@ class TradovateAuto:
                 self._aviso_cdp_ausente = True
             return False
         self._aviso_cdp_ausente = False
-        ws_url = self.descobrir_aba_tradovate(id_aba)
+        ws_url = self.descobrir_aba_tradovate(id_aba or aba_id)
         if not ws_url:
             self.log("❌ Nenhuma aba da Tradovate encontrada. Abra trader.tradovate.com "
                      "na janela de depuração e tente de novo.")
