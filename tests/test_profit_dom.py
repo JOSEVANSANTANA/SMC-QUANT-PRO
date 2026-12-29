@@ -28,6 +28,14 @@ class TestLocalizar(unittest.TestCase):
             self.assertEqual(p["preco"][1], 877 + dy + dom.DY_PRECO)
             self.assertGreater(p["zerar"][0], p["compra"][0])
 
+    def test_botoes_cortados_pela_escada(self):
+        cortada = pb.imagem_sintetica(1920, 1032, FUNDO, [
+            (1654, 876, 1714, 888, LARANJA), (1720, 876, 1780, 888, LARANJA),
+            (1786, 876, 1846, 888, VERMELHO)])
+        p = dom.localizar_dom(cortada)
+        self.assertEqual(p["compra"][1], 882)
+        self.assertEqual(p["preco"][1], 878 + dom.DY_PRECO)
+
     def test_sem_rodape_bloqueia(self):
         with self.assertRaises(pb.BoletaBloqueada):
             dom.localizar_dom(pb.imagem_sintetica(1920, 1032, FUNDO, []))
@@ -48,6 +56,12 @@ class TestTravas(unittest.TestCase):
 
     def test_tudo_certo(self):
         self.assertEqual(self.motivos(), [])
+
+    def test_linha_oculta_envia_e_sem_estrategia_nao(self):
+        args = ("Sim 70237203", boleta(), "70237203", "prova smc 100")
+        self.assertEqual(dom.motivos_para_nao_enviar(*args, ""), [])
+        self.assertTrue(dom.motivos_para_nao_enviar(
+            *args, "Estrat. <Nenhuma Estrategia>"))
 
     def test_superdom_na_conta_real_nao_envia(self):
         self.assertTrue(self.motivos("2930144 JOSEVAN CERQUEI"))

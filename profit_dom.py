@@ -16,7 +16,7 @@ VERMELHO = lambda r, g, b: r >= 180 and g <= 80 and b <= 80
 DY_QTD, DY_PRECO, DY_ESTRATEGIA = 47, 73, 99
 
 
-def _caixas(imagem, cor, x_min, largura=(48, 74), altura=(13, 23)):
+def _caixas(imagem, cor, x_min, largura=(48, 74), altura=(8, 23)):
     """Retangulos preenchidos de uma cor, do tamanho dos botoes do DOM."""
     larg, px = imagem.largura, imagem.pixels
     alvo = set()
@@ -59,10 +59,14 @@ def localizar_dom(imagem):
             ["rodape do SuperDOM nao localizado (%d): deixe o SuperDOM "
              "inteiro visivel" % len(achados)])
     compra, zerar = achados[0]
-    cx, cy = compra[0] + compra[2] // 2, compra[1] + compra[3] // 2
+    # a escada pode cobrir o topo dos botoes (29/12): a borda de baixo e
+    # que nao muda; o clique vai no meio do que esta visivel
+    cx, cy = compra[0] + compra[2] // 2, compra[1] + compra[3] - 10
+    visivel = compra[1] + compra[3] // 2
     zx = zerar[0] + zerar[2] // 2
     meio = (cx + zx) // 2
-    return {"compra": (cx, cy), "venda": (zx, cy + 22), "zerar": (zx, cy),
+    return {"compra": (cx, visivel), "venda": (zx, cy + 22),
+            "zerar": (zx, visivel),
             "qtd": (meio, cy + DY_QTD), "preco": (meio, cy + DY_PRECO),
             # Qtd e Preco num recorte so: a caixinha sozinha o OCR nao le
             "rect_campos": (cx - 28, cy + DY_QTD - 11, zx + 8, cy + DY_QTD + 37),
@@ -116,9 +120,11 @@ def motivos_para_nao_enviar(texto_conta, boleta, conta_esperada, estrategia,
                if o.get("status") in ("trabalhando", "parcial")]
     if abertas:
         motivos.append("ja existe ordem aberta")
-    if estrategia.lower() not in str(texto_estrategia or "").lower():
-        motivos.append("estrategia '%s' nao aparece no SuperDOM: sem stop e "
-                       "alvo confirmados, nao envio" % estrategia)
+    # Josevan 29/12: a linha nao precisa estar visivel; ele mantem a
+    # estrategia selecionada. So barra quando se le que nao ha nenhuma.
+    if "nenhuma" in str(texto_estrategia or "").lower():
+        motivos.append("SuperDOM sem estrategia selecionada: a ordem entraria "
+                       "sem stop; selecione '%s'" % estrategia)
     return motivos
 
 
