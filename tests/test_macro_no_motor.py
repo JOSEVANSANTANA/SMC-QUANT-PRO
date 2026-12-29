@@ -202,7 +202,7 @@ class TestOMotorRECEBEIssoDeVerdade(unittest.TestCase):
         self.assertIn("ajuste_por_evento_macro(eventos_macro)", fonte)
         i = fonte.index("ajuste_por_evento_macro(eventos_macro)")
         # e o ajuste tem de vir ANTES do piso de qualidade decidir
-        depois = fonte[i:i + 2500]
+        depois = fonte[i:]
         self.assertIn("avaliar_piso_de_qualidade(", depois,
                       "o desconto macro precisa acontecer antes de o piso "
                       "decidir, senão ele não barra nada")

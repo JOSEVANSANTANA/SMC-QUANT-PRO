@@ -25860,8 +25860,8 @@ class SmcQuantApp(ctk.CTk):
             _dd = getattr(self, "_dedupe_avisos", None)
             if _dd is None and _intencao_estado:
                 _dd = self._dedupe_avisos = DedupeAvisos()
-            if not _dd or _dd.deve_avisar(f"cancelamento:{quais}", aviso,
-                                          cooldown_s=3600):
+            if not _dd or _dd.deve_avisar(f"incerto:{pos.get('id') or aviso}",
+                                          aviso, cooldown_s=3600):
                 self._chat_feed(aviso)
             self._notificar_desktop(
                 f"⚠️ Desfecho incerto — {pos['direcao']} {pos['ativo']}",
@@ -27054,7 +27054,7 @@ class SmcQuantApp(ctk.CTk):
                     direcao, entry, stop, alvo, qtd, ativo, sinal_id,
                     probabilidade, qtd_parcial, alvo_runner, dry, tick,
                     usar_trail, _vt, _dd_resta, news_enabled,
-                    news_analysis, _rr)
+                    news_analysis, _rr, exigir_trail=exigir_trail)
             finally:
                 definir_contexto_ciclo(None)
 
@@ -27065,7 +27065,8 @@ class SmcQuantApp(ctk.CTk):
                                   ativo, sinal_id, probabilidade,
                                   qtd_parcial, alvo_runner, dry, tick,
                                   usar_trail, _vt, _dd_resta,
-                              news_enabled, news_analysis, _rr):
+                              news_enabled, news_analysis, _rr,
+                              exigir_trail=False):
         try:
             bot = self._tv_conectar()
             if not bot:

@@ -273,7 +273,7 @@ class TestAConferenciaEDoCONTRATOEnaoDaConta(unittest.TestCase):
     def test_a_leitura_de_ordens_traz_o_ticker_de_cada_linha(self):
         fonte = self._fonte()
         i = fonte.index("_JS_ORDENS_VIVAS = r")
-        js = fonte[i:i + 3500]
+        js = fonte[i:fonte.index('"""', fonte.index('"""', i) + 3)]
         self.assertIn("reTicker", js)
         self.assertIn("por_ativo:porAtivo", js)
 

@@ -137,18 +137,9 @@ class TestOQueEleVEQuandoElaOperaSozinha(unittest.TestCase):
         return fonte_do_arquivo()
 
     def test_o_whatsapp_para_de_perguntar_o_que_ja_foi_decidido(self):
-        """Mandar 'deseja acatar?' para o celular de alguém cuja ordem já está
-        na plataforma é pior que não mandar nada."""
-        fonte = self._fonte()
-        # O texto mudou de tempo verbal na v2.46.2: ele sai ANTES do envio, e
-        # dizer "EXECUTADO" ali era afirmar um fato que ainda não existia.
-        self.assertIn("VAI EXECUTAR SOZINHA", fonte)
-        i = fonte.index("VAI EXECUTAR SOZINHA")
-        bloco = fonte[i - 900:i + 900]
-        self.assertIn("_modo_autonomo()", bloco)
-        self.assertIn("Deseja acatar este cenário", bloco,
-                      "o texto antigo tem de continuar existindo para o modo "
-                      "assistido")
+        corpo = funcao_inteira(self._fonte(), "_loop_robo_quant")
+        for trecho in ("VAI EXECUTAR SOZINHA", "_modo_autonomo()", "Deseja acatar este cenário"):
+            self.assertIn(trecho, corpo)
 
     def test_o_interruptor_DIZ_que_opera_sozinha(self):
         """Ele deixou de significar 'envia quando você acatar'. Quem ligar
@@ -158,9 +149,7 @@ class TestOQueEleVEQuandoElaOperaSozinha(unittest.TestCase):
         self.assertIn("OPERA SOZINHA — acata e envia", fonte)
 
     def test_ligar_a_automacao_avisa_no_registro_e_na_conversa(self):
-        fonte = self._fonte()
-        i = fonte.index("def _tv_salvar_prefs(")
-        bloco = fonte[i:i + 2000]
+        bloco = funcao_inteira(self._fonte(), "_tv_salvar_prefs")
         self.assertIn("MODO AUTÔNOMO ATIVO", bloco)
         self.assertIn("_chat_feed(", bloco)
 
@@ -174,8 +163,8 @@ class TestOQueEleVEQuandoElaOperaSozinha(unittest.TestCase):
         self.assertIn("MODO ASSISTIDO", bloco)
 
     def test_o_aviso_de_tela_nao_oferece_botao_de_decidir_o_que_ja_foi(self):
-        fonte = self._fonte()
-        self.assertIn("sinal_id=None if _autonomo_anuncio else novo_sinal_id", fonte)
+        self.assertIn("sinal_id=None if (_autonomo_anuncio or _bloqueio_autonomo) else novo_sinal_id",
+                      self._fonte())
 
     def test_ela_avisa_ANTES_de_mandar_a_ordem(self):
         """Se o envio falhar, o aviso já existe. O contrário deixaria ordem na
@@ -322,46 +311,16 @@ class TestNaoEmpilharOrdemNaCorretora(unittest.TestCase):
                         "o carimbo tem de vir ANTES do clique em Enviar")
 
     def test_o_carimbo_so_e_desfeito_quando_a_falha_e_PROVADA(self):
-        """`incerto` e `exposto` são casos em que a ordem PODE estar lá.
-
-        TRÊS LUGARES DESFAZEM O CARIMBO, e cada um tem a sua prova:
-
-          · ANTES DO CLIQUE, sem conexão com a Tradovate;
-          · ANTES DO CLIQUE, quando a conferência contra a plataforma recusa
-            o envio. A prova aqui é a mais forte que existe: a função volta
-            sem nunca ter chegado ao `enviar_ordem_com_atm`.
-          · DEPOIS DO ENVIO, e só com o resultado dizendo `ok=False`, sem
-            `incerto` e sem `exposto`.
-
-        O teste enumera TODOS os pontos que desfazem — se aparecer um
-        quarto, sem prova, ele reprova."""
-        fonte = fonte_do_arquivo()
-        corpo = funcao_inteira(fonte, "_tv_enviar_bracket")
-        alvo = "self._desmarcar_ordem_na_corretora(sinal_id)"
-        posicoes = []
-        i = corpo.find(alvo)
-        while i != -1:
-            posicoes.append(i)
-            i = corpo.find(alvo, i + 1)
-        self.assertEqual(len(posicoes), 3,
-                         "só três lugares provados podem desfazer o carimbo")
-
-        # (1) sem conexão, antes de qualquer clique
+        corpo = funcao_inteira(fonte_do_arquivo(), "_tv_enviar_bracket")
+        alvo = "self._marcar_nao_enviada("
+        posicoes = [i for i in range(len(corpo)) if corpo.startswith(alvo, i)]
+        self.assertEqual(len(posicoes), 3, "só três lugares provados podem desfazer o carimbo")
         self.assertIn("falha_conexao_antes_do_clique", corpo[:posicoes[0]][-900:])
-        # (2) recusa da conferência de plataforma, também antes do clique
-        antes = corpo[:posicoes[1]]
-        self.assertIn("NÃO MANDEI A ORDEM", antes[-900:])
-        self.assertLess(posicoes[1], corpo.index("bot.enviar_ordem_com_atm("),
-                        "esta é a que volta SEM ter clicado")
-
-        # (3) o de depois do envio — a prova tem de ser tripla
+        self.assertIn("NÃO MANDEI A ORDEM", corpo[:posicoes[1]][-900:])
+        self.assertLess(posicoes[1], corpo.index("bot.enviar_ordem_com_atm("))
         bloco = corpo[posicoes[2] - 700:posicoes[2]]
-        self.assertIn('not res.get("ok")', bloco)
-        self.assertIn('not res.get("incerto")', bloco,
-                      "se eu NÃO SEI se saiu, tenho de tratar como se tivesse "
-                      "saído — empilhar em cima do que existe é pior")
-        self.assertIn('not res.get("exposto")', bloco,
-                      "entrada enviada sem proteção é ordem na corretora")
+        for trecho in ('not res.get("ok")', 'not res.get("incerto")', 'not res.get("exposto")'):
+            self.assertIn(trecho, bloco)
 
     def test_cancelar_no_diario_NAO_cancela_na_corretora_e_isso_e_dito(self):
         """'Cancelada' no meu registro com a ordem viva na plataforma é a pior

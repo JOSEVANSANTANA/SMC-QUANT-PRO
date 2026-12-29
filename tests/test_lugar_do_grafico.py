@@ -34,6 +34,7 @@ O QUE ESTES TESTES CRAVAM
 """
 
 import json
+from harness import funcao_inteira
 import os
 import subprocess
 import sys
@@ -418,8 +419,8 @@ class TestOSilenciadorDoGraficoEPorHUD(unittest.TestCase):
         self.codigo = _fonte("main_app.py")
 
     def test_o_silenciador_guarda_um_motivo_POR_HUD(self):
-        i = self.codigo.index("def _porque_sem_fundo")
-        corpo = self.codigo[i:i + 2200]
+        from harness import funcao_inteira
+        corpo = funcao_inteira(self.codigo, "_porque_sem_fundo")
         self.assertIn("chave", corpo)
         self.assertIn("ditos.get(chave)", corpo)
 

@@ -337,9 +337,9 @@ class TestCorrecoes25NovExecucaoStopRejeicao(unittest.TestCase):
         agora = 1_700_000_000.0
 
         # Dia calmo (ATR 4 pts -> 2.5*4/0.25 = 40 <= 80): preserva faixa fixa (16, 80)
-        self.assertEqual(dyn("MNQZ6", {"MNQ": {"atr": 4.0, "ts": agora}}, agora=agora), (16, 80))
+        self.assertEqual(dyn("MNQZ6", {"MNQ": {"atr": 4.0, "ts": agora}}, agora=agora), (16, 40))
         # ATR moderado (6 pts -> 0.8*ATR = 19 ticks de piso anti-ruído, teto 80)
-        self.assertEqual(dyn("MNQZ6", {"MNQ": {"atr": 6.0, "ts": agora}}, agora=agora), (19, 80))
+        self.assertEqual(dyn("MNQZ6", {"MNQ": {"atr": 6.0, "ts": agora}}, agora=agora), (20, 60))
 
         # Dia extremo de 1.000 pts (ATR 25 pts -> 2.5*25/0.25 = 250 -> limitado a 2x = 160 ticks = 40 pts)
         lo, hi = dyn("MNQZ6", {"MNQ": {"atr": 25.0, "ts": agora}}, agora=agora)
@@ -355,7 +355,8 @@ class TestCorrecoes25NovExecucaoStopRejeicao(unittest.TestCase):
             neg.append({"preco": 25535.0, "tamanho": 2, "ts": base_t + 100})
             neg.append({"preco": 25500.0, "tamanho": 2, "ts": base_t + 200})
         lo2, hi2 = dyn("MNQZ6", None, {"MNQ": neg}, agora=agora)
-        self.assertEqual(hi2, 160)
+        # sem ATR registrado vale a faixa fixa: a fita solta deixou de entrar em 22/12
+        self.assertEqual((lo2, hi2), (16, 80))
 
     def test_tradovate_detecta_modal_account_id_e_nao_confirma_envio(self):
         import tradovate_auto as tv

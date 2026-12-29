@@ -162,17 +162,21 @@ class AAbaQueRecebeAOrdemDeixaDeSerSorteada(unittest.TestCase):
                         "primeira aba que o Chrome listar")
 
     def test_quando_a_aba_preferida_sumiu_ele_DIZ_e_segue(self):
-        """Parar de operar porque uma aba foi fechada seria pior que a doença.
-        Mas seguir em silêncio é como o ticket da aba 'bitcoins' apareceu com
-        MESU6 dentro sem ninguém entender."""
-        corpo = funcao_inteira(self._fonte_tv(), "descobrir_aba_tradovate")
-        self.assertIn("não está mais", corpo)
-        self.assertIn("conferido no ticket", corpo)
+        """Desde 28/12 ele diz e NÃO segue: outra aba é outra conta."""
+        import sys
+        sys.path.insert(0, RAIZ)
+        import tradovate_auto
+        ditos = []
+        bot = tradovate_auto.TradovateAuto.__new__(tradovate_auto.TradovateAuto)
+        bot.log = ditos.append
+        bot._http_json = lambda _c: [{"type": "page", "url": "https://trader.tradovate.com",
+                                      "id": "outra", "webSocketDebuggerUrl": "ws://outra"}]
+        self.assertIsNone(bot.descobrir_aba_tradovate("aba-da-estacao"))
+        self.assertIn("outra conta", " ".join(ditos))
 
     def test_conectar_aceita_e_repassa_a_aba(self):
         corpo = funcao_inteira(self._fonte_tv(), "conectar")
-        self.assertIn("id_aba", corpo)
-        self.assertIn("descobrir_aba_tradovate(id_aba)", corpo)
+        self.assertIn("descobrir_aba_tradovate(id_aba or aba_id)", corpo)
 
     def test_a_aba_de_execucao_vem_da_PRIMEIRA_janela_monitorada(self):
         corpo = funcao_inteira(_fonte(), "_aba_de_execucao")
@@ -190,7 +194,8 @@ class AAbaQueRecebeAOrdemDeixaDeSerSorteada(unittest.TestCase):
 
     def test_o_motor_passa_a_aba_ao_conectar(self):
         corpo = funcao_inteira(_fonte(), "_tv_conectar")
-        self.assertIn("bot.conectar(self._aba_de_execucao())", corpo)
+        self.assertIn("_aba_desejada = self._aba_de_execucao(", corpo)
+        self.assertIn("bot.conectar(_aba_desejada)", corpo)
 
     def test_o_instrumento_continua_conferido_no_ticket_antes_de_enviar(self):
         """A escolha da aba NÃO substitui esta trava. É ela que impede a ordem

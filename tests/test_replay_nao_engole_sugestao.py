@@ -156,6 +156,10 @@ class TestNenhumRamoDeixaVariavelSoltaNoCicloDeAnalise(unittest.TestCase):
         arvore = ast.parse(fonte_do_arquivo())
         desequilibrados = []
         for no in _ifs_com_else(arvore):
+            # ramo que sai do laço não entrega variável para frente
+            if any(b and isinstance(b[-1], (ast.Continue, ast.Return, ast.Raise, ast.Break))
+                   for b in (no.body, no.orelse)):
+                continue
             seguros = _nomes_definidos_antes(arvore, no)
             corpo = _nomes_atribuidos(no.body) | seguros
             senao = _nomes_atribuidos(no.orelse) | seguros

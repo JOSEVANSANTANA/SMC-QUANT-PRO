@@ -119,22 +119,11 @@ class TestOCarimboVemANTESDoClique(unittest.TestCase):
         self.assertIn("def _desmarcar_ordem_na_corretora", fonte)
 
     def test_so_desfaz_quando_a_falha_e_PROVADA(self):
-        """`incerto` e `exposto` são casos em que a ordem PODE estar lá. Nos
-        dois o carimbo fica: supor que existe custa uma oportunidade; supor
-        que não existe custa a conta."""
-        fonte = fonte_do_arquivo()
-        # O PRIMEIRO ponto que desfaz o carimbo passou a ser a recusa da
-        # conferência contra a plataforma, que volta ANTES de qualquer clique
-        # — prova mais forte do que qualquer campo de resultado. Este teste
-        # continua sendo sobre o ponto de DEPOIS do envio, que é onde
-        # `incerto` e `exposto` existem para pesar.
-        corpo = funcao_inteira(fonte, "_tv_enviar_bracket")
-        i = corpo.index("_desmarcar_ordem_na_corretora(sinal_id)",
-                        corpo.index("bot.enviar_ordem_com_atm("))
+        corpo = funcao_inteira(fonte_do_arquivo(), "_tv_enviar_bracket")
+        i = corpo.index("self._marcar_nao_enviada(", corpo.index("bot.enviar_ordem_com_atm("))
         trecho = _sem_comentarios(corpo[max(0, i - 700):i])
-        self.assertIn('not res.get("ok")', trecho)
-        self.assertIn('not res.get("incerto")', trecho)
-        self.assertIn('not res.get("exposto")', trecho)
+        for regra in ('not res.get("ok")', 'not res.get("incerto")', 'not res.get("exposto")'):
+            self.assertIn(regra, trecho)
 
 
 class TestAExcecaoDeixaDeSerMuda(unittest.TestCase):

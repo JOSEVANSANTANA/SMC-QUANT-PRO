@@ -55,8 +55,9 @@ class TestNaoDizerQueSubiuSemTerSubido(unittest.TestCase):
         de receber resposta na porta 3939."""
         ligacoes = [l.strip() for l in FONTE.splitlines()
                     if "self.motor_confirmado = True" in l]
-        self.assertEqual(len(ligacoes), 1,
-                         "há mais de um lugar declarando o motor confirmado")
+        # 2 desde 20/12: porta respondendo, e duplicado que sai com o motor de pé.
+        self.assertEqual(len(ligacoes), 2,
+                         "apareceu um lugar novo declarando o motor confirmado")
         corpo = _corpo("_poll_status_qr")
         self.assertIn("self.motor_confirmado = True", corpo)
         self.assertIn("primeira_conexao_ok", corpo)
@@ -79,17 +80,25 @@ def _liberar(mapa_pid_nome, porta=3939):
     processo nenhum de verdade."""
     import plataforma
     originais = (plataforma._pids_na_porta, plataforma._nome_do_processo,
-                 plataforma.os.kill, plataforma.time.sleep)
+                 plataforma.os.kill, plataforma.time.sleep,
+                 plataforma.subprocess.run)
     mortos_de_fato = []
+    presos = set(mapa_pid_nome)
+
+    def _taskkill(args, *a, **k):
+        presos.discard(int(args[2]))
+        return type("R", (), {"returncode": 0})()
     try:
-        plataforma._pids_na_porta = lambda p: sorted(mapa_pid_nome)
+        plataforma._pids_na_porta = lambda p: sorted(presos)
         plataforma._nome_do_processo = lambda pid: mapa_pid_nome.get(pid, "")
-        plataforma.os.kill = lambda pid, sinal: mortos_de_fato.append(pid)
+        plataforma.os.kill = lambda pid, sinal: (mortos_de_fato.append(pid), presos.discard(pid))
         plataforma.time.sleep = lambda _s: None
+        plataforma.subprocess.run = _taskkill
         resultado = plataforma.liberar_porta(porta, so_processos=("node",))
     finally:
         (plataforma._pids_na_porta, plataforma._nome_do_processo,
-         plataforma.os.kill, plataforma.time.sleep) = originais
+         plataforma.os.kill, plataforma.time.sleep,
+         plataforma.subprocess.run) = originais
     return resultado
 
 

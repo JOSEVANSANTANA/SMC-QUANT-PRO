@@ -35,6 +35,25 @@ from harness import carregar, fonte_do_arquivo, requests_ou_pular
 PORTA = 11434
 
 
+class _NaPortaFalsa:
+    """Desvia localhost:11434 para o Ollama de mentira."""
+
+    def __init__(self, real, porta):
+        self._real, self._porta = real, porta
+
+    def _url(self, url):
+        return url.replace("localhost:11434", f"127.0.0.1:{self._porta}")
+
+    def get(self, url, *a, **k):
+        return self._real.get(self._url(url), *a, **k)
+
+    def post(self, url, *a, **k):
+        return self._real.post(self._url(url), *a, **k)
+
+    def __getattr__(self, nome):
+        return getattr(self._real, nome)
+
+
 class _ImagemFalsa:
     """Uma imagem que grava bytes reconhecíveis, sem depender do Pillow.
 
@@ -114,7 +133,8 @@ class BaseComOllamaFalso(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.servidor = _ServidorCalado(("127.0.0.1", PORTA), _Ollama)
+        cls.servidor = _ServidorCalado(("127.0.0.1", 0), _Ollama)
+        BaseComOllamaFalso.porta = cls.servidor.server_address[1]
         cls.thread = threading.Thread(target=cls.servidor.serve_forever,
                                       daemon=True)
         cls.thread.start()
@@ -141,7 +161,7 @@ class BaseComOllamaFalso(unittest.TestCase):
         # confere o que foi enviado — ou seja, exercita o caminho HTTP de
         # verdade. Sem a biblioteca, ele PULA dizendo por quê, em vez de
         # falhar como se o programa estivesse quebrado.
-        requests = requests_ou_pular()
+        requests = _NaPortaFalsa(requests_ou_pular(), self.porta)
         return carregar(
             ["_RAM_NAO_INFORMADA", "MODELO_VISAO_LOCAL", "MODELO_VISAO_LOCAL_LEVE",
              "modelo_visao_recomendado", "LADO_MAX_VISAO_LOCAL",

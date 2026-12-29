@@ -173,8 +173,8 @@ class TestOFluxoSoEntraNoPromptQuandoEMedido(unittest.TestCase):
     def test_o_prompt_da_analise_so_recebe_fluxo_por_essa_porta(self):
         fonte = fonte_do_arquivo()
         i = fonte.index("FLUXO DE ORDENS MEDIDO NA FITA")
-        trecho = fonte[i:i + 1200]
-        self.assertIn("_tem_fluxo_medido()", trecho)
+        trecho = fonte[i:fonte.index("\n", fonte.index("_tem_fluxo_medido(", i))]
+        self.assertLess(trecho.count("\n"), 15, "a porta do fluxo saiu de perto do bloco")
 
     def test_o_prompt_manda_usar_fluxo_como_CONFIRMACAO_e_nao_como_motivo(self):
         """Foi o pedido dele desde o começo: SMC é a metodologia principal,

@@ -38,6 +38,33 @@ def _arvore(caminho=None):
     return fonte, ast.parse(fonte)
 
 
+_APOIO = ("contexto_ciclo_atual", "definir_contexto_ciclo",
+          "chave_atr_do_ativo", "timeframe_detectado_ultimo")
+
+
+def _importados_locais(arvore, usados):
+    """Nomes que o main_app importa de módulos DESTE projeto (chat_estado,
+    estacoes...), inclusive dentro de `try:`, e que o trecho usa."""
+    import importlib
+    nos = []
+    for no in arvore.body:
+        nos.extend(no.body if isinstance(no, ast.Try) else [no])
+    achados = {}
+    for no in nos:
+        if isinstance(no, ast.ImportFrom) and no.module:
+            pares = [(a.asname or a.name, no.module, a.name) for a in no.names]
+        elif isinstance(no, ast.Import):
+            pares = [(a.asname or a.name, a.name, None) for a in no.names]
+        else:
+            continue
+        for destino, modulo, atributo in pares:
+            if destino in usados and os.path.exists(
+                    os.path.join(RAIZ, modulo + ".py")):
+                m = importlib.import_module(modulo)
+                achados[destino] = getattr(m, atributo) if atributo else m
+    return achados
+
+
 def carregar(nomes, stubs=None, caminho=None):
     """Devolve um namespace com `nomes` (funções, classes ou constantes de
     módulo) definidos, na ordem em que aparecem no arquivo.
@@ -89,12 +116,21 @@ def carregar(nomes, stubs=None, caminho=None):
         elif isinstance(no, ast.Assign) and any(
                 isinstance(t, ast.Name) and t.id in procurados for t in no.targets):
             fila.append(no)
+    # Funções de apoio (contexto do ciclo, chave do ATR, tempo detectado):
+    # entram sozinhas, como as constantes, a menos que o teste as substitua.
+    apoio = {no.name: no for no in arvore.body
+             if isinstance(no, ast.FunctionDef) and no.name in _APOIO
+             and no.name not in (stubs or {})}
+    usados = set()
     while fila:
         atual = fila.pop()
         for usado in _nomes_usados(atual):
-            if usado in constantes and usado not in necessarias and usado not in procurados:
+            usados.add(usado)
+            if usado in necessarias or usado in procurados:
+                continue
+            if usado in constantes or usado in apoio:
                 necessarias.add(usado)
-                fila.append(constantes[usado])
+                fila.append(apoio.get(usado) or constantes[usado])
 
     for no in arvore.body:
         alvo = None
@@ -119,8 +155,11 @@ def carregar(nomes, stubs=None, caminho=None):
     import datetime
     import json
     import math
+    import threading
     import time
-    ns.update({"datetime": datetime, "json": json, "math": math, "time": time})
+    ns.update({"datetime": datetime, "json": json, "math": math, "time": time,
+               "threading": threading})
+    ns.update(_importados_locais(arvore, usados))
     ns.update(stubs or {})
     exec("".join(trechos), ns)
     return ns
@@ -151,11 +190,16 @@ def funcao_inteira(codigo, nome):
     projeto. Com a função inteira, acrescentar linha no meio não quebra nada,
     e APAGAR a regra quebra — que é o que se queria desde o começo.
     """
+    partes = {}
     for no in ast.walk(ast.parse(codigo)):
-        if isinstance(no, (ast.FunctionDef, ast.AsyncFunctionDef)) and no.name == nome:
+        if (isinstance(no, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and no.name in (nome, nome + "_tarefa") and no.name not in partes):
             linhas = codigo.splitlines(keepends=True)
-            return "".join(linhas[no.lineno - 1:no.end_lineno])
-    raise AssertionError(f"não achei a função {nome}")
+            partes[no.name] = "".join(linhas[no.lineno - 1:no.end_lineno])
+    if nome not in partes:
+        raise AssertionError(f"não achei a função {nome}")
+    # O corpo que roda em outra thread (`<nome>_tarefa`) é a mesma função.
+    return partes[nome] + partes.get(nome + "_tarefa", "")
 
 
 def pular_se_faltar(*relativos):

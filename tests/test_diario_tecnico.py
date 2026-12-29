@@ -224,11 +224,9 @@ class TestOsEventosQueDecidemDINHEIROEstaoGravados(unittest.TestCase):
         self.assertLess(i_init, i_uso)
 
     def test_o_ciclo_registra_o_preco_lido(self):
-        """Sem a chamada no loop, a função existe e ninguém a usa — e a
-        série de preço volta a não existir, que é o buraco que este log
-        veio fechar."""
         corpo = funcao_inteira(fonte_do_arquivo(), "_loop_robo_quant")
-        self.assertIn("registrar_preco_do_ciclo(ativo, preco)", corpo)
+        i = corpo.index("registrar_preco_do_ciclo(")
+        self.assertEqual("".join(corpo[i:i + 80].split())[:36], "registrar_preco_do_ciclo(ativo,preco")
 
 
 class TestOBotaoDeExportar(unittest.TestCase):

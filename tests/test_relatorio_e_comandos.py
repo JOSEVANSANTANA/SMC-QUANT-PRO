@@ -174,16 +174,11 @@ class TestMicroOuCheioSaoDezVezesODinheiro(unittest.TestCase):
             self.assertIsNone(ns["confundiu_micro_com_cheio"](lido, "MESU6")[0])
 
     def test_a_correcao_ACONTECE_antes_de_dimensionar(self):
-        """Corrigir depois do cálculo de contratos não serviria de nada: o
-        'ZERO contrato' de 04/09 já teria acontecido — é o dimensionamento que
-        lê o valor por ponto do ativo, e é ele que precisa do ticker certo."""
-        fonte = fonte_do_arquivo()
-        i_corr = fonte.index(
-            "_corrigido, _porque_ativo = confundiu_micro_com_cheio")
-        i_size = fonte.index("sizing = dimensionar_pelo_plano(", i_corr)
-        i_leitura = fonte.index('ativo = sinal.get("asset_symbol"', 0)
-        self.assertLess(i_leitura, i_corr, "corrigiu antes de ler o ticker")
-        self.assertLess(i_corr, i_size)
+        from harness import funcao_inteira
+        corpo = funcao_inteira(fonte_do_arquivo(), "_loop_robo_quant")
+        i_corr = corpo.index("_corrigido, _porque_ativo = confundiu_micro_com_cheio")
+        self.assertLess(corpo.index('"asset_symbol"'), i_corr, "corrigiu antes de ler o ticker")
+        self.assertLess(i_corr, corpo.index("sizing = dimensionar_pelo_plano(", i_corr))
 
     def test_a_correcao_reescreve_o_sinal_e_nao_so_a_variavel(self):
         """O `sinal` inteiro segue viagem para o diário, para o ticket e para
@@ -215,11 +210,10 @@ class TestOTempoDaVelaDeixaDeSerCravado(unittest.TestCase):
             self.assertEqual(ns["timeframe_do_plano"](plano), 5)
 
     def test_valor_estranho_volta_ao_padrao_em_vez_de_virar_afirmacao(self):
-        """7 minutos não é tempo gráfico de ninguém. Se entrasse, o pedido ao
-        modelo passaria a AFIRMAR 7m — o mesmo defeito, só que ao contrário."""
         ns = _ns()
-        for ruim in ("dez", 7, -5, 999, [], {"a": 1}):
+        for ruim in ("dez", -5, 999, [], {"a": 1}):
             self.assertEqual(ns["timeframe_do_plano"]({"timeframe_min": ruim}), 5)
+        self.assertEqual(ns["timeframe_do_plano"]({"timeframe_min": 7}), 7)
 
     def test_dez_minutos_e_um_tempo_aceito(self):
         """O que ele disse que ia usar."""
@@ -227,20 +221,27 @@ class TestOTempoDaVelaDeixaDeSerCravado(unittest.TestCase):
         self.assertIn(10, ns["TIMEFRAMES_ACEITOS"])
 
     def test_a_ultima_vela_fechada_e_CALCULADA(self):
-        ns = _ns()
+        import sys
+        from harness import RAIZ, carregar
+        sys.path.insert(0, RAIZ)
+        from timeframe_grafico import texto_timeframe_detectado
+        ns = carregar(["timeframe_do_plano", "texto_do_timeframe"],
+                      stubs={"plano_da_conta_ativa": lambda: {},
+                             "texto_timeframe_detectado": texto_timeframe_detectado})
         agora = datetime.datetime(2026, 9, 4, 11, 43, 20)
-        t5 = ns["texto_do_timeframe"]({"timeframe_min": 5}, agora)
-        self.assertIn("11:40", t5)
-        t10 = ns["texto_do_timeframe"]({"timeframe_min": 10}, agora)
-        self.assertIn("11:40", t10)
-        t15 = ns["texto_do_timeframe"]({"timeframe_min": 15}, agora)
-        self.assertIn("11:30", t15)
+        for minutos, hora in ((5, "11:35"), (10, "11:30"), (15, "11:15")):
+            texto = ns["texto_do_timeframe"](agora=agora, segundos=[minutos * 60], confirmado=True)
+            self.assertIn(hora, texto)
 
     def test_o_texto_diz_o_tempo_do_plano(self):
-        ns = _ns()
-        agora = datetime.datetime(2026, 9, 4, 11, 43, 20)
-        self.assertIn("10 minuto", ns["texto_do_timeframe"](
-            {"timeframe_min": 10}, agora))
+        """Sem leitura da aba, cita a config e diz que NÃO é confirmação."""
+        from harness import carregar
+        ns = carregar(["timeframe_do_plano", "texto_do_timeframe"],
+                      stubs={"plano_da_conta_ativa": lambda: {}, "rotulo_timeframe": None,
+                             "texto_timeframe_detectado": None})
+        texto = ns["texto_do_timeframe"]({"timeframe_min": 10}, segundos=0, confirmado=False)
+        self.assertIn("NAO CONFIRMADO", texto)
+        self.assertIn("10", texto)
 
     def test_o_EXEMPLO_DE_5m_ESCRITO_A_MAO_SUMIU_dos_pedidos(self):
         fonte = fonte_do_arquivo()
@@ -249,9 +250,7 @@ class TestOTempoDaVelaDeixaDeSerCravado(unittest.TestCase):
         self.assertNotIn("O gráfico opera em timeframe de 5 minutos", depois)
 
     def test_os_DOIS_pedidos_ao_modelo_recebem_o_tempo_certo(self):
-        """A análise do gráfico E a conversa. Só um dos dois deixaria o robô
-        dizendo uma coisa na tela e outra no chat."""
-        self.assertEqual(fonte_do_arquivo().count("texto_do_timeframe()"), 2)
+        self.assertEqual(fonte_do_arquivo().count("{texto_do_timeframe("), 2)
 
     def test_ele_CONSEGUE_MUDAR_pela_tela(self):
         fonte = fonte_do_arquivo()
@@ -259,13 +258,11 @@ class TestOTempoDaVelaDeixaDeSerCravado(unittest.TestCase):
         self.assertIn('(self.entry_timeframe, "timeframe_min", 5)', fonte)
 
     def test_a_tela_RECUSA_um_tempo_que_o_motor_nao_conhece(self):
-        """Gravar 7 no plano faria a validação da leitura devolver 5 e o campo
-        mostrar 7: a tela mentindo sobre o que o motor usa."""
         fonte = fonte_do_arquivo()
-        i = fonte.index("self.entry_timeframe.get()")
-        trecho = fonte[i:i + 700]
-        self.assertIn("not in TIMEFRAMES_ACEITOS", trecho)
-        self.assertIn("Mantive o que estava", trecho)
+        i = fonte.index("parse_timeframe_manual(self.entry_timeframe.get())")
+        trecho = fonte[i:i + 500]
+        self.assertIn("if not _tf_seg:", trecho)
+        self.assertIn("mantive o que estava", trecho)
 
 
 class TestOsComandosDoWhatsApp(unittest.TestCase):

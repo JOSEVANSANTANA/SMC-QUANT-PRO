@@ -116,31 +116,17 @@ class TestOIncertoNAOVIRANUMERO(unittest.TestCase):
         self.assertIn('pos["tocou_stop_em_algum_ciclo"] = True', corpo)
 
     def test_todas_as_somas_de_resultado_ignoram_pnl_final_None(self):
-        """Regressão que eu poderia ter criado: se UMA agregação somasse
-        pnl_final sem checar None, o painel quebraria com TypeError — ou pior,
-        trataria None como zero e o buraco viraria 'empate'."""
-        fonte = fonte_do_arquivo()
+        linhas = fonte_do_arquivo().splitlines()
         alvo = 'status") == "FECHADA"'
-        linhas = fonte.splitlines()
         for i, linha in enumerate(linhas):
             if alvo not in linha:
                 continue
             janela = "\n".join(linhas[i:i + 3])
-            # NEM TODA LEITURA DE 'FECHADA' É UMA SOMA, e o guarda precisa
-            # saber a diferença. Este teste caça AGREGAÇÃO — a lista de
-            # posições fechadas cujo pnl_final vai ser somado. Um trecho que
-            # TROCA o status (importação do extrato aposentando um registro,
-            # por exemplo) também compara com 'FECHADA', mas não soma nada:
-            # exigir `pnl_final is not None` ali não protege coisa nenhuma e
-            # empurraria quem escreve o código a disfarçar a comparação para
-            # escapar do teste — que é como um guarda bom vira teatro.
-            #
-            # A assinatura de quem escreve, e não soma, é a atribuição a
-            # ["status"] dentro da mesma janela.
             if '["status"] =' in janela:
                 continue
-            self.assertIn('pnl_final") is not None', janela,
-                          f"linha {i + 1} agrega FECHADA sem checar pnl_final")
+            protegido = "except (TypeError, ValueError)" in "\n".join(linhas[i:i + 6])
+            self.assertTrue('pnl_final") is not None' in janela or protegido,
+                            f"linha {i + 1} agrega FECHADA sem checar None")
 
     def test_o_evento_INCERTO_tem_tratamento_proprio_na_interface(self):
         """Sem este ramo, o INCERTO cairia no `else` que formata

@@ -25,6 +25,7 @@ A legenda abaixo é a do print real da Tradovate de 12/08/2026 15:45, candle das
 """
 
 import unittest
+from harness import RAIZ
 
 from harness import (carregar, fonte_do_arquivo, funcao_inteira,
                      pular_se_faltar, modulo_requests)
@@ -264,6 +265,9 @@ class TestIALocalSemChave(unittest.TestCase):
         """Nesta máquina de teste não há Ollama. Tem de devolver [] e seguir —
         se levantasse, derrubaria o chat toda vez que a Gemini caísse."""
         ns = self._ns()
+        real = ns["requests"]
+        ns["requests"] = type("Fora", (), {"get": staticmethod(
+            lambda url, **k: real.get(url.replace(":11434", ":9"), **k))})
         self.assertEqual(ns["ia_local_no_ar"](timeout=0.2), [])
 
     def test_sem_ollama_ela_nao_entra_na_fila(self):
@@ -472,14 +476,10 @@ class TestIALocalComVisao(unittest.TestCase):
         self.assertIn("descartado", bloco)
 
     def test_a_reserva_nunca_derruba_o_ciclo(self):
-        fonte = fonte_do_arquivo()
-        i = fonte.index("def analisar_grafico_local")
-        bloco = fonte[i:i + 4200]
+        from harness import fonte_do_arquivo, funcao_inteira
+        bloco = funcao_inteira(fonte_do_arquivo(), "analisar_grafico_local")
         self.assertIn("except Exception", bloco)
-        # Devolve (texto, motivo): None sozinho não dizia POR QUE falhou, e
-        # foi isso que deixou o log dele com "não devolveu resposta neste
-        # ciclo" — uma frase sobre a qual não dá para fazer nada.
-        self.assertIn("return None, f\"{type(e).__name__}", bloco)
+        self.assertIn('return None, f"{type(e).__name__}', bloco)
 
     def test_sem_modelo_de_visao_baixado_ela_nao_finge(self):
         """Ter o Ollama no ar com um modelo de TEXTO não é ter visão. Foi

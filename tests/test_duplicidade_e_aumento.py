@@ -27,6 +27,7 @@ SÃO DOIS DEFEITOS EMPILHADOS, e os dois estão testados aqui:
 """
 
 import unittest
+from harness import RAIZ
 
 from harness import fonte_do_arquivo, funcao_inteira
 
@@ -45,11 +46,9 @@ class TestAumentoNaoSaiSozinho(unittest.TestCase):
         self.assertIn("_e_aumento = True", self._motor())
 
     def test_a_flag_e_zerada_a_cada_ciclo(self):
-        """Estado destes vazando de um ciclo para o outro seria pior do que
-        não existir."""
-        fonte = fonte_do_arquivo()
-        i = fonte.index("repetido = False")
-        self.assertIn("_e_aumento = False", fonte[i:i + 500])
+        corpo = funcao_inteira(fonte_do_arquivo(), "_loop_robo_quant")
+        i = corpo.index("_e_aumento = False")
+        self.assertLess(i, corpo.index("not _e_aumento"))
 
     def test_o_autonomo_NAO_executa_aumento(self):
         fonte = fonte_do_arquivo()
@@ -60,11 +59,9 @@ class TestAumentoNaoSaiSozinho(unittest.TestCase):
                       "a chamada autônoma tem de conhecer o aumento")
 
     def test_a_mensagem_NAO_promete_ordem_que_nao_vai_sair(self):
-        """'Vou executar sozinha' é anúncio de futuro. Se o aumento não sai,
-        essa frase vira mentira — a mesma família de erro de 19/08."""
-        fonte = fonte_do_arquivo()
-        i = fonte.index("_autonomo = self._modo_autonomo()")
-        self.assertIn("not _e_aumento", fonte[i:i + 120])
+        corpo = funcao_inteira(fonte_do_arquivo(), "_loop_robo_quant")
+        i = corpo.index("_autonomo = ")
+        self.assertIn("not _e_aumento", corpo[i:i + 300])
 
     def test_ele_e_avisado_de_que_eu_NAO_executei(self):
         """Interruptor ligado e ordem não saindo, em silêncio, pareceria
@@ -102,11 +99,8 @@ class TestUmaPosicaoConfirmaUmaLinhaSO(unittest.TestCase):
         self.assertIn('_p.get("status") == "ABERTA"', pre)
 
     def test_a_linha_duplicada_fica_SEM_P_E_L(self):
-        """Copiar o P&L na segunda linha é literalmente o que duplicou os
-        +1.672,50 no painel: duas linhas exibindo o mesmo lucro."""
-        corpo = self._corpo()
-        i = corpo.index("ja_e_de_outro")
-        trecho = corpo[i:i + 900]
+        corpo = funcao_inteira(fonte_do_arquivo(), "sincronizar_posicoes_plataforma")
+        trecho = corpo[corpo.index("ja_e_de_outro"):]
         self.assertIn('pos["duplicada_da_plataforma"] = True', trecho)
         self.assertIn('pos["pnl_atual"] = 0.0', trecho)
 

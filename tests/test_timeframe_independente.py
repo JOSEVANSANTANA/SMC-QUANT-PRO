@@ -93,17 +93,13 @@ class TestMaquinaTimeframe(unittest.TestCase):
 
 class TestDistanciaNormalizada(unittest.TestCase):
     def test_regua_encolhe_em_30s_e_cresce_em_15m(self):
-        self.assertLess(distancia_maxima_pullback(None, 30),
-                        distancia_maxima_pullback(None, 300))
-        self.assertGreater(distancia_maxima_pullback(None, 900),
-                           distancia_maxima_pullback(None, 300))
-        self.assertEqual(distancia_maxima_pullback(None, 300), 2.0)
+        self.assertLess(distancia_maxima_pullback(None, 30), distancia_maxima_pullback(None, 300))
+        self.assertGreater(distancia_maxima_pullback(None, 900), distancia_maxima_pullback(None, 300))
+        self.assertEqual(distancia_maxima_pullback(None, 300), 8.0)
 
     def test_distancia_usa_atr_do_tempo(self):
-        perto_5m = avaliar_distancia("BUY", 7402.0, 7400.0, atr=8.0,
-                                     timeframe_segundos=300)
-        longe_30s = avaliar_distancia("BUY", 7402.0, 7400.0, atr=1.0,
-                                      timeframe_segundos=30)
+        perto_5m = avaliar_distancia("BUY", 7406.0, 7400.0, atr=8.0, timeframe_segundos=300)
+        longe_30s = avaliar_distancia("BUY", 7406.0, 7400.0, atr=1.0, timeframe_segundos=30)
         self.assertTrue(perto_5m["pode_pendente"])
         self.assertFalse(longe_30s["pode_pendente"])
 

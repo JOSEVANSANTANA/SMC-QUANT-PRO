@@ -21,6 +21,7 @@ pendente e morreu sem nunca ser tocada.
 """
 
 import unittest
+from harness import funcao_inteira
 
 from harness import carregar, fonte_do_arquivo
 
@@ -38,13 +39,10 @@ class TestPrecoCongelado(unittest.TestCase):
         self.assertEqual(_ns()["CICLOS_PARA_PRECO_CONGELADO"], 3)
 
     def test_a_trava_bloqueia_de_verdade_a_sugestao(self):
-        """O ponto do defeito: o aviso existia e não agia. Agora a leitura
-        congelada entra na mesma porta dos outros filtros (`repetido`)."""
-        fonte = fonte_do_arquivo()
-        self.assertIn("leitura_congelada = (", fonte)
-        i = fonte.index("if leitura_congelada and acao in (\"BUY\", \"SELL\"):\n"
-                        "                            repetido = True")
-        self.assertGreater(i, 0, "a trava não está ligada ao gate de sugestão")
+        corpo = funcao_inteira(fonte_do_arquivo(), "_loop_robo_quant")
+        self.assertIn('leitura_congelada = bool(_aval_preco["congelado"])', corpo)
+        self.assertRegex(corpo, r'if leitura_congelada and acao in \("BUY", "SELL"\):\s+repetido = True',
+                         "a trava não está ligada ao gate de sugestão")
 
     def test_o_aviso_nao_se_repete_a_cada_ciclo(self):
         """Treze linhas iguais no log é o que fez o trader parar de ler os

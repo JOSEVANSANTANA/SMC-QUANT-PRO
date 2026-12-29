@@ -194,6 +194,7 @@ class TestOProfitVOLTAParaALista(unittest.TestCase):
         self.assertIn("Profit", [j["app"] for j in js])
 
 
+@unittest.skipIf(P.E_WINDOWS, "cenário de Mac: no Windows enumera as janelas reais")
 class TestOAvisoDeixaDeSerAOpcaoPadrao(unittest.TestCase):
     """Na foto, o campo selecionado era '(⚠️ SEM permissão...)' — que não é
     janela nenhuma. O primeiro item de uma lista de escolha tem de ser uma
@@ -560,7 +561,7 @@ class TestAViradaDaPermissaoEANUNCIADA(unittest.TestCase):
         self.assertIn("UMA VEZ POR VIRADA, NUNCA A CADA CICLO", self.corpo)
 
     def test_o_motor_reconfere_a_cada_ciclo(self):
-        i = self.codigo.index("_janelas_ciclo = janelas_para_analisar()")
+        i = self.codigo.index("_janelas_ciclo = _rodam_gate")
         antes = self.codigo[max(0, i - 900):i]
         self.assertIn("_avisar_olho_cego_no_autonomo", antes)
 

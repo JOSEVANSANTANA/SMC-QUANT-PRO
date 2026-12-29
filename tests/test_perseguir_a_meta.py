@@ -36,6 +36,7 @@ Se um dia ele falhar, o modo virou a coisa que ele jurou não ser.
 """
 
 import unittest
+from harness import fonte_do_arquivo, funcao_inteira
 
 from harness import carregar
 
@@ -264,12 +265,8 @@ class TestOAvisoDoPlanoMudaDeTomComOModoLigado(unittest.TestCase):
 class TestOTraderConsegueVerPorQue(unittest.TestCase):
 
     def test_o_dimensionamento_carrega_o_motivo_da_meta(self):
-        """Tamanho que muda sem explicação é como o '1 contrato' de 22/08:
-        manda o trader procurar defeito onde não há."""
-        from harness import fonte_do_arquivo
-        fonte = fonte_do_arquivo()
-        i = fonte.index("def dimensionar_pelo_plano")
-        corpo = fonte[i:i + 2500]
+        from harness import fonte_do_arquivo, funcao_inteira
+        corpo = funcao_inteira(fonte_do_arquivo(), "dimensionar_pelo_plano")
         self.assertIn('r["motivo_meta"] = motivo_meta', corpo)
 
 

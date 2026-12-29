@@ -88,6 +88,20 @@ def _number(value: Any) -> Optional[float]:
 def _timestamp(value: Optional[str], fallback: float) -> float:
     if not value:
         return fallback
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.timestamp()
+    except ValueError:
+        pass
+    try:
+        parsed = email.utils.parsedate_to_datetime(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return fallback
 
 
 def _calendar_event_timestamp(date_text: Optional[str], time_text: Optional[str],
@@ -119,20 +133,6 @@ def _calendar_event_timestamp(date_text: Optional[str], time_text: Optional[str]
     except (ZoneInfoNotFoundError, TypeError):
         return None
     return dt.datetime.combine(parsed_date, parsed_time, tzinfo=zone).timestamp()
-    try:
-        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=dt.timezone.utc)
-        return parsed.timestamp()
-    except ValueError:
-        pass
-    try:
-        parsed = email.utils.parsedate_to_datetime(value)
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=dt.timezone.utc)
-        return parsed.timestamp()
-    except (TypeError, ValueError, OverflowError):
-        return fallback
 
 
 def _fields(element: ET.Element) -> dict[str, str]:

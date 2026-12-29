@@ -230,13 +230,11 @@ class TestNenhumaOrdemSOMEEMSILENCIO(unittest.TestCase):
         self.assertIn("_tv_cancelar_na_plataforma", corpo)
 
     def test_o_anuncio_do_cancelamento_vem_DEPOIS_do_resultado(self):
-        """Mesma lição do envio: 'nao pode falar que fez e nao ter feito'. A
-        frase antes do clique fala no gerúndio e promete a confirmação; a
-        segunda diz o que aconteceu de verdade."""
         fonte = fonte_do_arquivo()
         corpo = funcao_inteira(fonte, "_tv_cancelar_na_plataforma")
         self.assertIn("❌ NÃO CANCELEI", corpo)
-        self.assertIn("✅ ORDENS CANCELADAS NA PLATAFORMA", corpo)
+        self.assertIn("_msg_cancel_simples(", corpo)
+        self.assertIn("ORDENS CANCELADAS", corpo)
         self.assertIn("CONTINUAM VIVAS", corpo)
 
     def test_o_prazo_de_execucao_e_varrido_a_cada_ciclo(self):

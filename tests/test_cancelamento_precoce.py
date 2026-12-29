@@ -38,6 +38,7 @@ decisão, e a destrutiva era a frouxa.
 """
 
 import unittest
+from harness import funcao_inteira, RAIZ
 
 from harness import carregar, fonte_do_arquivo
 
@@ -171,22 +172,25 @@ class TestNadaACancelarNaoSeChamaCancelado(unittest.TestCase):
     contrário — e é o título que vai para o WhatsApp."""
 
     def _bloco(self):
-        fonte = fonte_do_arquivo()
-        i = fonte.index("NADA A CANCELAR NA PLATAFORMA")
-        return fonte[i - 900:i + 400]
+        from harness import RAIZ
+        import sys
+        sys.path.insert(0, RAIZ)
+        from chat_estado import mensagem_cancelamento_simples as msg
+        return msg
 
     def test_o_titulo_muda_quando_nao_havia_o_que_cancelar(self):
-        bloco = self._bloco()
-        self.assertIn("não havia ordem viva", bloco)
-        self.assertIn("NADA A CANCELAR NA PLATAFORMA", bloco)
+        texto = self._bloco()("BUY MESH7", "virada", "", True)
+        self.assertIn("nao havia ordem viva", texto)
+        self.assertNotIn("Ordens canceladas", texto)
 
     def test_e_continua_dizendo_CANCELADAS_quando_cancelou_mesmo(self):
-        self.assertIn("ORDENS CANCELADAS NA PLATAFORMA", self._bloco())
+        texto = self._bloco()("BUY MESH7", "virada", "ok", False)
+        self.assertIn("Ordens canceladas na plataforma", texto)
 
     def test_aguenta_texto_sem_acento(self):
-        """O motivo vem da automação e nem sempre passa acentuado."""
-        bloco = self._bloco()
-        self.assertIn("nao havia ordem viva", bloco)
+        """A tela usa a frase de chat_estado; o app precisa chamar ela."""
+        corpo = funcao_inteira(fonte_do_arquivo(), "_tv_cancelar_na_plataforma")
+        self.assertIn("_msg_cancel_simples(quais, contexto, _motivo, _nada)", corpo)
 
 
 class TestOBotaoAtualizarDoCiclo(unittest.TestCase):

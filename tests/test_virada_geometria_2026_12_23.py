@@ -13,6 +13,7 @@ Tres nos provados no log e no diario:
    explicitos reconciliou, flags limpas, sem incerto congelando depois.
 """
 import time
+from harness import fonte_do_arquivo, funcao_inteira
 import unittest
 
 from chat_estado import pode_rearmar_geometria
@@ -93,9 +94,8 @@ class TestPainelNaoVistoNaoEZeroProvado(unittest.TestCase):
         self.assertIn("nao foi provada", trecho)
 
     def test_virada_passa_ids_explicitos(self):
-        fonte = open("main_app.py", encoding="utf-8").read()
-        i = fonte.index("def _resolver_ordens_orfas_na_corretora")
-        trecho = fonte[i:i + 5200]
+        from harness import fonte_do_arquivo, funcao_inteira
+        trecho = funcao_inteira(fonte_do_arquivo(), "_resolver_ordens_orfas_na_corretora")
         self.assertIn('posicoes_ids=[p.get("id") for p in lista]', trecho)
 
 

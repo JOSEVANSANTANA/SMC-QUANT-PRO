@@ -45,6 +45,7 @@ porque o painel é justamente onde o trader vai conferir se pode confiar.
 """
 
 import re
+from harness import funcao_inteira
 import unittest
 
 from harness import RAIZ, fonte_do_arquivo, pular_se_faltar
@@ -102,34 +103,18 @@ class TestOCVDNaoVoltaAserInventado(unittest.TestCase):
 class TestOFluxoQueVaiParaAIADizAVerdade(unittest.TestCase):
 
     def test_a_IA_recebe_a_mesma_frase_do_painel(self):
-        """Painel e IA não podem discordar: se o painel diz que não há fluxo
-        e a IA recebe 'Sincronizado', a contradição aparece no meio do
-        pregão — que foi o defeito de 14:44 com o drawdown."""
-        fonte = fonte_do_arquivo()
-        i = fonte.index("def _mensagens_para_provedor")
-        corpo = _so_codigo(fonte[i:i + 9000])
-        self.assertIn("_texto_de_order_flow()", corpo)
+        from harness import funcao_inteira
+        corpo = _so_codigo(funcao_inteira(fonte_do_arquivo(), "_mensagens_para_provedor"))
+        self.assertIn("_texto_de_order_flow(", corpo)
         self.assertNotIn("CVD Delta: Sincronizado", corpo)
 
     def test_sem_ticks_a_resposta_e_que_nao_ha_fluxo(self):
-        """A régua: só sai número se vier de negócio observado.
-
-        E o "não tenho" vem COM MOTIVO. Depois que a fita passou a ser lida
-        de verdade, "sem fluxo" deixou de ser um estado só: pode ser a
-        conexão, a fita fechada no layout, ou a agressão que não dá para
-        classificar. Cada um pede uma ação diferente do trader, e um travessão
-        mudo mandaria ele caçar defeito no escuro."""
-        fonte = fonte_do_arquivo()
-        i = fonte.index("def _texto_de_order_flow")
-        corpo = _so_codigo(fonte[i:i + 2600])
-        self.assertIn("n_ticks", corpo,
-                      "a decisão tem de sair dos negócios REGISTRADOS")
-        self.assertIn("obter_cvd", corpo,
-                      "quando houver ticks de verdade, o número tem de vir do "
-                      "motor real (order_flow.py), não de um cálculo paralelo")
+        from harness import funcao_inteira
+        corpo = _so_codigo(funcao_inteira(fonte_do_arquivo(), "_texto_de_order_flow"))
+        self.assertIn("n_ticks", corpo, "a decisão tem de sair dos negócios REGISTRADOS")
+        self.assertIn("obter_cvd", corpo)
         for motivo in ("sem conexão", "fita Time & Sales fechada", "no chute"):
-            self.assertIn(motivo, corpo,
-                          f"o painel precisa saber dizer {motivo!r}")
+            self.assertIn(motivo, corpo)
 
 
 class TestNenhumCampoDoPainelInventaValor(unittest.TestCase):
@@ -256,7 +241,10 @@ class TestNenhumaChaveFantasmaNoPlano(unittest.TestCase):
     # Chaves gravadas em tempo de execução, que legitimamente não nascem no
     # PLANO_PADRAO. Lista curta e nomeada de propósito: qualquer nome NOVO
     # fora dela estoura o teste, que é o ponto.
-    DE_RUNTIME = {"ciclo_inicio", "fracao_max_do_restante"}
+    DE_RUNTIME = {"ciclo_inicio", "fracao_max_do_restante",
+                  "atr_referencia_pts", "capital_plataforma", "conta_plataforma_final",
+                  "folego_motivo", "folego_ts", "trailing_restante_plataforma",
+                  "timeframe_segundos"}
 
     def test_toda_chave_lida_do_plano_existe_de_verdade(self):
         # COMENTÁRIOS FORA. Pela terceira vez neste projeto um teste ia punir

@@ -90,11 +90,12 @@ class TestGateAutomatico(unittest.TestCase):
     def test_acatar_sozinha_revalida_e_registra_bloqueio(self):
         fonte = fonte_do_arquivo()
         corpo = funcao_inteira(fonte, "_acatar_sozinha")
-        self.assertIn("freio_de_sugestoes(plano_gate)", corpo)
-        self.assertIn("gate_automatico_envio(", corpo)
-        self.assertIn("fail_closed=True", corpo)
+        self.assertIn("_validar_gate_automatico(", corpo)
         self.assertIn("gate_automatico_bloqueio", corpo)
         self.assertIn('origem_decisao="automatico"', corpo)
+        gate = funcao_inteira(fonte, "_validar_gate_automatico_estacao")
+        for regra in ("freio_de_sugestoes(plano_gate)", "gate_automatico_envio(", "fail_closed=True"):
+            self.assertIn(regra, gate)
 
 
 class TestEvidenciaGovernanca(unittest.TestCase):
