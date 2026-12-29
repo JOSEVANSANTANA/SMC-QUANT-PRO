@@ -67,5 +67,17 @@ class TestGateDoProfit(Base):
         self.assertFalse(app.gate_envio_profit(PLANO, CONTA, sizing)[0])
 
 
+class TestDistanciaDaEntrada(unittest.TestCase):
+    def test_so_envia_ate_50_pontos(self):
+        self.assertTrue(app.preco_perto_da_entrada(169200.0, 169150.0)[0])
+        ok, motivo = app.preco_perto_da_entrada(169365.0, 169150.0)
+        self.assertFalse(ok)
+        self.assertIn("215", motivo)
+
+    def test_sem_preco_nao_envia(self):
+        self.assertFalse(app.preco_perto_da_entrada(None, 169150.0)[0])
+        self.assertFalse(app.preco_perto_da_entrada(0, 169150.0)[0])
+
+
 if __name__ == "__main__":
     unittest.main()

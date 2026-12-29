@@ -8568,6 +8568,29 @@ def registrar_ordem_profit_no_diario(registro, acao, ativo, qtd, entry, stop,
     return pos
 
 
+# Aprovado por Josevan em 29/12: a boleta so envia a mercado, entao o
+# preco precisa estar perto da entrada planejada. Editavel no config em
+# profit_envio.distancia_max_entrada_pts.
+DISTANCIA_MAX_ENTRADA_PROFIT_PTS = 50.0
+
+
+def preco_perto_da_entrada(preco, entrada, maximo=None):
+    """(pode, motivo) para o envio a mercado do Profit. FUNCAO PURA."""
+    try:
+        preco, entrada = float(preco), float(entrada)
+        maximo = float(maximo or DISTANCIA_MAX_ENTRADA_PROFIT_PTS)
+    except (TypeError, ValueError):
+        preco = 0.0
+    if preco <= 0:
+        return False, ("sem preço lido para comparar com a entrada; "
+                       "não envio a mercado")
+    distancia = abs(preco - entrada)
+    if distancia > maximo:
+        return False, (f"preço a {distancia:g} pontos da entrada (máximo "
+                       f"{maximo:g}); a boleta só envia a mercado")
+    return True, None
+
+
 def gate_envio_profit(plano, conta_id, sizing):
     """A mesma revalidacao de risco do envio Tradovate, para o Profit."""
     pode, motivo = freio_de_sugestoes(plano, conta_id=conta_id)
@@ -37749,6 +37772,12 @@ class SmcQuantApp(ctk.CTk):
                                                None):
                                         raise RuntimeError(
                                             self._profit_sem_registro)
+                                    _ok_pf, _motivo_pf = preco_perto_da_entrada(
+                                        preco, sinal_ativo.get("entry"),
+                                        (carregar_config().get("profit_envio")
+                                         or {}).get("distancia_max_entrada_pts"))
+                                    if not _ok_pf:
+                                        raise RuntimeError(_motivo_pf)
                                     _ok_pf, _motivo_pf = gate_envio_profit(
                                         plano_da_estacao(_ctx_ciclo),
                                         _ctx_ciclo.conta_id, sizing)
