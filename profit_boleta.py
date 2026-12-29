@@ -737,6 +737,13 @@ class LeitorOCRPlataforma:
             return LeituraBoleta()
         texto = self._ocr(plataforma, recorte)
         leitura = leitura_de_texto(texto)
+        if not leitura.ativo:
+            # o OCR do painel inteiro perde a aba do ativo: faixa do
+            # cabeçalho ampliada, lida na tela real de 29/12/2026
+            faixa = recorte.recorte(0, 0, int(0.45 * recorte.largura),
+                                    int(0.11 * recorte.altura))
+            leitura.ativo = leitura_de_texto(
+                self._ocr(plataforma, faixa.ampliar(2))).ativo
         if leitura.quantidade is None:
             # O OCR do painel inteiro perde a caixinha de quantidade
             # (dígito isolado, sem rótulo). Segunda passada só na linha
@@ -1410,7 +1417,7 @@ def localizar_boleta(imagem):
     meio_y = compra[1] + compra[3] // 2
     x0, topo = compra[0], compra[1]
     return {
-        "painel": (x0, topo - 60, min(x0 + 494, x_max), topo + 235),
+        "painel": (x0, topo - 56, min(x0 + 494, x_max), topo + 239),
         "centros": {
             "compra_mercado": (compra[0] + compra[2] // 2, meio_y),
             "venda_mercado": (venda[0] + venda[2] // 2, meio_y),

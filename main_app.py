@@ -17083,6 +17083,15 @@ class SmcQuantApp(ctk.CTk):
             "editável na aba Plano de Trading, com a conta "
             "selecionada.")).pack(padx=10, pady=4)
 
+        self._scroll_plat, self._secoes_plat = scroll_plat, []
+        barra = ctk.CTkFrame(scroll_plat, fg_color="transparent")
+        barra.pack(fill="x", padx=8)
+        for texto, abrir in (("Recolher tudo", False), ("Expandir tudo", True)):
+            ctk.CTkButton(barra, text=texto, width=130, height=26,
+                          fg_color="#555555", text_color="#ffffff",
+                          command=lambda a=abrir: self._secoes_plataformas(a)
+                          ).pack(side="left", padx=(0, 6))
+
         self._montar_tab_motor(tab_motor, config_atual, tab_cfg,
                                master_plat=scroll_plat)
         self._montar_tab_plano(tab_plano)
@@ -17216,9 +17225,8 @@ class SmcQuantApp(ctk.CTk):
             frame = ctk.CTkScrollableFrame(master)
             frame.pack(fill="both", expand=True)
         self._montar_envio_plataformas(frame)
-        ctk.CTkLabel(frame, text="ESTAÇÕES DE ANÁLISE",
-                     font=ctk.CTkFont(size=14, weight="bold")).pack(pady=8)
-        ctk.CTkLabel(frame, wraplength=620, justify="left", text=(
+        sec_est = self._secao(frame, "🪟  ESTAÇÕES DE ANÁLISE", "plat_estacoes")
+        ctk.CTkLabel(sec_est, wraplength=620, justify="left", text=(
             "Cada janela é uma estação vinculada a UMA conta, e é "
             "esta conta que opera nesta janela. Tradovate só aceita "
             "conta Tradovate/Apex e envia por CDP; Profit só aceita "
@@ -17226,10 +17234,12 @@ class SmcQuantApp(ctk.CTk):
             "Profit quando o botão dele estiver ligado e todos os "
             "portões provados. Troca vale do próximo ciclo e é "
             "recusada com pendência.")).pack(padx=10, pady=4)
-        self._frame_estacoes = ctk.CTkFrame(frame, fg_color="transparent")
+        self._frame_estacoes = ctk.CTkFrame(sec_est, fg_color="transparent")
         self._frame_estacoes.pack(fill="x")
         self._recarregar_estacoes_ui()
-        self._montar_tab_contas_multi(frame, embutido=True)
+        self._montar_tab_contas_multi(
+            self._secao(frame, "🏦  RESUMO DAS CONTAS", "plat_contas",
+                        aberta_padrao=False), embutido=True)
 
     def _montar_envio_plataformas(self, frame):
         """Cartão Profit: envio automático + configuração.
@@ -17238,11 +17248,7 @@ class SmcQuantApp(ctk.CTk):
         (painel de automação acima, mesma variável tv_auto_var);
         antes havia dois checkboxes para o mesmo envio.
         """
-        caixa = ctk.CTkFrame(frame)
-        caixa.pack(fill="x", padx=10, pady=8)
-        ctk.CTkLabel(caixa, text="CARTÃO PROFIT — ENVIO E CONFIGURAÇÃO",
-                     font=ctk.CTkFont(size=14, weight="bold")).pack(
-                         anchor="w", padx=10, pady=6)
+        caixa = self._secao(frame, "💠  CARTÃO PROFIT — ENVIO", "plat_profit_envio")
         ctk.CTkLabel(caixa, wraplength=600, justify="left", text=(
             "Tradovate e Profit ligam e desligam separados, e o estado "
             "fica salvo. Profit nasce desligado. Na rota boleta, ligar "
@@ -17263,10 +17269,14 @@ class SmcQuantApp(ctk.CTk):
                      wraplength=600, justify="left",
                      text_color="#ffcc66").pack(
                          anchor="w", padx=10, pady=4)
-        self._montar_config_profit(caixa)
+        self._montar_config_profit(
+            self._secao(frame, "🎯  PROFIT · BOLETA, CALIBRAÇÃO E OCO",
+                        "plat_profit_boleta"),
+            self._secao(frame, "🔌  PROFIT · ProfitDLL (licença, login, roteamento)",
+                        "plat_profit_dll", aberta_padrao=False))
         self._profit_atualizar_status()
 
-    def _montar_config_profit(self, caixa):
+    def _montar_config_profit(self, caixa, caixa_dll):
         """Configuração editável do Profit. Segredo só cifrado no cofre."""
         cfg = carregar_config()
         if _estacoes is not None:
@@ -17277,9 +17287,6 @@ class SmcQuantApp(ctk.CTk):
         envio = (cfg.get("profit_envio") or {}) if _profit_envio else {}
         if _profit_envio is not None:
             envio = _profit_envio.normalizar_config_profit(cfg)
-        ctk.CTkLabel(caixa, text="Configuração Profit: rota, boleta e ProfitDLL",
-                     font=ctk.CTkFont(size=12, weight="bold")).pack(
-                         anchor="w", padx=10, pady=(8, 2))
         campos = [
             ("dll_path", "Caminho da ProfitDLL (Win64)",
              str(envio.get("dll_path") or ""), 420),
@@ -17315,7 +17322,9 @@ class SmcQuantApp(ctk.CTk):
         ]
         self._profit_campos = {}
         for chave, rotulo, valor, largura in campos:
-            linha = ctk.CTkFrame(caixa, fg_color="transparent")
+            linha = ctk.CTkFrame(
+                caixa if chave.startswith("boleta_") else caixa_dll,
+                fg_color="transparent")
             linha.pack(fill="x", padx=10, pady=2)
             ctk.CTkLabel(linha, text=rotulo, width=250,
                          anchor="w").pack(side="left")
@@ -17362,7 +17371,7 @@ class SmcQuantApp(ctk.CTk):
                  "Prova completa em simulador feita e registrada")):
             var = tk.BooleanVar(value=bool(envio.get(chave)))
             self._profit_checks[chave] = var
-            ctk.CTkCheckBox(caixa, text=rotulo, variable=var,
+            ctk.CTkCheckBox(caixa_dll, text=rotulo, variable=var,
                             text_color=COR["texto"]).pack(
                                 anchor="w", padx=10, pady=2)
         segredos = envio.get("segredos_enc") or {}
@@ -17373,7 +17382,7 @@ class SmcQuantApp(ctk.CTk):
                 ("senha_login", "Senha de login Nelogica"),
                 ("senha_roteamento",
                  "Senha de roteamento da corretora")):
-            linha = ctk.CTkFrame(caixa, fg_color="transparent")
+            linha = ctk.CTkFrame(caixa_dll, fg_color="transparent")
             linha.pack(fill="x", padx=10, pady=2)
             salvo = bool(segredos.get(chave + "_enc"))
             ctk.CTkLabel(
@@ -17384,7 +17393,7 @@ class SmcQuantApp(ctk.CTk):
             self._profit_segredos[chave] = var
             ctk.CTkEntry(linha, textvariable=var, width=260,
                          show="*").pack(side="left", padx=4)
-        ctk.CTkLabel(caixa, wraplength=600, justify="left",
+        ctk.CTkLabel(caixa_dll, wraplength=600, justify="left",
                      text_color=COR["dim"], font=ctk.CTkFont(size=11),
                      text=("Segredo digitado vai cifrado para o cofre do "
                            "sistema (DPAPI/Chaveiro) e o campo limpa ao "
@@ -17398,9 +17407,15 @@ class SmcQuantApp(ctk.CTk):
                       fg_color="#2b6cb0", text_color="#ffffff",
                       command=self._profit_salvar_config).pack(
                           side="left", padx=4)
-        ctk.CTkButton(linha, text="Verificar DLL (sem login)",
+        linha_dll = ctk.CTkFrame(caixa_dll, fg_color="transparent")
+        linha_dll.pack(fill="x", padx=10, pady=6)
+        ctk.CTkButton(linha_dll, text="Verificar DLL (sem login)",
                       fg_color="#555555", text_color="#ffffff",
                       command=self._profit_verificar_dll).pack(
+                          side="left", padx=4)
+        ctk.CTkButton(linha_dll, text="Salvar configuração Profit",
+                      fg_color="#2b6cb0", text_color="#ffffff",
+                      command=self._profit_salvar_config).pack(
                           side="left", padx=4)
         ctk.CTkButton(
             linha, text="Calibrar boleta na conta selecionada",
@@ -28067,7 +28082,17 @@ class SmcQuantApp(ctk.CTk):
             w.bind("<Button-1>", alternar)
         conteudo.abrir_secao = abrir
         conteudo.alternar_secao = alternar
+        conteudo.secao_aberta = lambda: aberta
+        if master is getattr(self, "_scroll_plat", None):
+            self._secoes_plat.append(conteudo)
         return conteudo
+
+    def _secoes_plataformas(self, abrir):
+        """Recolher/expandir tudo da aba Plataformas. Só tela: não liga,
+        não desliga e não altera conta, risco ou estação."""
+        for secao in getattr(self, "_secoes_plat", []):
+            if secao.secao_aberta() != abrir:
+                secao.alternar_secao()
 
     def _montar_tab_plano(self, master):
         scroll = ctk.CTkScrollableFrame(master, fg_color=COR["fundo"])
