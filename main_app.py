@@ -4,6 +4,7 @@ import queue
 import base64
 import concurrent.futures
 import copy
+import functools
 import datetime
 import ctypes
 import re
@@ -102,6 +103,22 @@ def contexto_ciclo_atual():
 def definir_contexto_ciclo(ctx):
     _CTX_CICLO_LOCAL.ctx = ctx
     return ctx
+
+
+def preserva_contexto(funcao):
+    """Devolve o contexto que havia antes, mesmo com erro.
+
+    29/12: o Acatar fixava a conta do sinal na thread da tela e o seletor
+    EDITANDO PLANO DE passava a mostrar e a gravar o plano dela.
+    """
+    @functools.wraps(funcao)
+    def envolvida(*args, **kwargs):
+        anterior = contexto_ciclo_atual()
+        try:
+            return funcao(*args, **kwargs)
+        finally:
+            definir_contexto_ciclo(anterior)
+    return envolvida
 
 try:
     import atr_persistencia as _atr_persist
@@ -1618,6 +1635,14 @@ def conta_editor_id():
     trocar aqui nao muda em qual conta nenhuma janela opera. Conta
     do motor = conta vinculada a cada estacao ativa.
     """
+    # caminho leve: esta funcao roda uma vez por registro do diario; copiar e
+    # migrar o config inteiro a cada vez travava a tela (29/12)
+    cfg = carregar_config_leitura()
+    ids = [c["id"] for c in cfg.get("contas") or []
+           if isinstance(c, dict) and c.get("id")]
+    cid = cfg.get("conta_editor_plano") or cfg.get("conta_ativa")
+    if cid in ids:
+        return cid
     cfg = carregar_config()
     contas = carregar_contas()
     if not contas:
@@ -6607,6 +6632,23 @@ def _deduplicar_copias_entre_contas(lista, contas=None, log=None):
                 f"resultado real ({pnl_real:+.2f}) contado uma vez só.")
     return fundidas
 
+def stop_dado_como_executado(lista, ativo, direcao, preco):
+    """Ha operacao minha fechada HOJE com perda igual a esta que a
+    plataforma ainda mostra aberta? FUNCAO PURA."""
+    hoje = time.strftime('%d/%m/%Y')
+    for p in lista or []:
+        try:
+            if (p.get("origem") == "ROBO" and p.get("status") == "FECHADA"
+                    and p.get("pnl_final") is not None and p.get("pnl_final") < 0
+                    and str(p.get("data_fechamento") or "").startswith(hoje)
+                    and p.get("ativo") == ativo and p.get("direcao") == direcao
+                    and abs(float(p.get("entry")) - float(preco)) <= 1.0):
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
 def sincronizar_posicoes_plataforma(linhas_lidas, log=None, conta_id=None, _roteado=False):
     """linhas_lidas: lista de dicts {'ativo','qtd_liquida','preco_medio','pnl'}.
     Devolve um resumo {'criadas','atualizadas','encerradas','ignoradas'}."""
@@ -7051,6 +7093,15 @@ def sincronizar_posicoes_plataforma(linhas_lidas, log=None, conta_id=None, _rote
         }
         lista.append(pos)
         resumo["criadas"] += 1
+        try:
+            _sem_stop = stop_dado_como_executado(
+                lista, ativo, direcao, dados["preco"])
+        except NameError:      # funcao extraida isolada em teste
+            _sem_stop = False
+        if _sem_stop:
+            log(f"🚨 STOP NÃO EXECUTOU: eu tinha dado {direcao} {ativo} como "
+                "encerrada no stop, mas a plataforma segue com a posição "
+                "aberta. Confira o stop AGORA.")
         onde = f" @ {dados['preco']}" if dados["preco"] is not None else ""
         log(f"🔎 Detectei que você está posicionado: {direcao} {ativo} "
             f"{pos['contratos']} contrato(s){onde} — incluído no diário "
@@ -17956,6 +18007,16 @@ class SmcQuantApp(ctk.CTk):
             return 0
         try:
             return self._vigiar_uma_ordem_dom(pendentes[0])
+        except Exception as e:
+            if time.time() - getattr(self, "_aviso_vigia_dom", 0.0) > 600:
+                self._aviso_vigia_dom = time.time()
+                aviso = ("⚠️ Profit: não consigo vigiar a ordem "
+                         f"{pendentes[0].get('direcao')} "
+                         f"{pendentes[0].get('ativo')} ({e}). Prazo e "
+                         "invalidação NÃO estão valendo; confira no Profit.")
+                self.log(aviso)
+                self._chat_feed(aviso)
+            return 0
         finally:
             self._trava_do_dom().release()
 
@@ -33064,6 +33125,7 @@ class SmcQuantApp(ctk.CTk):
             sinal.get("tp1"), sinal.get("tp2"))
         return True
 
+    @preserva_contexto
     def _registrar_decisao(self, sinal_id, decisao, origem_decisao="manual_acatado", contratos_dimensionados=None):
         atualizar_decisao_sinal(sinal_id, decisao)
 

@@ -198,6 +198,10 @@ class ExecutorDom:
 
     def situacao(self):
         """So leitura, sem foco: o que a boleta mostra agora."""
+        # minimizado o Windows nao desenha e o vigia ficava cego (29/12)
+        restaurar = getattr(self.capturador, "restaurar_sem_foco", None)
+        if restaurar:
+            restaurar()
         _img, _botoes, leitura = self._boleta()
         return {"conta_ok": self.conta in so_digitos(leitura.conta_rotulo),
                 "posicao": leitura.posicao_qtd,

@@ -1564,6 +1564,14 @@ class CapturadorProfitWin32:
         _focar(hwnd)
         return anterior if anterior != hwnd else None
 
+    def restaurar_sem_foco(self):
+        """Tira da bandeja sem roubar o foco, so para poder ler."""
+        import win32gui
+        hwnd = self._janela()[0]
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, 4)      # SW_SHOWNOACTIVATE
+            time.sleep(0.8)
+
     def devolver(self, anterior):
         if anterior:
             try:
