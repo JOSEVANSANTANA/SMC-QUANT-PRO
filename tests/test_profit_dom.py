@@ -34,7 +34,7 @@ class TestLocalizar(unittest.TestCase):
             (1786, 876, 1846, 888, VERMELHO)])
         p = dom.localizar_dom(cortada)
         self.assertEqual(p["compra"][1], 882)
-        self.assertEqual(p["preco"][1], 878 + dom.DY_PRECO)
+        self.assertEqual(p["preco"][1], 879 + dom.DY_PRECO)
 
     def test_sem_rodape_bloqueia(self):
         with self.assertRaises(pb.BoletaBloqueada):

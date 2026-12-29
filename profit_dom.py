@@ -61,7 +61,7 @@ def localizar_dom(imagem):
     compra, zerar = achados[0]
     # a escada pode cobrir o topo dos botoes (29/12): a borda de baixo e
     # que nao muda; o clique vai no meio do que esta visivel
-    cx, cy = compra[0] + compra[2] // 2, compra[1] + compra[3] - 10
+    cx, cy = compra[0] + compra[2] // 2, compra[1] + compra[3] - 9
     visivel = compra[1] + compra[3] // 2
     zx = zerar[0] + zerar[2] // 2
     meio = (cx + zx) // 2
