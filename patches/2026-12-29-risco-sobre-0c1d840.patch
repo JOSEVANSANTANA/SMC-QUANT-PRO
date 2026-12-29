@@ -1,0 +1,449 @@
+From 9a6c0cf5e4830fcc1dd5b5e83c3d3a77f33e4808 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 29 Dec 2026 02:40:06 +0000
+Subject: [PATCH] fix(risco): trail desligado de verdade, pergunta nao vira
+ ordem, drawdown
+
+- Trail desligado: os campos da Tradovate tem minimo, escrever 0 deixava
+  trail de 1 tick armando em 8. Agora troca TIPO DE STOP LOSS para PARAR e
+  confere que o bloco sumiu; se nao conseguir, nao envia.
+- Chat: pergunta, reclamacao ou negacao sobre cancelar/sair nao executa.
+- Drawdown restante: lucro aberto nao apaga mais prejuizo realizado.
+- Aviso do plano: mostra o teto por operacao que o dimensionamento usa.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01ByxZ8WWWJYEvgpyg77tH2y
+---
+ empacotar.py                  |   1 +
+ main_app.py                   |  62 +++++++++++++--
+ tests/test_risco_da_cadeia.py | 139 ++++++++++++++++++++++++++++++++++
+ tradovate_auto.py             | 113 ++++++++++++++++++++++++++-
+ 4 files changed, 309 insertions(+), 6 deletions(-)
+ create mode 100644 tests/test_risco_da_cadeia.py
+
+diff --git a/empacotar.py b/empacotar.py
+index 993effe..2af19c0 100644
+--- a/empacotar.py
++++ b/empacotar.py
+@@ -122,6 +122,7 @@ COMUM = [
+     "tests/test_mesa_de_quatro_ativos.py",
+     "tests/test_diario_tecnico.py",
+     "tests/test_dia_sem_sugestao.py",
++    "tests/test_risco_da_cadeia.py",
+     "tests/test_relatorio_e_comandos.py",
+     "tests/test_ambiente_replay.py",
+     "tests/test_notificacao.py",
+diff --git a/main_app.py b/main_app.py
+index e1a4bf8..e36c8d2 100644
+--- a/main_app.py
++++ b/main_app.py
+@@ -3854,7 +3854,19 @@ def avisos_do_plano(plano):
+     max_stops = int(_f("max_stops_seguidos"))
+ 
+     risco_trade = margem * (risco_pct / 100.0)
+-    if margem > 0 and drawdown > 0 and risco_trade > 0:
++    fracao = _f("fracao_max_do_restante", FRACAO_MAX_DO_RESTANTE_PADRAO)
++    if not 0 < fracao <= 1:
++        fracao = FRACAO_MAX_DO_RESTANTE_PADRAO
++    teto_por_operacao = drawdown * fracao
++    if margem > 0 and drawdown > 0 and risco_trade > teto_por_operacao:
++        # O teto manda no tamanho, então "N stops encerram o dia" pela margem
++        # seria um número que o programa nunca vai praticar.
++        avisos.append(
++            f"⚠️ PLANO: {risco_pct:g}% da margem seriam US${risco_trade:,.2f}, "
++            f"mas cada operação arrisca no máximo US${teto_por_operacao:,.2f} "
++            f"({fracao:.0%} do drawdown que resta no dia). Depois de cada "
++            "stop esse teto encolhe junto.")
++    elif margem > 0 and drawdown > 0 and risco_trade > 0:
+         stops_ate_o_limite = drawdown / risco_trade
+         if stops_ate_o_limite <= 6:
+             avisos.append(
+@@ -6641,7 +6653,12 @@ def drawdown_restante_hoje(plano=None, fail_closed=False):
+                         for p in operacoes_fechadas_hoje(ignorar_ciclo=True))
+         # UMA leitura de disco só: esta função roda em todo dimensionamento.
+         vivas = [p for p in carregar_posicoes() if _e_da_conta_ativa(p)]
+-        aberto = sum(p.get("pnl_atual", 0) or 0
++        # SÓ O QUE DÓI. O risco de uma posição vencedora é reservado inteiro
++        # em `comprometido` (da entrada ao stop); somar o lucro aberto dela
++        # aqui apagava prejuízo REALIZADO e devolvia orçamento que não existe:
++        # -600 realizado e +600 aberto liberavam US$400 num dia de US$1.000
++        # em que o pior caso já era -1.200.
++        aberto = sum(min(0, p.get("pnl_atual", 0) or 0)
+                      for p in vivas if p.get("status") == "ABERTA")
+         comprometido = risco_comprometido_nas_posicoes(vivas)
+     except Exception:
+@@ -14465,6 +14482,35 @@ def interpretar_intencao(texto):
+     palavras = set(re.findall(r"[a-zà-ú]+", t))
+     curto = len(palavras) <= 6
+ 
++    # PERGUNTAR, RECLAMAR OU NEGAR NÃO É MANDAR.
++    #
++    # 07/09, 16:31. "por que Você cancelou minha ordem" virou CANCELAR, e a
++    # reclamação seguinte virou SAIR A MERCADO: as expressões abaixo acham o
++    # verbo e o objeto na frase e não olham se ela é uma ordem. Sair a mercado
++    # não tem desfazer, então na dúvida eu NÃO ajo e digo que não agi.
++    def _fala_sobre_e_nao_ordem():
++        verbo = r"(?:cancel|sai\b|saia\b|sair\b|sa[ií]d|fech|encerr|zer|liquid)"
++        if re.search(r"\b(por ?qu[eê]|pq|porqu[eê] (voc[êe]|vc))\b", t):
++            return True
++        if re.match(r"\W*(quem|quando|como|qual|quanto|o que|onde|ser[áa]|houve|"
++                    r"se\b|devo|deveria|posso|vale a pena|[ée] melhor|acha que)\b", t):
++            return True
++        # Negação colada no verbo, sem pontuação no meio.
++        if re.search(r"\b(n[ãa]o|nunca|nem|sem)\b[^.,;:!?]{0,40}?\b" + verbo, t):
++            return True
++        # Ordem que COMEÇA pelo verbo continua sendo ordem, mesmo que o resto
++        # da frase conte o que já aconteceu ("cancele as ordens, eu já fechei").
++        if re.match(r"\W*(?:(?:tiger|jarvis|por favor|pode|agora|ent[ãa]o)\W+)*"
++                    r"(?:cancel(?:a|e|ar)|sai|saia|sair|fech(?:a|e|ar)|"
++                    r"encerr(?:a|e|ar)|zer(?:a|e|ar)|liquid(?:a|e|ar))\b", t):
++            return False
++        # Passado e queixa: é relato.
++        return bool(re.search(
++            r"\b(cancel(ou|ei|aram|ado|ada|ados|adas|ando)|"
++            r"fech(ou|ei|aram|ado|ada)|encerr(ou|ei|aram|ado|ada)|"
++            r"zer(ou|ei|aram|ado|ada)|liquid(ou|ei|aram|ado|ada)|"
++            r"saiu|sa[íi]ram|voc[êe] disse|disse que|mentindo)\b|\bsaí\b", t))
++
+     # ORDEM IMPORTA: ações específicas ANTES dos genéricos sim/não — senão
+     # "pode acatar essa" vira SIM (por causa do "pode") em vez de ACATAR.
+     # E nada de gírias ambíguas no ACATAR: "topo" dispararia numa conversa
+@@ -14473,14 +14519,14 @@ def interpretar_intencao(texto):
+             re.search(r"\b(sair em mkt|sair no mkt|sair em mercado|sair no mercado|sair em mkt\s*&\s*cxl|sair em mkt\s*&\s*cancelar)\b", t) or \
+             re.search(r"\b(sai|saia|sair)\b.{0,20}\b(todas|tudo|da opera[çc][ãa]o|do trade)\b", t) or \
+             re.search(r"\bcancel\w*\b.{0,30}\b(todas as ordens|todas as posi|todas|tudo)\b", t):
+-        return "SAIR_EM_MERCADO"
++        return "NAO_E_ORDEM" if _fala_sobre_e_nao_ordem() else "SAIR_EM_MERCADO"
+     if re.search(r"\b(dispens\w*|não opero|nao opero|não vou operar|nao vou operar|"
+                  r"passo essa|fico de fora)\b", t):
+         return "DISPENSAR"
+     if re.search(r"\bcancel\w*\b.*\b(ordens?|ordem|pendentes?|entradas?|tudo|todas?|tradovate|corretora|plataforma|gr[aá]fico)\b", t) or \
+             re.search(r"\b(ordens?|ordem|pendentes?|entradas?|tradovate|corretora|plataforma|gr[aá]fico)\b.*\bcancel\w*\b", t) or \
+             re.search(r"^\s*cancel\w*\s*$", t):
+-        return "CANCELAR"
++        return "NAO_E_ORDEM" if _fala_sobre_e_nao_ordem() else "CANCELAR"
+     # ORDEM NÃO EXECUTOU / RESPOSTA DE INCERTEZA:
+     if re.search(r"\b(n[ãa]o\s+foi\s+execu[lc]tada|n[ãa]o\s+executou|n[ãa]o\s+pegou|n[ãa]o\s+entrou|ordem\s+n[ãa]o\s+entrou|n[ãa]o\s+deu\s+entrada|n[ãa]o\s+preencheu|ficou\s+sem\s+fill)\b", t):
+         return "ORDEM_NAO_EXECUTOU"
+@@ -14901,7 +14947,7 @@ def processar_turno_chat(texto, confirmacao_pendente=None):
+                     "CONECTAR_WHATSAPP", "LISTAR_LICOES", "LISTAR_CONHECIMENTO",
+                     "NOTICIAS", "COTACAO", "PESQUISAR", "VER_CONFIG",
+                     "POR_QUE_SEM_SUGESTAO", "VIRAR_DIA", "QUAL_PREGAO", "AMBIENTE_MERCADO",
+-                    "DIAG_MICROFONE",
++                    "DIAG_MICROFONE", "NAO_E_ORDEM",
+                     "VOZ_RAPIDA", "VOZ_LENTA", "CALAR"):
+         return ("EXECUTAR", intencao)
+     return ("IA", None)
+@@ -19569,6 +19615,12 @@ class SmcQuantApp(ctk.CTk):
+             self._chat_responder(f"Dispensado o {sinal.get('direcao')} "
+                                   f"{sinal.get('ativo','')} — sem acompanhamento dele.")
+             return
++        if acao == "NAO_E_ORDEM":
++            self._chat_responder(
++                "Li isso como pergunta ou reclamação, não como ordem: NÃO enviei "
++                "nada para a plataforma. Para executar, diga 'cancele as ordens' "
++                "ou 'sair em mkt e cxl'.")
++            return
+         if acao == "CANCELAR":
+             pendentes = [p for p in posicoes_do_ciclo() if p.get("status") == "PENDENTE"]
+             if pendentes:
+diff --git a/tests/test_risco_da_cadeia.py b/tests/test_risco_da_cadeia.py
+new file mode 100644
+index 0000000..7684e11
+--- /dev/null
++++ b/tests/test_risco_da_cadeia.py
+@@ -0,0 +1,139 @@
++"""Os quatro defeitos de risco achados em 29/12: trail que não desligava,
++pergunta que virava saída a mercado, lucro aberto que apagava prejuízo e
++aviso do plano com número que o dimensionamento não pratica."""
++
++import json
++import unittest
++
++from harness import carregar
++from test_ordem_atm import _BotFalso
++
++
++def _intencao():
++    ns = carregar(["interpretar_intencao"], stubs={
++        "pedido_de_esquecer": lambda t: (False, None),
++        "extrair_licao": lambda t: None,
++        "interpretar_configuracao": lambda t: None,
++        "pergunta_sobre_configuracao": lambda t: False,
++        "fala_de_replay": lambda t: False,
++        "plataforma": type("P", (), {"E_MACOS": False})()})
++    return ns["interpretar_intencao"]
++
++
++DESTRUTIVAS = ("CANCELAR", "SAIR_EM_MERCADO")
++
++
++class TestPerguntaNaoEOrdem(unittest.TestCase):
++    def test_as_frases_de_07_09_nao_mexem_na_plataforma(self):
++        f = _intencao()
++        for frase in (
++                "por que Você cancelou minha ordem que estava na plataforma",
++                "eu não quero que envie ordem para cancelar na plataforma eu te "
++                "perguntei porque você Cancelou",
++                "você está mentindo porque mesmo assim eu tinha uma outra ordem "
++                "em Mc lv6 que está pendente você disse que enviou para cancelar "
++                "tá tudo errado",
++                "por que você fechou minha operação?",
++                "não era para fechar a posição",
++                "devo sair da operação?",
++                "não cancele as ordens"):
++            self.assertEqual(f(frase), "NAO_E_ORDEM", frase)
++
++    def test_ordem_continua_sendo_ordem(self):
++        f = _intencao()
++        for frase in ("cancele todas as ordens", "cancela tudo", "cancelar",
++                      "sair em mkt & cxl", "sair de todas as posições",
++                      "zera tudo agora", "fecha a operação",
++                      "pode cancelar a ordem pendente",
++                      "cancele as ordens pendentes, eu já fechei na mão"):
++            self.assertIn(f(frase), DESTRUTIVAS, frase)
++
++
++class _Ticket(_BotFalso):
++    """Ticket com TIPO DE STOP LOSS em AT: os campos do trail têm mínimo."""
++
++    MINIMOS = {"STOP LOSS#1": "1", "ACIONAR LUCROS": "8", "FREQUÊNCIA": "1"}
++
++    def __init__(self, tipo="AT", troca_funciona=True):
++        super().__init__({})
++        self.tipo, self.troca_funciona = tipo, troca_funciona
++
++    def escolher_tipo_de_stop(self, opcoes, pausa=0.4):
++        if self.troca_funciona:
++            self.tipo = opcoes[0]
++        return self.troca_funciona
++
++    def campos_por_rotulo(self, pedidos, tolerancia=18):
++        saida = []
++        for (rotulo, oc, valor), r in zip(
++                pedidos, super().campos_por_rotulo(pedidos, tolerancia)):
++            chave = rotulo if not oc else f"{rotulo}#{oc}"
++            if chave in self.MINIMOS:
++                if self.tipo != "AT":
++                    r = {"estado": "OCORRENCIA_INEXISTENTE"}
++                elif str(valor) == "0":
++                    r = {"estado": "OK", "valor": self.MINIMOS[chave]}
++            saida.append(r)
++        return saida
++
++
++class TestTrailDesligado(unittest.TestCase):
++    def test_troca_o_seletor_em_vez_de_fingir_que_zerou(self):
++        bot = _Ticket()
++        ok, _d, _s = bot.configurar_atm(40, 80, trailing=None, pausa=0)
++        self.assertTrue(ok)
++        self.assertNotEqual(bot.tipo, "AT")
++        self.assertIn("conferido na tela", " ".join(bot.log_linhas))
++
++    def test_sem_conseguir_trocar_NAO_envia(self):
++        bot = _Ticket(troca_funciona=False)
++        ok, detalhe, sem_painel = bot.configurar_atm(40, 80, trailing=None, pausa=0)
++        self.assertFalse(ok)
++        self.assertFalse(sem_painel)
++        self.assertIn("TIPO DE STOP LOSS", detalhe)
++
++    def test_trail_ligado_volta_o_seletor_para_AT(self):
++        bot = _Ticket(tipo="PARAR")
++        ok, _d, _s = bot.configurar_atm(
++            40, 80, trailing={"stop": 40, "acionar": 40, "frequencia": 1}, pausa=0)
++        self.assertTrue(ok)
++        self.assertEqual(bot.tipo, "AT")
++
++
++class TestDrawdownRestante(unittest.TestCase):
++    def _restante(self, realizado, abertas):
++        ns = carregar(
++            ["drawdown_restante_hoje", "risco_comprometido_nas_posicoes"],
++            stubs={
++                "operacoes_fechadas_hoje":
++                    lambda ignorar_ciclo=False: [{"pnl_final": realizado}],
++                "carregar_posicoes": lambda: abertas,
++                "_e_da_conta_ativa": lambda p: True,
++                "valor_por_ponto_do_ativo": lambda a: 5.0})
++        return ns["drawdown_restante_hoje"]({"drawdown_maximo": 1000})
++
++    def test_lucro_aberto_nao_apaga_prejuizo_realizado(self):
++        vencedora = {"status": "ABERTA", "direcao": "BUY", "entry": 100,
++                     "stop": 80, "preco_atual": 130, "contratos": 6,
++                     "ativo": "MES", "pnl_atual": 900}
++        # -600 já perdidos e 600 em risco: não sobra nada.
++        self.assertEqual(self._restante(-600, [vencedora]), 0.0)
++
++    def test_perdedora_continua_contando_uma_vez_so(self):
++        perdedora = {"status": "ABERTA", "direcao": "BUY", "entry": 100,
++                     "stop": 80, "preco_atual": 90, "contratos": 1,
++                     "ativo": "MES", "pnl_atual": -50}
++        self.assertEqual(self._restante(0, [perdedora]), 900.0)
++
++
++class TestAvisoDoPlano(unittest.TestCase):
++    def test_diz_o_teto_que_o_dimensionamento_usa(self):
++        f = carregar(["avisos_do_plano"])["avisos_do_plano"]
++        texto = " ".join(f({"margem": 2000, "risco_pct": 30,
++                            "drawdown_maximo": 1000}))
++        self.assertIn("US$330.00", texto)
++        self.assertNotIn("1.7 stop", texto)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tradovate_auto.py b/tradovate_auto.py
+index 7623a55..2973294 100644
+--- a/tradovate_auto.py
++++ b/tradovate_auto.py
+@@ -3407,6 +3407,86 @@ class TradovateAuto:
+                     return True
+         return self.painel_atm_visivel()
+ 
++    _JS_SELETOR_TIPO_DE_STOP = r"""
++    (function(){
++      function vis(el){var r=el.getBoundingClientRect();
++        return r.width>0 && r.height>0;}
++      function norm(s){return (s||'').replace(/\s+/g,' ').trim().toUpperCase();}
++      var els=document.querySelectorAll('div,span,label,p,button'), rot=null;
++      for(var i=0;i<els.length;i++){
++        var t=norm(els[i].textContent);
++        if((t==='TIPO DE STOP LOSS'||t==='STOP LOSS TYPE') && vis(els[i])){
++          rot=els[i].getBoundingClientRect(); break; }
++      }
++      if(!rot) return JSON.stringify({achou:false});
++      var melhor=null;
++      for(var j=0;j<els.length;j++){
++        var e=els[j], x=(e.textContent||'').trim();
++        if(!x||x.length>24||!vis(e)||e.children.length>1) continue;
++        var r=e.getBoundingClientRect();
++        if(r.top<rot.bottom-2||r.top>rot.bottom+45) continue;
++        if(r.left<rot.left-10||r.left>rot.left+200) continue;
++        var d=(r.top-rot.bottom)+Math.abs(r.left-rot.left);
++        if(!melhor||d<melhor.d)
++          melhor={d:d,texto:x,x:Math.round(r.x+r.width/2),
++                  y:Math.round(r.y+r.height/2)};
++      }
++      if(!melhor) return JSON.stringify({achou:false});
++      return JSON.stringify({achou:true,texto:melhor.texto,x:melhor.x,y:melhor.y});
++    })()
++    """
++
++    _JS_OPCOES_VISIVEIS = r"""
++    (function(alvos){
++      var res=[], els=document.querySelectorAll('button,div,span,a,li,td,label,p');
++      for(var i=0;i<els.length;i++){
++        var e=els[i], r=e.getBoundingClientRect();
++        if(!(r.width>0&&r.height>0) || e.children.length>0) continue;
++        var t=(e.textContent||'').trim();
++        if(alvos.indexOf(t)<0) continue;
++        res.push({texto:t, x:Math.round(r.x+r.width/2),
++                  y:Math.round(r.y+r.height/2)});
++      }
++      return JSON.stringify(res);
++    })(%s)
++    """
++
++    def escolher_tipo_de_stop(self, opcoes, pausa=0.4):
++        """Abre TIPO DE STOP LOSS e clica na opção, por texto EXATO.
++
++        Exato de propósito: 'PARAR' não pode casar com 'PARAR LIMITE', que é
++        um stop que pode não executar. E só vale opção que APARECEU ao abrir a
++        lista, junto do seletor: um 'Stop' solto em outro painel pode ser um
++        botão que manda ordem. Devolve True se clicou; quem chama RELÊ o
++        formulário para saber se valeu."""
++        def _ler(js):
++            return json.loads(self.avaliar_js(js) or "null")
++
++        lista = self._JS_OPCOES_VISIVEIS % json.dumps(list(opcoes))
++        try:
++            d = _ler(self._JS_SELETOR_TIPO_DE_STOP) or {}
++            if not d.get("achou"):
++                return False
++            antes = _ler(lista) or []
++            self.clicar_pagina(d["x"], d["y"])
++            time.sleep(pausa)
++            depois = _ler(lista) or []
++        except ConexaoPerdida:
++            raise
++        except Exception:
++            return False
++        novas = [o for o in depois
++                 if o not in antes
++                 and abs(o["x"] - d["x"]) <= 200 and abs(o["y"] - d["y"]) <= 260]
++        alvo = next((o for nome in opcoes for o in novas
++                     if o["texto"] == nome), None)
++        if not alvo:
++            self.clicar_pagina(d["x"], d["y"])      # fecha o que abriu
++            return False
++        self.clicar_pagina(alvo["x"], alvo["y"])
++        time.sleep(pausa)
++        return True
++
+     def configurar_atm(self, ticks_stop, ticks_alvo, trailing=None, pausa=0.4):
+         """Escreve o bracket (e o trailing, se pedido) NUMA IDA SÓ ao Chrome.
+ 
+@@ -3504,6 +3584,13 @@ class TradovateAuto:
+             except Exception:
+                 pass
+ 
++        def _trail_armado(leituras):
++            """Algum campo do AUTO TRAIL está na tela com valor diferente de 0?"""
++            return any(
++                r.get("estado") == "OK"
++                and str(r.get("valor", "0")).strip() not in ("0", "0.0", "", "-")
++                for r in leituras)
++
+         _garantir_checkboxes()
+         time.sleep(0.25)
+         pedidos, res = _lote()
+@@ -3561,6 +3648,28 @@ class TradovateAuto:
+         # para escrever NÃO derruba a ordem. O que muda é o aviso — e ele é
+         # gritado, porque a única coisa que o trader precisa saber é que a
+         # ordem foi SEM o trail e que pode ter sobrado trail da ordem anterior.
++        # ZERAR NÃO DESLIGA. A Tradovate tem valor mínimo nesses campos:
++        # escrevi 0 e ficou 1 tick, armando com 8 ticks de lucro, nas ordens
++        # de 07 e 08/09 — com o log dizendo "AUTO TRAIL zerado". O bloco só
++        # existe quando TIPO DE STOP LOSS está em AT, então desligar é trocar
++        # o seletor; e a prova é o bloco SUMIR na releitura.
++        if not trailing and _trail_armado(res[3:]):
++            self.log("   ⚠️ o ticket está com o AUTO TRAIL ligado e o seu está "
++                     "desligado — trocando TIPO DE STOP LOSS para parar simples…")
++            if self.escolher_tipo_de_stop(
++                    ("PARAR", "Parar", "STOP", "Stop", "STP"), pausa):
++                pedidos, res = _lote()
++            if _trail_armado(res[3:]):
++                return False, (
++                    "o ticket está com TIPO DE STOP LOSS em AT (auto trail), o "
++                    "seu auto trail está DESLIGADO e eu não consegui trocar. "
++                    "Troque TIPO DE STOP LOSS para PARAR no 'Chamado do pedido' "
++                    "(uma vez: o ticket guarda)."), False
++        elif trailing and res[3].get("estado") != "OK":
++            # Ligado aqui e o seletor em parar simples: põe em AT.
++            if self.escolher_tipo_de_stop(("AT",), pausa):
++                pedidos, res = _lote()
++
+         n_obrigatorios = 3      # unidade + alvo + stop (índices 0,1,2)
+         limpando_trail = not trailing
+         trail_falhou = []
+@@ -3568,6 +3677,8 @@ class TradovateAuto:
+                 zip(pedidos[1:], res[1:]), start=1):
+             onde = f"{rotulo}" + (" (auto trail)" if ocorrencia else "")
+             opcional = i >= n_obrigatorios
++            if opcional and limpando_trail:
++                continue        # o que importa já foi conferido acima
+             if r.get("estado") != "OK":
+                 if opcional:
+                     trail_falhou.append(onde)
+@@ -3634,7 +3745,7 @@ class TradovateAuto:
+                  f"stop {int(ticks_stop)} ticks"
+                  + (f" · auto trail {trailing['stop']} ticks a partir de "
+                     f"{trailing['acionar']}" if trailing
+-                    else " · AUTO TRAIL zerado (desligado nas configurações)"))
++                    else " · AUTO TRAIL desligado, conferido na tela"))
+         return True, "todos os campos conferidos", False
+ 
+     # ==================================================================
+-- 
+2.43.0
+
