@@ -139,6 +139,29 @@ class Cenario:
             espera=lambda _s: None, capturas_pos=2, **kw)
 
 
+def tela_com_botoes(dx=0, dy=0, venda=True):
+    ret = [(1126 + dx, 690 + dy, 1205 + dx, 710 + dy, (253, 181, 7))]
+    if venda:
+        ret.append((1299 + dx, 690 + dy, 1381 + dx, 710 + dy, (29, 167, 93)))
+    return pb.imagem_sintetica(1920, 1032, (240, 240, 240), ret)
+
+
+class TestCalibracaoSegueABoleta(unittest.TestCase):
+    def test_pontos_caem_dentro_dos_botoes_onde_eles_estiverem(self):
+        for dx, dy in ((0, 0), (11, 17), (-40, -90)):
+            calib = pb.calibrar_referencia(
+                tela_com_botoes(dx, dy), "XP 2930144 - TESTE", "real")
+            x, y = calib.ponto_px("compra_mercado")
+            self.assertTrue(1126 + dx < x < 1205 + dx and 690 + dy < y < 710 + dy)
+            x, y = calib.ponto_px("venda_mercado")
+            self.assertTrue(1299 + dx < x < 1381 + dx and 690 + dy < y < 710 + dy)
+
+    def test_sem_os_dois_botoes_nao_calibra(self):
+        with self.assertRaises(pb.BoletaBloqueada):
+            pb.calibrar_referencia(
+                tela_com_botoes(venda=False), "XP 2930144 - TESTE", "real")
+
+
 class TestCalibracao(unittest.TestCase):
     def test_referencia_sem_ancoras_bloqueia(self):
         ok, motivos, _ = pb.verificar_calibracao(

@@ -1358,23 +1358,84 @@ def caminho_calibracao_conta(diretorio, ambiente):
                         f"profit_boleta_calibracao_{ambiente}.json")
 
 
+def _caixas_de_cor(imagem, cor, x_max):
+    """Caixas (x, y, largura, altura) de uma cor, do tamanho de um botão."""
+    larg, px = imagem.largura, imagem.pixels
+    alvo = set()
+    for y in range(imagem.altura):
+        linha = px[y * larg * 3:(y * larg + x_max) * 3]
+        for x, rgb in enumerate(zip(linha[0::3], linha[1::3], linha[2::3])):
+            if cor(*rgb):
+                alvo.add((x, y))
+    caixas = []
+    while alvo:
+        pilha = [alvo.pop()]
+        xs, ys = [], []
+        while pilha:
+            x, y = pilha.pop()
+            xs.append(x)
+            ys.append(y)
+            for viz in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+                if viz in alvo:
+                    alvo.remove(viz)
+                    pilha.append(viz)
+        w, h = max(xs) - min(xs) + 1, max(ys) - min(ys) + 1
+        if 70 <= w <= 95 and 16 <= h <= 24:
+            caixas.append((min(xs), min(ys), w, h))
+    return caixas
+
+
+def localizar_boleta(imagem):
+    """Acha a boleta pelos botões C Mercado (laranja) e V Mercado (verde).
+
+    29/12/2026: a boleta desceu 17 px e a calibração gravou posições fixas,
+    com o ponto de clique acima do botão. Sem o par único, não calibra.
+    O SuperDOM (à direita) fica fora da busca.
+    """
+    x_max = min(imagem.largura, round(imagem.largura * 1632 / 1920))
+    laranjas = _caixas_de_cor(
+        imagem, lambda r, g, b: r >= 225 and 140 <= g <= 210 and b <= 60,
+        x_max)
+    verdes = _caixas_de_cor(
+        imagem, lambda r, g, b: r <= 70 and 135 <= g <= 200 and 60 <= b <= 130,
+        x_max)
+    pares = [(c, v) for c in laranjas for v in verdes
+             if abs(c[1] - v[1]) <= 3 and 150 <= v[0] - c[0] <= 200]
+    if len(pares) != 1:
+        raise BoletaBloqueada(
+            ["botões C Mercado e V Mercado não localizados na boleta "
+             f"({len(pares)} pares): deixe uma boleta inteira visível e "
+             "calibre de novo"])
+    compra, venda = pares[0]
+    meio_y = compra[1] + compra[3] // 2
+    x0, topo = compra[0], compra[1]
+    return {
+        "painel": (x0, topo - 60, min(x0 + 494, x_max), topo + 235),
+        "centros": {
+            "compra_mercado": (compra[0] + compra[2] // 2, meio_y),
+            "venda_mercado": (venda[0] + venda[2] // 2, meio_y),
+            "campo_quantidade": ((compra[0] + compra[2] + venda[0]) // 2,
+                                 meio_y),
+        },
+        "botoes": {"botao_compra": compra, "botao_venda": venda},
+    }
+
+
 def calibrar_referencia(imagem, rotulo_conta_exato, ambiente,
                         estrategia_esperada="", origem="calibração na tela"):
-    """Calibra com a geometria provada da boleta 1920x1032."""
-    ref = REFERENCIA_1920X1032
-    painel = ref["painel"]
-    x0, y0, x1, y1 = painel
+    """Calibra onde a boleta está na imagem (escala 100%)."""
+    achada = localizar_boleta(imagem)
+    x0, y0, x1, y1 = achada["painel"]
     pontos = {nome: ((cx - x0) / (x1 - x0), (cy - y0) / (y1 - y0))
-              for nome, (cx, cy) in ref["centros"].items()}
-    ancoras = {
-        "botao_compra": (0.010, 0.135, 0.150, 0.075),
-        "botao_venda": (0.360, 0.135, 0.150, 0.075),
-        "grade_cabecalho": (0.020, 0.620, 0.900, 0.055),
-    }
+              for nome, (cx, cy) in achada["centros"].items()}
+    ancoras = {nome: ((bx - x0) / (x1 - x0), (by - y0) / (y1 - y0),
+                      bw / (x1 - x0), bh / (y1 - y0))
+               for nome, (bx, by, bw, bh) in achada["botoes"].items()}
+    ancoras["grade_cabecalho"] = (0.020, 0.620, 0.900, 0.055)
     return calibrar(
-        imagem, painel, pontos, ancoras, rotulo_conta_exato,
+        imagem, achada["painel"], pontos, ancoras, rotulo_conta_exato,
         estrategia_esperada=estrategia_esperada,
-        zona_exclusao_px=(1632, 0, imagem.largura, imagem.altura),
+        zona_exclusao_px=(x1, 0, imagem.largura, imagem.altura),
         origem=origem, ambiente=ambiente)
 
 
@@ -1405,7 +1466,9 @@ class CapturadorProfitWin32:
             titulo = win32gui.GetWindowText(hwnd)
             if "ProfitPro" in titulo or "Profit" in titulo:
                 rect = win32gui.GetWindowRect(hwnd)
-                if rect[2] - rect[0] > 400 and rect[3] - rect[1] > 300:
+                # minimizada tem 160x28: entra para o aviso certo
+                if win32gui.IsIconic(hwnd) and "ProfitPro" in titulo \
+                        or rect[2] - rect[0] > 400 and rect[3] - rect[1] > 300:
                     alvo.append((hwnd, titulo, rect))
         win32gui.EnumWindows(enum, None)
         if not alvo:

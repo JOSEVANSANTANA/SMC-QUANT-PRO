@@ -17503,8 +17503,7 @@ class SmcQuantApp(ctk.CTk):
         estrategia = self._profit_campos["boleta_estrategia"].get().strip()
         try:
             imagem = _profit_boleta.CapturadorProfitWin32()()
-            ref = _profit_boleta.REFERENCIA_1920X1032
-            x0, y0, x1, y1 = ref["painel"]
+            x0, y0, x1, y1 = _profit_boleta.localizar_boleta(imagem)["painel"]
             leitura = _profit_boleta.LeitorOCRPlataforma()(
                 imagem.recorte(x0, y0, x1, y1))
             rotulo = str(leitura.conta_rotulo or "").strip()
