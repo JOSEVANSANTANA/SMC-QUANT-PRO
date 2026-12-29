@@ -4666,7 +4666,19 @@ def avisos_do_plano(plano):
     max_stops = int(_f("max_stops_seguidos"))
 
     risco_trade = margem * (risco_pct / 100.0)
-    if margem > 0 and drawdown > 0 and risco_trade > 0:
+    fracao = _f("fracao_max_do_restante", FRACAO_MAX_DO_RESTANTE_PADRAO)
+    if not 0 < fracao <= 1:
+        fracao = FRACAO_MAX_DO_RESTANTE_PADRAO
+    teto_por_operacao = drawdown * fracao
+    if margem > 0 and drawdown > 0 and risco_trade > teto_por_operacao:
+        # O teto manda no tamanho, então "N stops encerram o dia" pela margem
+        # seria um número que o programa nunca vai praticar.
+        avisos.append(
+            f"⚠️ PLANO: {risco_pct:g}% da margem seriam US${risco_trade:,.2f}, "
+            f"mas cada operação arrisca no máximo US${teto_por_operacao:,.2f} "
+            f"({fracao:.0%} do drawdown que resta no dia). Depois de cada "
+            "stop esse teto encolhe junto.")
+    elif margem > 0 and drawdown > 0 and risco_trade > 0:
         stops_ate_o_limite = drawdown / risco_trade
         if stops_ate_o_limite <= 6:
             avisos.append(
@@ -16043,6 +16055,35 @@ def interpretar_intencao(texto):
     palavras = set(re.findall(r"[a-zà-ú]+", t))
     curto = len(palavras) <= 6
 
+    # PERGUNTAR, RECLAMAR OU NEGAR NÃO É MANDAR.
+    #
+    # 07/09, 16:31. "por que Você cancelou minha ordem" virou CANCELAR, e a
+    # reclamação seguinte virou SAIR A MERCADO: as expressões abaixo acham o
+    # verbo e o objeto na frase e não olham se ela é uma ordem. Sair a mercado
+    # não tem desfazer, então na dúvida eu NÃO ajo e digo que não agi.
+    def _fala_sobre_e_nao_ordem():
+        verbo = r"(?:cancel|sai\b|saia\b|sair\b|sa[ií]d|fech|encerr|zer|liquid)"
+        if re.search(r"\b(por ?qu[eê]|pq|porqu[eê] (voc[êe]|vc))\b", t):
+            return True
+        if re.match(r"\W*(quem|quando|como|qual|quanto|o que|onde|ser[áa]|houve|"
+                    r"se\b|devo|deveria|posso|vale a pena|[ée] melhor|acha que)\b", t):
+            return True
+        # Negação colada no verbo, sem pontuação no meio.
+        if re.search(r"\b(n[ãa]o|nunca|nem|sem)\b[^.,;:!?]{0,40}?\b" + verbo, t):
+            return True
+        # Ordem que COMEÇA pelo verbo continua sendo ordem, mesmo que o resto
+        # da frase conte o que já aconteceu ("cancele as ordens, eu já fechei").
+        if re.match(r"\W*(?:(?:tiger|jarvis|por favor|pode|agora|ent[ãa]o)\W+)*"
+                    r"(?:cancel(?:a|e|ar)|sai|saia|sair|fech(?:a|e|ar)|"
+                    r"encerr(?:a|e|ar)|zer(?:a|e|ar)|liquid(?:a|e|ar))\b", t):
+            return False
+        # Passado e queixa: é relato.
+        return bool(re.search(
+            r"\b(cancel(ou|ei|aram|ado|ada|ados|adas|ando)|"
+            r"fech(ou|ei|aram|ado|ada)|encerr(ou|ei|aram|ado|ada)|"
+            r"zer(ou|ei|aram|ado|ada)|liquid(ou|ei|aram|ado|ada)|"
+            r"saiu|sa[íi]ram|voc[êe] disse|disse que|mentindo)\b|\bsaí\b", t))
+
     # ORDEM IMPORTA: ações específicas ANTES dos genéricos sim/não — senão
     # "pode acatar essa" vira SIM (por causa do "pode") em vez de ACATAR.
     # E nada de gírias ambíguas no ACATAR: "topo" dispararia numa conversa
@@ -16057,14 +16098,14 @@ def interpretar_intencao(texto):
             re.search(r"\b(sair em mkt|sair no mkt|sair em mercado|sair no mercado|sair em mkt\s*&\s*cxl|sair em mkt\s*&\s*cancelar)\b", t) or \
             re.search(r"\b(sai|saia|sair)\b.{0,20}\b(todas|tudo|da opera[çc][ãa]o|do trade)\b", t) or \
             re.search(r"\bcancel\w*\b.{0,30}\b(todas as ordens|todas as posi|todas|tudo)\b", t):
-        return "SAIR_EM_MERCADO"
+        return "NAO_E_ORDEM" if _fala_sobre_e_nao_ordem() else "SAIR_EM_MERCADO"
     if re.search(r"\b(dispens\w*|não opero|nao opero|não vou operar|nao vou operar|"
                  r"passo essa|fico de fora)\b", t):
         return "DISPENSAR"
     if re.search(r"\bcancel\w*\b.*\b(ordens?|ordem|pendentes?|entradas?|tudo|todas?|tradovate|corretora|plataforma|gr[aá]fico)\b", t) or \
             re.search(r"\b(ordens?|ordem|pendentes?|entradas?|tradovate|corretora|plataforma|gr[aá]fico)\b.*\bcancel\w*\b", t) or \
             re.search(r"^\s*cancel\w*\s*$", t):
-        return "CANCELAR"
+        return "NAO_E_ORDEM" if _fala_sobre_e_nao_ordem() else "CANCELAR"
     # ORDEM NÃO EXECUTOU / RESPOSTA DE INCERTEZA:
     if re.search(r"\b(n[ãa]o\s+foi\s+execu[lc]tada|n[ãa]o\s+executou|n[ãa]o\s+pegou|n[ãa]o\s+entrou|ordem\s+n[ãa]o\s+entrou|n[ãa]o\s+deu\s+entrada|n[ãa]o\s+preencheu|ficou\s+sem\s+fill)\b", t):
         return "ORDEM_NAO_EXECUTOU"
@@ -16492,7 +16533,7 @@ def processar_turno_chat(texto, confirmacao_pendente=None):
                     "NOTICIAS", "COTACAO", "PESQUISAR", "VER_CONFIG",
                     "POR_QUE_SEM_SUGESTAO", "ESTADO_MOTOR", "MANTEM_OU_ENCERRA",
                     "ESTADO_POSICAO", "ORDEM_NATURAL", "VIRAR_DIA", "QUAL_PREGAO", "AMBIENTE_MERCADO",
-                    "DIAG_MICROFONE",
+                    "DIAG_MICROFONE", "NAO_E_ORDEM",
                     "VOZ_RAPIDA", "VOZ_LENTA", "CALAR"):
         return ("EXECUTAR", intencao)
     return ("IA", None)
@@ -22274,6 +22315,12 @@ class SmcQuantApp(ctk.CTk):
             self.after(0, lambda s=sinal["id"]: self._registrar_decisao(s, "NAO_OPEROU"))
             self._chat_responder(f"Dispensado o {sinal.get('direcao')} "
                                   f"{sinal.get('ativo','')} — sem acompanhamento dele.")
+            return
+        if acao == "NAO_E_ORDEM":
+            self._chat_responder(
+                "Li isso como pergunta ou reclamação, não como ordem: NÃO enviei "
+                "nada para a plataforma. Para executar, diga 'cancele as ordens' "
+                "ou 'sair em mkt e cxl'.")
             return
         if acao == "CANCELAR":
             pendentes = [p for p in posicoes_do_ciclo() if p.get("status") == "PENDENTE"]
