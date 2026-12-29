@@ -48,6 +48,21 @@ class TestChaveDoATR(unittest.TestCase):
         self.assertNotIn("_chave_atr = chave_atr_do_ativo(", fonte)
 
 
+class TestWinSemRegraDeStopPorATR(unittest.TestCase):
+    def test_faixa_do_win_fica_fixa_e_a_do_mes_segue_o_atr(self):
+        store = {("WING27", 300): reg(61.0)}
+        faixa = app.faixa_de_stop_dinamica(
+            "WING27", atr_por_ativo_tf=store, timeframe_segundos=300,
+            contrato_estacao="WING27", agora=AGORA)
+        self.assertEqual(faixa, app.faixa_de_stop_do_ativo("WING27"))
+        self.assertFalse(app.stop_por_atr_vale("WING7"))
+        self.assertTrue(app.stop_por_atr_vale("MESH7"))
+
+    def test_gate_do_multiplo_pergunta_antes_de_recusar(self):
+        self.assertIn("_ok_mult is False and stop_por_atr_vale(ativo)",
+                      inspect.getsource(app))
+
+
 class TestLeituraAbsurda(unittest.TestCase):
     def pontos(self, precos):
         return [{"plataforma": "profit", "contrato": "WING27",

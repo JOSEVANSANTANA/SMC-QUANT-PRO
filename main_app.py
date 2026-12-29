@@ -4367,6 +4367,11 @@ def faixa_de_stop_dinamica(asset_symbol, atr_por_ativo=None, negocios_por_ativo=
     tick = tick_do_ativo(asset_symbol)
     if not tick or tick <= 0:
         return fixa
+    try:
+        if not stop_por_atr_vale(asset_symbol):
+            return fixa
+    except NameError:      # funcao extraida isolada em teste
+        pass
 
     agora_ts = time.time() if agora is None else float(agora)
     try:
@@ -12659,6 +12664,16 @@ def chave_atr_vigente(atr_por_ativo_tf, ativo, contrato_estacao=None,
         if atr_fn(atr_por_ativo_tf, chave, timeframe_segundos, agora=agora):
             return chave
     return completa
+
+
+def stop_por_atr_vale(ativo):
+    """Regra de stop por ATR vale para este ativo? FUNCAO PURA.
+
+    Josevan, 29/12: nao vale para o WIN. O ATR dele sai de 1 a 4 leituras
+    de preco por vela, fica menor que o do grafico e recusava tudo. Seguem
+    a faixa fixa de ticks, o R:R e o risco do plano.
+    """
+    return not str(ativo or "").upper().startswith("WIN")
 
 
 def vivas_do_mesmo_ativo(posicoes, ativo):
@@ -37675,7 +37690,7 @@ class SmcQuantApp(ctk.CTk):
                                                     f"({_piso_tk} ticks): nao recuso "
                                                     "pelo multiplo, dimensionamento "
                                                     "recalcula pelo risco.")
-                                            elif _ok_mult is False:
+                                            elif _ok_mult is False and stop_por_atr_vale(ativo):
                                                 repetido = True
                                                 self.log(f"📐 STOP {_mult}× ATR DO GATILHO fora de "
                                                          "0,8–2,5×: cenário recusado no gate.")
