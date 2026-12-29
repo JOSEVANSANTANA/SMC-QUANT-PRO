@@ -1517,18 +1517,32 @@ def borda_se_maximizada(hwnd):
 
 
 def _focar(hwnd):
-    """Troca o foco no Windows; um toque de ALT libera a troca."""
+    """Troca o foco no Windows. O pedido simples e recusado quando outro
+    programa esta na frente (29/12): liga-se a fila de entrada dele."""
     import ctypes
     import win32gui
     if win32gui.GetForegroundWindow() == hwnd:
         return
     usuario = ctypes.windll.user32
-    usuario.keybd_event(0x12, 0, 0, 0)
-    try:
-        win32gui.SetForegroundWindow(hwnd)
-    finally:
-        usuario.keybd_event(0x12, 0, 2, 0)
-    time.sleep(0.6)
+    eu = ctypes.windll.kernel32.GetCurrentThreadId()
+    for _tentativa in range(2):
+        dono = usuario.GetWindowThreadProcessId(
+            win32gui.GetForegroundWindow(), None)
+        usuario.AttachThreadInput(eu, dono, True)
+        usuario.keybd_event(0x12, 0, 0, 0)
+        try:
+            usuario.BringWindowToTop(hwnd)
+            usuario.SetForegroundWindow(hwnd)
+        finally:
+            usuario.keybd_event(0x12, 0, 2, 0)
+            usuario.AttachThreadInput(eu, dono, False)
+        time.sleep(0.4)
+        if win32gui.GetForegroundWindow() == hwnd:
+            return
+        usuario.SwitchToThisWindow(hwnd, True)
+        time.sleep(0.4)
+        if win32gui.GetForegroundWindow() == hwnd:
+            return
 
 
 class CapturadorProfitWin32:
