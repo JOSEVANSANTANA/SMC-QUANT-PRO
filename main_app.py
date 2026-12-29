@@ -8578,6 +8578,11 @@ def registrar_ordem_profit_no_diario(registro, acao, ativo, qtd, entry, stop,
 # profit_envio.distancia_max_entrada_pts.
 DISTANCIA_MAX_ENTRADA_PROFIT_PTS = 50.0
 
+# Ordem de Josevan em 29/12: no Profit so ordem limitada no SuperDOM,
+# sem ordem a mercado. A boleta so sabe enviar a mercado, entao fica
+# travada ate a rota limitada existir.
+PROFIT_MERCADO_LIBERADO = False
+
 
 def preco_perto_da_entrada(preco, entrada, maximo=None):
     """(pode, motivo) para o envio a mercado do Profit. FUNCAO PURA."""
@@ -17875,6 +17880,11 @@ class SmcQuantApp(ctk.CTk):
                     f"fora do horário global programado ({_ctx_envio.rotulo_sessao()}). "
                     "Nenhuma ordem foi mandada.")
                 return False
+        if not PROFIT_MERCADO_LIBERADO:
+            self.log("🚫 Envio Profit não saiu: você pediu só ordem limitada "
+                     "no SuperDOM, que ainda não está pronta. Nenhuma ordem "
+                     "a mercado.")
+            return False
         ativo = ativo_para_a_boleta(
             ativo, _ctx_envio.ativo_esperado if _ctx_envio else None)
         def _trabalho():
