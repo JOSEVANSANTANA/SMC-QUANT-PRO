@@ -10631,6 +10631,28 @@ def registrar_novo_sinal_log(direcao, entry, stop, tp1, tp2, ativo="DESCONHECIDO
     salvar_sinais_log(lista)
     return novo_id
 
+def sinais_aceitos_sem_ordem(sinais, posicoes, agora, prazo_seg_da_conta):
+    """Aceitas que nao viraram ordem e ja passaram do prazo. FUNCAO PURA.
+
+    30/12: envio do Profit falhou e a sugestao seguiu "em operacao",
+    segurando as proximas.
+    """
+    com_ordem = {p.get("sinal_id") for p in posicoes or []}
+    vencidas = []
+    for s in sinais or []:
+        if s.get("decisao") not in ("ACATOU_COMPRA", "ACATOU_VENDA"):
+            continue
+        if s.get("id") in com_ordem:
+            continue
+        try:
+            idade = agora - float(s.get("id")) / 1000.0     # id = criacao em ms
+        except (TypeError, ValueError):
+            continue
+        if prazo_seg_da_conta(s.get("conta_id")) < idade < 86400:
+            vencidas.append(s["id"])
+    return vencidas
+
+
 def atualizar_decisao_sinal(sinal_id, decisao):
     lista = carregar_sinais_log()
     for s in lista:
@@ -17955,6 +17977,34 @@ class SmcQuantApp(ctk.CTk):
             _profit_boleta.LeitorOCRPlataforma(), conta.group(0),
             envio.get("boleta_estrategia") or calib.estrategia_esperada)
 
+    def _liberar_sinal_sem_ordem(self, sinal_id, decisao, motivo):
+        """Solta uma sugestao aceita que nao virou ordem na corretora."""
+        if any(p.get("sinal_id") == sinal_id for p in carregar_posicoes()):
+            return False
+        atualizar_decisao_sinal(sinal_id, decisao)
+        self.__dict__.setdefault("sinais_sem_ordem", set()).add(sinal_id)
+        self.__dict__.get("sinais_acatados", set()).discard(sinal_id)
+        self.log(f"\U0001f513 Sugestão aceita liberada: {motivo}. "
+                 "Novas sugestões seguem normalmente.")
+        return True
+
+    def _liberar_sugestoes_sem_ordem(self):
+        prazos = {c.get("id"): (c.get("plano_trading") or {}).get(
+            "timeout_acatar_min", 10) for c in carregar_contas()}
+
+        def prazo(conta_id):
+            try:
+                return max(1, int(float(prazos.get(conta_id, 10)))) * 60
+            except (TypeError, ValueError):
+                return 600
+
+        soltas = 0
+        for sid in sinais_aceitos_sem_ordem(
+                carregar_sinais_log(), carregar_posicoes(), time.time(), prazo):
+            soltas += bool(self._liberar_sinal_sem_ordem(
+                sid, "EXPIRADO", "passou o prazo sem ordem na corretora"))
+        return soltas
+
     def _trava_do_dom(self):
         return self.__dict__.setdefault("_trava_dom", threading.Lock())
 
@@ -17992,6 +18042,11 @@ class SmcQuantApp(ctk.CTk):
                 aviso = f"🚫 Envio Profit não saiu: {e}"
                 self.log(aviso)
                 self._chat_feed(aviso)
+                # bloqueio da boleta vem ANTES do clique: nada foi enviado
+                if (_profit_boleta is not None
+                        and isinstance(e, _profit_boleta.BoletaBloqueada)):
+                    self._liberar_sinal_sem_ordem(
+                        sinal_id, "CANCELADO", "o envio não saiu")
 
         threading.Thread(target=_trabalho, daemon=True,
                          name="profit-dom").start()
@@ -36635,6 +36690,11 @@ class SmcQuantApp(ctk.CTk):
                         if preco is not None:
                             self.after(0, self._atualizar_dashboard)
 
+                        if (sinal_ativo.get("estado") != "ENCERRADA"
+                                and sinal_ativo.get("sinal_id")
+                                in self.__dict__.get("sinais_sem_ordem", ())):
+                            sinal_ativo = {"estado": "ENCERRADA"}
+
                         # DISPENSA PELO TRADER: se o cenário ativo corresponde a um sinal
                         # que o trader marcou como "Não operei", encerramos o
                         # acompanhamento — nada de seguir mandando "Cenário em PENDENTE".
@@ -36688,6 +36748,8 @@ class SmcQuantApp(ctk.CTk):
                         # duas pontas do mesmo problema: cenário que envelheceu.
                         try:
                             if self._vigiar_ordens_dom():
+                                self.after(0, self._atualizar_dashboard)
+                            if self._liberar_sugestoes_sem_ordem():
                                 self.after(0, self._atualizar_dashboard)
                             if self._varrer_prazo_de_execucao():
                                 self.after(0, self._atualizar_dashboard)

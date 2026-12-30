@@ -226,7 +226,10 @@ class ExecutorDom:
                     % (campos, quantidade, preco)])
             self.clicador.clicar(*pontos["compra" if compra else "venda"])
             self.espera(2.0)
-            situacao = self.situacao()
+            try:
+                situacao = self.situacao()
+            except Exception:      # ja cliquei: resultado desconhecido
+                situacao = {"posicao": None, "abertas": 0}
             if situacao["posicao"] not in (0, None):
                 status = "executada"
             elif situacao["abertas"] >= 1:

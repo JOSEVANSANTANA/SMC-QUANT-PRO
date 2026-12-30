@@ -1659,6 +1659,34 @@ class ClicadorWin32:
     """Um clique físico por chamada, sem retry. Recusa se o Profit não
     estiver em primeiro plano. Coordenadas vêm da calibração ancorada."""
 
+    def _liberar_ponto(self, hwnd, x, y):
+        """Esconde aviso do proprio SMC que cubra a boleta; devolve o alvo."""
+        import os
+        import win32con
+        import win32gui
+        import win32process
+        try:
+            pid_profit = win32process.GetWindowThreadProcessId(hwnd)[1]
+        except TypeError:        # janela simulada em teste
+            return win32gui.WindowFromPoint((x, y))
+        for _ in range(6):
+            sob = win32gui.WindowFromPoint((x, y))
+            raiz = win32gui.GetAncestor(sob, win32con.GA_ROOT)
+            if not isinstance(raiz, int):      # janela simulada em teste
+                return sob
+            pid = win32process.GetWindowThreadProcessId(raiz)[1]
+            if pid == pid_profit:
+                return sob
+            estilo = win32gui.GetWindowLong(raiz, win32con.GWL_STYLE)
+            com_barra = estilo & win32con.WS_CAPTION == win32con.WS_CAPTION
+            if pid != os.getpid() or com_barra:
+                raise BoletaBloqueada([
+                    "outra janela cobre a boleta: '%s'"
+                    % win32gui.GetWindowText(raiz)[:40]])
+            win32gui.ShowWindow(raiz, win32con.SW_HIDE)
+            time.sleep(0.2)
+        raise BoletaBloqueada(["avisos do SMC seguem cobrindo a boleta"])
+
     def clicar(self, x, y, rotulo=""):
         import ctypes
         import win32gui
@@ -1670,6 +1698,8 @@ class ClicadorWin32:
         # os pontos sao da janela; o mouse anda na tela
         esquerda, topo = win32gui.GetWindowRect(hwnd)[:2]
         borda = borda_se_maximizada(hwnd)
+        self._liberar_ponto(hwnd, int(x) + esquerda + borda,
+                            int(y) + topo + borda)
         ctypes.windll.user32.SetCursorPos(int(x) + esquerda + borda,
                                           int(y) + topo + borda)
         ctypes.windll.user32.mouse_event(0x0002, 0, 0, 0, 0)   # LEFTDOWN
@@ -1685,8 +1715,8 @@ class ClicadorWin32:
             raise BoletaBloqueada(["foreground não é o Profit: não escrevo"])
         esquerda, topo = win32gui.GetWindowRect(hwnd)[:2]
         borda = borda_se_maximizada(hwnd)
-        campo = win32gui.WindowFromPoint(
-            (int(x) + esquerda + borda, int(y) + topo + borda))
+        campo = self._liberar_ponto(hwnd, int(x) + esquerda + borda,
+                                    int(y) + topo + borda)
         classe = win32gui.GetClassName(campo)
         if not any(p in classe for p in ("Spin", "Edit")):
             raise BoletaBloqueada([f"no ponto há '{classe}', não um campo"])
